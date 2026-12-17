@@ -7,16 +7,22 @@
 //! - 构造时给出的各条命令在开始时依次下达给邀请的一方，例如指明邀请哪一个对端。
 //! - 端点报告能力，说明对端已接入：向邀请的一方下达「已接入」的命令。对端在场期间能力再次报告时不重复下达。
 //! - 端点报告结束，或上层要求端点停止，说明对端已离开或即将离开：对端在场时，向邀请的一方下达「已离开」的命令。
+//! - 对端主动要求停止时（端点以 [`EndReason::Requested`] 报告结束），经过一段时间才下达「已离开」的命令
+//!   （[`Usher::staying_away`]）：随即再次邀请，等于把对端刚退出的投屏重新拉起。其间邀请的一方仍认为
+//!   对端在场，不邀请；对端自行返回（端点再次报告能力）时不再下达。没有设定该时长时立即下达。
 //! - 邀请一方上报的事件不向上传递。
 
 use alloc::collections::VecDeque;
+use alloc::string::String;
 use alloc::vec::Vec;
 use core::convert::Infallible;
 use core::marker::PhantomData;
+use core::time::Duration;
 
 use box_model::endpoint::{
     SinkEnd, SinkNotice, SinkRequest, SourceEnd, SourceNotice, SourceRequest,
 };
+use box_model::status::EndReason;
 use box_types::{
     Both, Boundary, Control, Either, Input, InputOf, Instant, Machine, Output, OutputOf,
 };
@@ -27,6 +33,8 @@ pub trait Endpoint: Boundary<Lane = Infallible> {
     fn offers(notice: &Self::Notice) -> bool;
     /// 该项报告是否为结束。
     fn ended(notice: &Self::Notice) -> bool;
+    /// 该项报告是否为对端主动要求停止而结束。
+    fn dismissed(notice: &Self::Notice) -> bool;
     /// 该项要求是否为停止。
     fn stops(request: &Self::Request) -> bool;
 }
@@ -38,6 +46,10 @@ impl Endpoint for SourceEnd {
 
     fn ended(notice: &SourceNotice) -> bool {
         matches!(notice, SourceNotice::Ended(_))
+    }
+
+    fn dismissed(notice: &SourceNotice) -> bool {
+        matches!(notice, SourceNotice::Ended(EndReason::Requested))
     }
 
     fn stops(request: &SourceRequest) -> bool {
@@ -52,6 +64,10 @@ impl Endpoint for SinkEnd {
 
     fn ended(notice: &SinkNotice) -> bool {
         matches!(notice, SinkNotice::Ended(_))
+    }
+
+    fn dismissed(notice: &SinkNotice) -> bool {
+        matches!(notice, SinkNotice::Ended(EndReason::Requested))
     }
 
     fn stops(request: &SinkRequest) -> bool {
@@ -69,6 +85,10 @@ pub struct Usher<E: Endpoint, C, V> {
     left: C,
     /// 已告知邀请的一方对端在场。
     present: bool,
+    /// 对端主动要求停止之后，经过该时长才告知邀请的一方它已离开。
+    away: Duration,
+    /// 对端主动要求停止：到该时刻告知邀请的一方它已离开。
+    leaving_at: Option<Instant>,
     events: PhantomData<fn(V)>,
 }
 
@@ -81,8 +101,16 @@ impl<E: Endpoint, C: Clone, V> Usher<E, C, V> {
             joined,
             left,
             present: false,
+            away: Duration::ZERO,
+            leaving_at: None,
             events: PhantomData,
         }
+    }
+
+    /// 对端主动要求停止之后，经过 `away` 才告知邀请的一方它已离开：其间不再邀请它。
+    pub fn staying_away(mut self, away: Duration) -> Self {
+        self.away = away;
+        self
     }
 
     /// 对端的去留有变化时告知邀请的一方。
@@ -95,6 +123,13 @@ impl<E: Endpoint, C: Clone, V> Usher<E, C, V> {
         self.outputs
             .push_back(Output::Below(Either::Right(command.clone())));
     }
+
+    /// 对端已离开或即将离开。它主动要求停止之后的那段时间之内不告知：到时再告知。
+    fn depart(&mut self) {
+        if self.leaving_at.is_none() {
+            self.tell(false);
+        }
+    }
 }
 
 impl<E: Endpoint, C: Clone, V> Machine for Usher<E, C, V> {
@@ -102,15 +137,20 @@ impl<E: Endpoint, C: Clone, V> Machine for Usher<E, C, V> {
     type Up = E;
     type Job = Infallible;
 
-    fn handle(&mut self, _now: Instant, input: InputOf<Self>) {
+    fn handle(&mut self, now: Instant, input: InputOf<Self>) {
         match input {
             Input::Below(Either::Left(notice)) => {
                 let (offers, ended) = (E::offers(&notice), E::ended(&notice));
+                let dismissed = E::dismissed(&notice);
                 self.outputs.push_back(Output::Above(notice));
                 if offers {
+                    // 对端自行返回：不再有待告知的离开。
+                    self.leaving_at = None;
                     self.tell(true);
+                } else if dismissed && self.present {
+                    self.leaving_at.get_or_insert(now + self.away);
                 } else if ended {
-                    self.tell(false);
+                    self.depart();
                 }
             }
             Input::Below(Either::Right(_)) | Input::Tick => {}
@@ -118,14 +158,32 @@ impl<E: Endpoint, C: Clone, V> Machine for Usher<E, C, V> {
                 let stops = E::stops(&request);
                 self.outputs.push_back(Output::Below(Either::Left(request)));
                 if stops {
-                    self.tell(false);
+                    self.depart();
                 }
             }
+        }
+        if self.leaving_at.is_some_and(|at| at <= now) {
+            self.leaving_at = None;
+            self.tell(false);
         }
     }
 
     fn poll_output(&mut self, _now: Instant) -> Option<OutputOf<Self>> {
         self.outputs.pop_front()
+    }
+
+    fn next_wake(&self) -> Option<Instant> {
+        self.leaving_at
+    }
+
+    /// 有待告知的离开时，邀请的一方仍认为对端在场。
+    fn check(&self) -> Result<(), String> {
+        if self.leaving_at.is_some() && !self.present {
+            return Err(String::from(
+                "邀请的一方已得知对端离开，却仍记有待告知的离开",
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -162,8 +220,17 @@ mod tests {
         M: Machine,
         OutputOf<M>: core::fmt::Debug,
     {
+        drain_at(machine, Instant::ORIGIN)
+    }
+
+    /// 在时刻 `now` 取尽动作，以 `Debug` 输出记录。
+    fn drain_at<M>(machine: &mut M, now: Instant) -> Vec<String>
+    where
+        M: Machine,
+        OutputOf<M>: core::fmt::Debug,
+    {
         let mut seen = Vec::new();
-        while let Some(output) = machine.poll_output(Instant::ORIGIN) {
+        while let Some(output) = machine.poll_output(now) {
             seen.push(format!("{output:?}"));
         }
         seen
@@ -185,6 +252,32 @@ mod tests {
 
     fn stop() -> InputOf<Sinking> {
         Input::Above(SinkRequest::Stop(EndReason::Requested))
+    }
+
+    /// 对端主动要求停止而结束。
+    fn dismissed() -> InputOf<Sinking> {
+        Input::Below(Either::Left(SinkNotice::Ended(EndReason::Requested)))
+    }
+
+    const AWAY: Duration = Duration::from_secs(600);
+
+    fn at(seconds: u64) -> Instant {
+        Instant::from_origin(Duration::from_secs(seconds))
+    }
+
+    /// 在时刻 `now` 交付一项输入，返回由此产生的动作。
+    fn feed_at(machine: &mut Sinking, now: Instant, input: InputOf<Sinking>) -> Vec<String> {
+        machine.handle(now, input);
+        drain_at(machine, now)
+    }
+
+    /// 对端已接入；它主动要求停止之后须经过 [`AWAY`] 才告知邀请的一方。
+    fn patient() -> Sinking {
+        let usher = Usher::new(Vec::new(), Ask::Joined, Ask::Left).staying_away(AWAY);
+        let mut usher = Strict::new(usher);
+        drain(&mut usher);
+        feed(&mut usher, offer());
+        usher
     }
 
     /// 已开始、对端已接入。
@@ -274,6 +367,127 @@ mod tests {
     }
 
     #[test]
+    fn a_peer_that_asked_to_stop_is_said_to_have_left_only_after_the_time_to_stay_away() {
+        let mut usher = patient();
+
+        // 结束如实向上报告，邀请的一方此时不被告知：它仍认为对端在场，不邀请。
+        assert_eq!(
+            feed_at(&mut usher, at(10), dismissed()),
+            ["Above(Ended(Requested))"]
+        );
+        assert_eq!(usher.next_wake(), Some(at(10) + AWAY));
+        let before = at(10) + (AWAY - Duration::from_millis(1));
+        assert_eq!(feed_at(&mut usher, before, Input::Tick), [] as [&str; 0]);
+
+        assert_eq!(
+            feed_at(&mut usher, at(10) + AWAY, Input::Tick),
+            ["Below(Right(Left))"]
+        );
+        assert_eq!(usher.next_wake(), None);
+        assert_eq!(
+            feed_at(&mut usher, at(10) + AWAY * 2, Input::Tick),
+            [] as [&str; 0]
+        );
+    }
+
+    #[test]
+    fn while_staying_away_a_stop_or_another_end_does_not_bring_the_invitation_forward() {
+        let mut usher = patient();
+        feed_at(&mut usher, at(10), dismissed());
+
+        // 会话随后要求停止，或端点再次报告结束：仍到原定的时刻才告知。
+        assert_eq!(
+            feed_at(&mut usher, at(11), stop()),
+            ["Below(Left(Stop(Requested)))"]
+        );
+        assert_eq!(
+            feed_at(&mut usher, at(12), ended()),
+            ["Above(Ended(PeerClosed))"]
+        );
+        assert_eq!(
+            feed_at(&mut usher, at(13), dismissed()),
+            ["Above(Ended(Requested))"]
+        );
+        assert_eq!(usher.next_wake(), Some(at(10) + AWAY));
+        assert_eq!(
+            feed_at(&mut usher, at(10) + AWAY, Input::Tick),
+            ["Below(Right(Left))"]
+        );
+    }
+
+    #[test]
+    fn a_peer_that_comes_back_by_itself_while_the_usher_stays_away_was_never_said_to_have_left() {
+        let mut usher = patient();
+        feed_at(&mut usher, at(10), dismissed());
+
+        // 邀请的一方一直认为对端在场：不重复告知已接入，此后也不再告知离开。
+        assert_eq!(feed_at(&mut usher, at(20), offer()).len(), 1);
+        assert_eq!(usher.next_wake(), None);
+        assert_eq!(
+            feed_at(&mut usher, at(10) + AWAY, Input::Tick),
+            [] as [&str; 0]
+        );
+        // 此后的离开仍立即告知。
+        assert_eq!(
+            feed_at(&mut usher, at(10) + AWAY, ended()),
+            ["Above(Ended(PeerClosed))", "Below(Right(Left))"]
+        );
+    }
+
+    #[test]
+    fn the_time_to_stay_away_is_due_whatever_input_arrives_then() {
+        let mut usher = patient();
+        feed_at(&mut usher, at(10), dismissed());
+
+        let feedback = SinkNotice::Feedback(Feedback::KeyframeNeeded);
+        assert_eq!(
+            feed_at(
+                &mut usher,
+                at(10) + AWAY,
+                Input::Below(Either::Left(feedback))
+            ),
+            ["Above(Feedback(KeyframeNeeded))", "Below(Right(Left))"]
+        );
+    }
+
+    #[test]
+    fn with_no_time_to_stay_away_a_peer_that_asked_to_stop_is_said_to_have_left_at_once() {
+        let mut usher = with_the_peer_in();
+
+        assert_eq!(
+            feed(&mut usher, dismissed()),
+            ["Above(Ended(Requested))", "Below(Right(Left))"]
+        );
+        assert_eq!(usher.next_wake(), None);
+    }
+
+    #[test]
+    fn a_peer_that_was_never_in_and_asks_to_stop_starts_no_wait() {
+        let usher = Usher::new(Vec::new(), Ask::Joined, Ask::Left).staying_away(AWAY);
+        let mut usher: Sinking = Strict::new(usher);
+        drain(&mut usher);
+
+        assert_eq!(feed(&mut usher, dismissed()), ["Above(Ended(Requested))"]);
+        assert_eq!(usher.next_wake(), None);
+    }
+
+    #[test]
+    fn a_departure_still_to_be_told_about_a_peer_already_said_to_have_left_does_not_pass() {
+        let mut usher = Usher::<SinkEnd, Ask, ()>::new(Vec::new(), Ask::Joined, Ask::Left);
+        assert_eq!(usher.check(), Ok(()));
+        usher.leaving_at = Some(at(1));
+
+        assert_eq!(
+            usher.check(),
+            Err(String::from(
+                "邀请的一方已得知对端离开，却仍记有待告知的离开"
+            ))
+        );
+        usher.present = true;
+        assert_eq!(usher.check(), Ok(()));
+    }
+
+    #[test]
     fn it_serves_a_source_the_same_way() {
         let mut usher: Strict<Usher<SourceEnd, Ask, ()>> =
             Strict::new(Usher::new(Vec::new(), Ask::Joined, Ask::Left));
@@ -310,5 +524,21 @@ mod tests {
             drain(&mut usher),
             ["Above(Ended(Timeout))", "Below(Right(Left))"]
         );
+
+        // 手机主动要求停止而结束时同样暂不告知。
+        let mut usher: Strict<Usher<SourceEnd, Ask, ()>> =
+            Strict::new(Usher::new(Vec::new(), Ask::Joined, Ask::Left).staying_away(AWAY));
+        drain(&mut usher);
+        usher.handle(
+            at(1),
+            Input::Below(Either::Left(SourceNotice::Offer(SourceOffer::default()))),
+        );
+        drain_at(&mut usher, at(1));
+        usher.handle(
+            at(2),
+            Input::Below(Either::Left(SourceNotice::Ended(EndReason::Requested))),
+        );
+        assert_eq!(drain_at(&mut usher, at(2)), ["Above(Ended(Requested))"]);
+        assert_eq!(usher.next_wake(), Some(at(2) + AWAY));
     }
 }

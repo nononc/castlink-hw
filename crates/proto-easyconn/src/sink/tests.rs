@@ -144,6 +144,14 @@ fn a_time_for_an_empty_answer_that_no_unanswered_request_accounts_for_does_not_p
 }
 
 #[test]
+fn a_request_to_stop_without_the_request_channel_it_came_on_does_not_pass() {
+    assert_eq!(
+        broken(|sink| sink.live.leaving_by = Some(Instant::ORIGIN + LEAVE_WITHIN)),
+        Err(String::from("没有车机的请求通道，却记录有它停止投屏的要求"))
+    );
+}
+
+#[test]
 fn a_recording_asked_for_without_a_downlink_does_not_pass() {
     assert_eq!(
         broken(|sink| sink.live.recording = Some(crate::audio::formats()[0])),

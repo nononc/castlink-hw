@@ -25,6 +25,10 @@
 //! 本次投屏到此结束，向上层报告一次结束。会话要求停止时，关闭本次投屏的各条连接，不报告结束；
 //! 车机再次接入并协商出尺寸之后重新报告能力。
 //!
+//! 车机要求手机停止投屏时（[`crate::command::c2p::REQUEST_APP_STOP`]：使用者在车机上退出了投屏，或车机改用其他连接），
+//! 予以应答；应答被下层取走之后，至迟经过 [`LEAVE_WITHIN`]，本次投屏结束，结束的原因是对端要求停止
+//! （[`EndReason::Requested`]），区别于车机掉线。车机在要求停止之后自行关闭连接时同样如此。
+//!
 //! 业务端口的两条连接是投屏的基础，控制端口与视频端口的连接则不是：驾驶员在车机上切换到其他界面时，车机关闭
 //! 后两条连接而保留业务端口的连接，声音不受影响；回到投屏页面时再重新建立。因此协商出尺寸之后，这两条连接被
 //! 车机关闭不视为结束：已缓存的帧作废，处于按下状态的手指被放开，其间到达的画面不接收；车机随后声明应用
@@ -107,6 +111,9 @@ pub const VIDEO: u16 = 10710;
 pub const PICTURE_RETURN_LIMIT: Duration = Duration::from_secs(10);
 /// 画面中断达到该时长仍未恢复时，向上层报告画面不再显示。
 pub const PICTURE_HIDDEN_AFTER: Duration = Duration::from_millis(1500);
+/// 车机要求停止投屏之后，至多经过该时长即结束本次投屏：对它的应答通常随即被下层取走，
+/// 下层受阻时不为它一直等待。
+pub const LEAVE_WITHIN: Duration = Duration::from_secs(1);
 
 /// 同时识别的手指数：编号从 0 开始。
 const SLOTS: usize = touch::MAX_SLOT as usize + 1;
@@ -289,6 +296,8 @@ struct Live {
     buttons: Debounce,
     /// 车机最近一次在本次投屏的连接上有数据到达的时刻。尚无任何连接发来数据时为 `None`。
     heard: Option<Instant>,
+    /// 车机已要求停止投屏：对它的应答被下层取走时，或到该时刻，结束本次投屏。
+    leaving_by: Option<Instant>,
 }
 
 impl Live {
@@ -318,6 +327,7 @@ impl Live {
             delivered: false,
             buttons: Debounce::default(),
             heard: None,
+            leaving_by: None,
         }
     }
 
@@ -419,6 +429,23 @@ impl Sink {
         self.report(SinkNotice::Ended(reason));
     }
 
+    /// 车机的连接断开时结束的原因：车机此前要求过停止投屏时，是它要求停止，否则是它关闭了连接。
+    /// 车机在要求停止之后可能不等应答即关闭各条连接。
+    fn departure(&self) -> EndReason {
+        match self.live.leaving_by {
+            Some(_) => EndReason::Requested,
+            None => EndReason::PeerClosed,
+        }
+    }
+
+    /// 车机要求过停止投屏，且对它的应答已被下层取走：结束本次投屏。
+    fn leave_if_answered(&mut self) {
+        let answered = |conn: &Conn| conn.outbox.is_empty();
+        if self.live.leaving_by.is_some() && self.live.c2p.as_ref().is_some_and(answered) {
+            self.end(EndReason::Requested);
+        }
+    }
+
     /// 车机在某个端口上建立了连接。业务端口上的连接先保留并等待其发来数据，至多保留 [`FRESH`] 条；其他端口上
     /// 新的连接取代先前的连接。投屏进行中控制端口、视频端口上建立连接，同样视为车机有数据到达。
     fn accepted(&mut self, now: Instant, port: u16, id: ConnId) {
@@ -473,6 +500,9 @@ impl Sink {
         let limit = self.silence_limit();
         if self.live.heard.is_some_and(|heard| now >= heard + limit) {
             return self.end(EndReason::Timeout);
+        }
+        if self.live.leaving_by.is_some_and(|by| now >= by) {
+            return self.end(EndReason::Requested);
         }
         if self.live.hold.is_some_and(|hold| now >= hold) {
             self.answer_empty(now);
@@ -584,7 +614,7 @@ impl Machine for Sink {
                 Some(Role::Fresh) => self.fresh.retain(|fresh| fresh.id != conn),
                 Some(Role::C2P | Role::P2C) => {
                     self.live.forget(conn);
-                    self.end(EndReason::PeerClosed);
+                    self.end(self.departure());
                 }
                 Some(Role::Control) => {
                     self.live.forget(conn);
@@ -617,7 +647,7 @@ impl Machine for Sink {
             }
             Picture::Showing | Picture::Away => None,
         };
-        [silence, picture, self.live.hold]
+        [silence, picture, self.live.hold, self.live.leaving_by]
             .into_iter()
             .flatten()
             .min()
@@ -643,6 +673,7 @@ impl Machine for Sink {
         if let Some(conn) = self.conn_mut(lane) {
             conn.outbox.transfer(budget, out);
         }
+        self.leave_if_answered();
     }
 
     fn check(&self) -> Result<(), String> {
@@ -676,6 +707,9 @@ impl Machine for Sink {
         }
         if self.live.recording.is_some() && self.live.p2c.is_none() {
             return Err(String::from("没有下行通道，却记录有已请求车机开始的录音"));
+        }
+        if self.live.leaving_by.is_some() && self.live.c2p.is_none() {
+            return Err(String::from("没有车机的请求通道，却记录有它停止投屏的要求"));
         }
         Ok(())
     }

@@ -412,6 +412,49 @@ fn a_projection_that_settles_clears_the_failures() {
     assert_eq!(driven.next_wake(), Some(at(63_000)));
 }
 
+/// 车机主动要求停止。
+const CAR_ASKED: (EndReason, Origin) = (EndReason::Requested, Origin::Side(Side::Sink));
+
+#[test]
+fn a_peer_that_asks_to_stop_is_no_failure_however_soon_it_asks() {
+    // 画面送达不足 10 秒。
+    let mut driven = Driven::projecting(at(1_000));
+    let (asked, statuses) = driven.ends(at(2_000), CAR_ASKED);
+    assert_eq!(asked, [Asked::Start]);
+    let waiting = Status {
+        ended: Some(CAR_ASKED),
+        ..status(Phase::Waiting, true, true)
+    };
+    assert_eq!(statuses, [waiting]);
+    assert_eq!(driven.next_wake(), None);
+
+    // 画面始终没有送达。
+    let mut driven = awaiting_the_picture(at(1_000));
+    let (asked, statuses) = driven.ends(at(2_000), CAR_ASKED);
+    assert_eq!(asked, [Asked::Start]);
+    assert_eq!(statuses, [waiting]);
+}
+
+#[test]
+fn a_peer_that_asks_to_stop_clears_the_failures_only_after_a_settled_projection() {
+    let failed_once = |until: u64| {
+        let mut driven = Driven::projecting(at(0));
+        driven.ends(at(100), CAR_LEFT);
+        driven.tick(at(1_100));
+        driven.told(at(1_200), ready(Side::Sink, true));
+        driven.told(at(1_200), ready(Side::Source, true));
+        driven.told(at(1_200), started());
+        let (asked, statuses) = driven.ends(at(until), CAR_ASKED);
+        assert_eq!(asked, [Asked::Start]);
+        statuses.last().map(|status| status.failures)
+    };
+
+    // 开始之后 9.999 秒：既不计为失败，也不清零。
+    assert_eq!(failed_once(11_199), Some(1));
+    // 恰好满 10 秒。
+    assert_eq!(failed_once(11_200), Some(0));
+}
+
 #[test]
 fn held_it_stops_the_session_and_asks_for_nothing_until_released() {
     let mut driven = Driven::projecting(at(0));

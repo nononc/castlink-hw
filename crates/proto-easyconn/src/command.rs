@@ -26,6 +26,8 @@ pub mod c2p {
     /// 车机的自定义数据。车机发送之后等待应答，正文为何均须应答。
     pub const CUSTOM_DATA: u32 = 0x0001_0600;
     pub const SET_PHONE_FTP_BANDWIDTH: u32 = 0x0001_0690;
+    /// 车机要求手机停止投屏：使用者在车机上退出了投屏，或车机改用其他连接。没有正文。
+    pub const REQUEST_APP_STOP: u32 = 0x0001_06F0;
     /// 车机询问手机上的应用能否联网，每两秒一次。
     pub const NETWORKING_CHECK: u32 = 0x0001_0750;
     pub const REMOTE_LOG_REPORT: u32 = 0x0001_0780;

@@ -26,7 +26,8 @@ use proto_easyconn::client_info::PhoneInfo;
 use proto_easyconn::command::{c2p, p2c, sys};
 use proto_easyconn::microphone;
 use proto_easyconn::sink::{
-    Settings, Sink, BUSINESS, CONTROL, PICTURE_HIDDEN_AFTER, PICTURE_RETURN_LIMIT, PULL_HOLD, VIDEO,
+    Settings, Sink, BUSINESS, CONTROL, LEAVE_WITHIN, PICTURE_HIDDEN_AFTER, PICTURE_RETURN_LIMIT,
+    PULL_HOLD, VIDEO,
 };
 use proto_easyconn::status::{focus_body, run_body, Focus, Run};
 use video_framing::annex_b::units;
@@ -132,13 +133,21 @@ impl Driven {
 
     /// 手机在该连接上待发送的各个包。
     fn replies(&mut self, conn: ConnId, kind: Kind) -> Vec<Packet> {
+        let (packets, outputs) = self.taken(conn, kind);
+        assert!(outputs.is_empty(), "拉取不应产生其他动作");
+        packets
+    }
+
+    /// 下层取走手机在该连接上待发送的各个包：各个包，以及取走之后状态机的动作。
+    fn taken(&mut self, conn: ConnId, kind: Kind) -> (Vec<Packet>, Vec<Out>) {
         let mut out = Segments::new();
         self.sink
             .poll_transmit(self.now, conn, 1 << 20, &mut out, &mut Top);
-        assert!(self.drain().is_empty(), "拉取不应产生其他动作");
+        let outputs = self.drain();
         let mut decoder = business::Decoder::new(kind);
         decoder.push(&out.parts().concat());
-        std::iter::from_fn(|| decoder.poll().expect("各包均合乎格式")).collect()
+        let packets = std::iter::from_fn(|| decoder.poll().expect("各包均合乎格式")).collect();
+        (packets, outputs)
     }
 
     /// 视频连接上手机发出的各帧的帧体（不含长度前缀）。与下层相同，反复拉取直至没有所得。
@@ -801,6 +810,74 @@ fn malformed_bytes_on_a_connection_that_has_not_spoken_close_only_that_connectio
     }));
 
     assert_eq!(outputs, [Output::Below(Request::Close { conn: silent })]);
+}
+
+/// 车机在请求通道上要求手机停止投屏。
+fn asks_to_stop(driven: &mut Driven, c2p: ConnId) -> Vec<Out> {
+    driven.send(c2p, Kind::Business, &Packet::command(c2p::REQUEST_APP_STOP))
+}
+
+#[test]
+fn a_car_that_asks_to_stop_is_answered_and_then_the_projection_ends_as_asked_for() {
+    let mut driven = Driven::new();
+    let (c2p, p2c, control) = driven.linked(1280, 720);
+    let video = driven.connect(VIDEO);
+
+    // 应答尚未被下层取走：投屏不结束，至迟在 `LEAVE_WITHIN` 之后结束。
+    assert!(asks_to_stop(&mut driven, c2p).is_empty());
+    assert_eq!(driven.sink.next_wake(), Some(driven.now + LEAVE_WITHIN));
+    // 其他连接被拉取不视为应答已取走。
+    assert_eq!(driven.taken(p2c, Kind::Business), (Vec::new(), Vec::new()));
+
+    let (replies, outputs) = driven.taken(c2p, Kind::Business);
+
+    let [reply] = replies.as_slice() else {
+        panic!("应当恰好应答一个包：{replies:?}");
+    };
+    assert_eq!(reply.command, c2p::REQUEST_APP_STOP + 1);
+    assert!(reply.body.is_empty());
+    assert_eq!(closed(&outputs), [c2p, p2c, control, video]);
+    assert_eq!(ended(&outputs), [EndReason::Requested]);
+    assert_eq!(outputs.len(), 5);
+
+    // 车机再次接入并协商出尺寸，重新报告能力；上一次的要求不带入新的一次投屏。
+    let (c2p, _p2c, _control) = driven.linked(1280, 720);
+    assert_eq!(driven.taken(c2p, Kind::Business), (Vec::new(), Vec::new()));
+    assert_ne!(driven.sink.next_wake(), Some(driven.now + LEAVE_WITHIN));
+}
+
+#[test]
+fn an_answer_the_lower_layer_does_not_take_holds_the_end_back_only_so_long() {
+    let mut driven = Driven::new();
+    let (c2p, p2c, control) = driven.linked(1280, 720);
+    asks_to_stop(&mut driven, c2p);
+
+    assert!(driven.advance(LEAVE_WITHIN - MS).is_empty());
+    // 车机重复要求时期限不顺延。
+    assert!(asks_to_stop(&mut driven, c2p).is_empty());
+    let outputs: Vec<Out> = driven.advance(MS).into_iter().map(|(_, out)| out).collect();
+
+    assert_eq!(closed(&outputs), [c2p, p2c, control]);
+    assert_eq!(ended(&outputs), [EndReason::Requested]);
+}
+
+#[test]
+fn a_car_that_closes_its_connections_after_asking_to_stop_is_not_taken_to_have_dropped() {
+    for downlink_goes in [false, true] {
+        let mut driven = Driven::new();
+        let (c2p, p2c, control) = driven.linked(1280, 720);
+        asks_to_stop(&mut driven, c2p);
+        let (gone, left) = if downlink_goes {
+            (p2c, c2p)
+        } else {
+            (c2p, p2c)
+        };
+
+        let outputs = driven.feed(Input::Below(Notice::Closed { conn: gone }));
+
+        assert_eq!(closed(&outputs), [left, control]);
+        assert_eq!(ended(&outputs), [EndReason::Requested]);
+    }
 }
 
 #[test]

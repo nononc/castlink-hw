@@ -15,7 +15,8 @@
 //! 失败与暂缓（[`Policy`]）：画面开始送达之后不足 `settled` 即结束，投屏已开始而画面始终没有送达即结束，
 //! 或尚未开始即因两侧无法协商一致而结束，计为一次失败。失败之后暂缓的时长自 `rest` 起，连续失败时逐次加倍，
 //! 至多 `most_rest`。画面送达满 `settled` 之后结束时，连续失败的次数清零。两侧尚未到齐时其中一侧离开，
-//! 没有开始过投屏：既不计为失败，也不清零。
+//! 没有开始过投屏：既不计为失败，也不清零。对端主动要求停止而结束时（[`EndReason::Requested`]）不计为失败，
+//! 画面送达未满 `settled` 时也不清零。
 //!
 //! 状态（[`Status`]）：所处的阶段，画面是否在送达，两侧的对端各自是否已经可以投屏，最近一次结束的原因与来源，
 //! 连续失败的次数。
@@ -171,8 +172,13 @@ impl Supervisor {
         if self.status.phase == Phase::Held {
             return;
         }
-        let failed = match flowed {
-            Some(since) => now.saturating_duration_since(since) < self.policy.settled,
+        // 画面送达过时，送达是否已满 `settled`。
+        let settled =
+            flowed.map(|since| now.saturating_duration_since(since) >= self.policy.settled);
+        let failed = match settled {
+            // 对端主动要求停止不是失败。
+            _ if reason == EndReason::Requested => false,
+            Some(settled) => !settled,
             // 已开始而画面始终没有送达，或尚未开始即无法协商一致。
             None => {
                 self.status.phase == Phase::Projecting || reason == EndReason::NegotiationFailed
@@ -182,7 +188,7 @@ impl Supervisor {
             self.status.failures += 1;
             self.status.phase = Phase::Resting(now + self.rest());
         } else {
-            if flowed.is_some() {
+            if settled == Some(true) {
                 self.status.failures = 0;
             }
             self.start();

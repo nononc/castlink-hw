@@ -194,6 +194,61 @@ fn the_car_hanging_up_ends_the_box_side() {
     assert_eq!(scene.sim.census().links, 0);
 }
 
+/// 车机在请求通道上要求手机停止投屏。
+fn asks_to_stop(scene: &mut Scene) {
+    let stop = Packet::command(c2p::REQUEST_APP_STOP);
+    scene.sim.command(scene.car, Command::Ask(stop));
+}
+
+#[test]
+fn a_car_that_asks_to_stop_gets_its_answer_and_the_box_side_ends_as_asked_for() {
+    let mut scene = projecting(Sim::new(1));
+
+    asks_to_stop(&mut scene);
+    scene.sim.run_for(Duration::from_secs(1));
+
+    // 车机先得到应答，各条连接随后由转接盒关闭；车机并不主动关闭连接。
+    assert_eq!(
+        scene.sim.take_events(scene.car),
+        [
+            Event::Answered(Packet::command(c2p::REQUEST_APP_STOP + 1)),
+            Event::Ended
+        ]
+    );
+    assert_eq!(
+        scene.sim.take_events(scene.boxed),
+        [SinkNotice::Ended(EndReason::Requested)]
+    );
+    assert_eq!(scene.sim.census().links, 0);
+}
+
+#[test]
+fn in_harsh_worlds_a_car_that_asks_to_stop_is_never_taken_to_have_dropped() {
+    sweep(0..60, |seed| {
+        let mut scene = scene(Sim::harsh(seed), Manner::default());
+        scene.sim.command(scene.car, Command::Dial);
+        scene.sim.run_for(Duration::from_secs(10));
+        scene.sim.take_events(scene.car);
+        scene.sim.take_events(scene.boxed);
+
+        asks_to_stop(&mut scene);
+        scene.sim.run_for(Duration::from_secs(10));
+
+        // 各条连接的快慢不同：其他连接的关闭先于应答到达时，车机已按断开处理，不再读取应答。
+        let answer = Event::Answered(Packet::command(c2p::REQUEST_APP_STOP + 1));
+        let seen = scene.sim.take_events(scene.car);
+        assert!(
+            seen == [answer, Event::Ended] || seen == [Event::Ended],
+            "种子 {seed}：{seen:?}"
+        );
+        assert_eq!(
+            scene.sim.take_events(scene.boxed),
+            [SinkNotice::Ended(EndReason::Requested)],
+            "种子 {seed}"
+        );
+    });
+}
+
 #[test]
 fn the_whole_exchange_runs_in_harsh_worlds() {
     sweep(0..60, |seed| {

@@ -15,7 +15,7 @@ use crate::client_info::CarInfo;
 use crate::command::{c2p, sys};
 use crate::status::{self, Focus};
 
-use super::Sink;
+use super::{Sink, LEAVE_WITHIN};
 
 /// 握手所用的命令号（不在业务命令表中，属于会话建立）。
 const LINK_C2P: u32 = 0x0001_0000;
@@ -62,6 +62,7 @@ impl Sink {
                 | c2p::CAR_STATUS
                 | c2p::AUDIO_CONFIG
                 | c2p::NIGHT_MODE
+                | c2p::REQUEST_APP_STOP
                 | button::COMMAND
         ) || c2p::is_acknowledged_unread(command);
         let reply = if c2p::is_one_way(command) {
@@ -118,6 +119,10 @@ impl Sink {
                 if let Some(routing) = Routing::parse(&packet.body) {
                     self.live.car.route(routing);
                 }
+            }
+            // 应答先交给下层，本次投屏随后结束（见 `Sink::leave_if_answered`）。
+            c2p::REQUEST_APP_STOP => {
+                self.live.leaving_by.get_or_insert(now + LEAVE_WITHIN);
             }
             c2p::NIGHT_MODE => {
                 if let Some(night) = status::night(&packet.body) {

@@ -14,10 +14,14 @@
 //!   复用通道的设备一侧之上，下方是 USB 功能，上方是接收端的边界。
 //!
 //! 各种传输方式下，亿连扮演手机的状态机及其设定相同。
+//!
+//! 车机主动要求停止投屏之后（使用者在车机上退出了投屏），[`STAY_AWAY`] 之内不再邀请它：
+//! 随即邀请等于把它刚退出的投屏重新拉起。
 
 mod describe;
 
 use std::net::{IpAddr, SocketAddr};
+use std::time::Duration;
 
 use box_model::endpoint::SinkEnd;
 use box_supervisor::Usher;
@@ -35,6 +39,15 @@ pub use describe::describe;
 /// 对车机扮演手机时的设定。
 pub use proto_easyconn::sink::Settings;
 
+/// 车机主动要求停止投屏之后，经过该时长才再次邀请它。
+pub const STAY_AWAY: Duration = Duration::from_secs(600);
+
+/// 转告车机去留的一层。`opening` 在开始时下达给邀请的一方；车机接入时下达 `joined`，离开时下达 `left`，
+/// 它主动要求停止投屏时经过 [`STAY_AWAY`] 才下达 `left`。
+fn usher<C: Clone, V>(opening: Vec<C>, joined: C, left: C) -> Usher<SinkEnd, C, V> {
+    Usher::new(opening, joined, left).staying_away(STAY_AWAY)
+}
+
 /// 亿连扮演手机的状态机与邀请车机的状态机并排，其上是转告车机去留的一层。
 pub type Invited = Stack<Beside<Sink, Inviter>, Usher<SinkEnd, invite::Command, invite::Event>>;
 
@@ -45,7 +58,7 @@ pub fn invited(car: IpAddr, package: &str, settings: sink::Settings) -> Invited 
     let inviter = Inviter::new(invite::Settings {
         package: package.to_string(),
     });
-    let usher = Usher::new(
+    let usher = usher(
         Vec::from([invite::Command::Invite { car }]),
         invite::Command::Joined,
         invite::Command::Left,
@@ -97,7 +110,7 @@ where
     let approach = Approach::new(approach::Settings { hotspot });
     let found = Beside::new(inviter, Browser::new());
     let parts = Beside::new(negotiator, Beside::new(station, found));
-    let usher = Usher::new(
+    let usher = usher(
         Vec::new(),
         approach::Command::Joined,
         approach::Command::Left,
