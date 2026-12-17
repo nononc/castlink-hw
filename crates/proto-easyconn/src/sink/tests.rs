@@ -1,0 +1,133 @@
+//! 内部条件的核对：投屏经过的各个状态满足这些条件，条件被破坏时能够发现。
+
+use super::*;
+use crate::capture::Config;
+
+fn sink() -> Sink {
+    Sink::new(Settings::default())
+}
+
+fn conn(id: u32) -> Conn {
+    Conn::new(ConnId(id), Kind::Control)
+}
+
+fn frame() -> VideoFrame {
+    VideoFrame {
+        data: Bytes::from_static(b"frame"),
+        keyframe: true,
+        received: Instant::ORIGIN,
+    }
+}
+
+fn kept() -> Waiting {
+    Waiting::with(frame(), &Bytes::new())
+}
+
+fn broken(change: impl FnOnce(&mut Sink)) -> Result<(), String> {
+    let mut sink = sink();
+    change(&mut sink);
+    sink.check()
+}
+
+#[test]
+fn the_states_a_projection_passes_through_satisfy_the_check() {
+    let waiting = sink();
+    let mut showing = sink();
+    showing.live.car.configure(Config::h264(1280, 720));
+    showing.live.offered = showing.live.car.basis(showing.settings.max_frame_rate);
+    showing.live.video = Some(conn(4));
+    showing.live.backlog.push_back(kept());
+    showing.live.wanted = 2;
+    let mut away = sink();
+    away.live.picture = Picture::Away;
+    away.live.hidden = true;
+
+    for sound in [waiting, showing, away] {
+        assert_eq!(sound.check(), Ok(()));
+    }
+}
+
+#[test]
+fn more_silent_connections_or_more_frames_than_allowed_do_not_pass() {
+    assert_eq!(
+        broken(|sink| sink.fresh = (0..=FRESH).map(|id| conn(id as u32)).collect()),
+        Err(String::from("业务端口上保留的新连接超过了上限"))
+    );
+    assert_eq!(
+        broken(|sink| {
+            for _ in 0..=sink.settings.backlog {
+                sink.live.backlog.push_back(kept());
+            }
+        }),
+        Err(String::from("缓存的帧超过了上限"))
+    );
+}
+
+#[test]
+fn frames_kept_while_only_a_keyframe_will_do_or_while_nothing_shows_do_not_pass() {
+    assert_eq!(
+        broken(|sink| {
+            sink.live.awaiting_keyframe = true;
+            sink.live.backlog.push_back(kept());
+        }),
+        Err(String::from("等待关键帧期间仍缓存有帧"))
+    );
+    assert_eq!(
+        broken(|sink| {
+            sink.live.picture = Picture::Away;
+            sink.live.backlog.push_back(kept());
+        }),
+        Err(String::from("画面不在显示，却缓存有帧"))
+    );
+}
+
+#[test]
+fn a_capability_that_differs_from_what_is_known_of_the_car_does_not_pass() {
+    let mismatch = Err(String::from("向上层报告的能力与对车机的了解不符"));
+    assert_eq!(
+        broken(|broken| {
+            let mut other = Car::default();
+            other.configure(Config::h264(800, 480));
+            broken.live.offered = other.basis(30);
+        }),
+        mismatch
+    );
+    // 车机给出了视频配置而没有随之报告。
+    assert_eq!(
+        broken(|sink| sink.live.car.configure(Config::h264(1280, 720))),
+        mismatch
+    );
+}
+
+#[test]
+fn fingers_held_without_a_view_do_not_pass() {
+    assert_eq!(
+        broken(|sink| {
+            sink.live.held[0] = Some(Point {
+                x: Ratio::of(0, 2),
+                y: Ratio::of(0, 2),
+            });
+        }),
+        Err(String::from("没有视图，却记录有处于按下状态的手指"))
+    );
+}
+
+#[test]
+fn frames_owed_without_a_video_connection_or_a_picture_shown_but_reported_hidden_do_not_pass() {
+    assert_eq!(
+        broken(|sink| sink.live.wanted = 1),
+        Err(String::from("没有视频连接，却记录有车机请求过的帧"))
+    );
+    assert_eq!(
+        broken(|sink| sink.live.hidden = true),
+        Err(String::from("画面在显示，向上层报告的却是不显示"))
+    );
+}
+
+#[test]
+fn a_recording_asked_for_without_a_downlink_does_not_pass() {
+    assert_eq!(
+        broken(|sink| sink.live.recording = Some(crate::audio::formats()[0])),
+        Err(String::from("没有下行通道，却记录有已请求车机开始的录音"))
+    );
+}

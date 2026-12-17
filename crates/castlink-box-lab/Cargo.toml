@@ -1,0 +1,21 @@
+[package]
+name = "castlink-box-lab"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+adapters-linux.workspace = true
+box-model.workspace = true
+box-ports.workspace = true
+box-runtime.workspace = true
+box-types.workspace = true
+castlink-box.workspace = true
+proto-carplay.workspace = true
+proto-easyconn.workspace = true
+
+[dev-dependencies]
+link-mdns.workspace = true
+
+[lints]
+workspace = true

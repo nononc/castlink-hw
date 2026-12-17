@@ -1,0 +1,15 @@
+[package]
+name = "link-mdns"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+box-types.workspace = true
+bytes.workspace = true
+
+[dev-dependencies]
+box-sim.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,772 @@
+//! CarPlay 扮演车机的会话状态机：转接盒对手机扮演车机，手机接入后开始投屏。
+//!
+//! 下方是字节流（手机建立的各条连接）、数据报（时间同步与声音）与配对记录（[`Records`]）；上方是中间模型的
+//! 内容源边界（[`SourceEnd`]）：报告能力与手机送来的内容，接受计划。
+//!
+//! 各端口在构造时即开始监听或绑定。手机建立的连接有三种，各使用一个端口：
+//!
+//! 1. 控制端口（[`CONTROL`]）：承载配对与验证，此后的请求均加密（见 [`crate::control`]）。一条控制连接通过验证
+//!    即构成一次呼叫；手机再建立一条控制连接并通过验证时，新的呼叫取代当前呼叫：被取代的呼叫名下的连接
+//!    全部关闭，不向上层报告结束。早于当前呼叫的控制连接建立的连接已被手机放弃，即使随后通过验证也不能
+//!    取代当前呼叫，予以关闭。未通过验证的连接至多保留 [`MOST_UNVERIFIED`] 条，超出时关闭其中最早的一条。
+//!    配对与验证中的公钥运算交给运行环境执行（[`Task`]）。已配对的手机有变化时，把整份记录交给下层保存。
+//! 2. 事件端口（[`EVENTS`]）：呼叫建立会话（不带流的 `SETUP`）时，配件在应答中给出该端口；手机随后建立连接，
+//!    配件在该连接上发送命令（见 [`crate::events`]）。
+//! 3. 画面端口（[`SCREEN`]）：手机在带流的 `SETUP` 中请求打开画面流，配件在应答中给出该端口；手机随后建立
+//!    连接并发送画面（见 [`crate::screen`]）。同一次呼叫中再次打开画面流时，先前的画面连接被关闭。
+//!
+//! 当前呼叫尚未开放的端口上建立的连接立即关闭；同一端口上再建立一条连接时，新连接取代先前的连接。
+//!
+//! 能力与计划：配件的能力不取决于手机，手机按配件在能力表中报告的屏幕参数生成画面。呼叫建立后，向上层报告
+//! 能力（[`SourceNotice::Offer`]）；能力表以及建立会话、打开流的应答均按会话下达的计划
+//! （[`SourceRequest::Start`]）生成，计划尚未下达时，当前呼叫的此类请求暂缓应答，待计划下达后应答。
+//! 能力表只应答给当前呼叫；其他连接请求能力表时，关闭该连接。计划中没有画面，或画面尺寸超出手机可生成的范围
+//! （见 [`info::SIZES`]）时，以协商失败结束（[`EndReason::NegotiationFailed`]）。
+//! 没有呼叫时下达的计划已经过时，予以忽略。
+//!
+//! 投屏期间计划变更时，当前呼叫所依据的能力表已经失效：关闭其名下的连接，等待手机重新接入并构成新的呼叫，
+//! 其间不向上层报告；超过 [`RETURN_LIMIT`] 仍未接入时，以对端不再应答结束（[`EndReason::Timeout`]）。
+//!
+//! 画面：参数集齐备时以及此后每次变化时，向上层报告一次配置。画面自关键帧起向上层交付；参数集单独更换
+//! （未随一帧画面一同到达）之后，同样等待下一个关键帧。等待关键帧期间收到无法解码的画面时，向手机请求关键帧。
+//!
+//! 车机的回馈经当前呼叫的事件连接发送给手机：
+//!
+//! - 触控转换为触控屏的报告（见 [`crate::touch`]），位置按计划中的画面尺寸换算为像素。
+//! - 按键与旋钮各转换为「按下、随即归位」两份报告（见 [`crate::hid`]），在按下时发送；抬起时不再发送。
+//!   语音键不使用报告：按下与松开各发送一条命令。
+//! - 请求关键帧：是否发送、此后是否重试由 [`crate::keyframes`] 决定。此时没有事件连接的，记为待发送，
+//!   事件连接建立时发送。
+//! - 昼夜模式：变化时通知手机。已记录的昼夜模式不随呼叫结束而清除，每条事件连接建立后首先发送一次。
+//! - 车机无法播放媒体声音（车机切换到了其他音源）：从手机接管主声音（见 [`crate::modes`]），手机随之停止
+//!   播放；恢复后归还。持有主声音期间，每条事件连接建立后首先发送一次「接管」；当前呼叫中发送过「接管」
+//!   而此时并未持有的，新的事件连接上发送一次「归还」，因为先前连接上排队的命令未必已送达手机。
+//!   手机在当前呼叫的控制连接上声明主声音归配件之后，又声明归手机，表示用户在手机界面上收回了主声音：
+//!   此后不再视为持有，也不再发送「归还」。手机声明归配件之前的声明不视为收回：发送「接管」的同时，
+//!   手机可能因其他原因发来一条主声音仍归手机的声明；呼叫更换后，须由手机在新的呼叫中重新声明。
+//!   是否持有主声音不延续到下一次投屏。其他各路声音能否播放不通知手机：来电与语音助手只是借用主声音，
+//!   协议中没有禁止借用的表达方式。
+//! - 车机是否正在显示投屏不通知手机。
+//!
+//! 没有事件连接时收到的触控与按键无法发送，也不保留：此时按下的手指作废，直到其抬起为止均被忽略。
+//! 事件连接断开时仍处于按下状态的手指同样作废，下一条事件连接上首先发送一份所有触点均已抬起的报告。
+//! 手机不接收事件连接上的命令、排队的命令过多时，以当前呼叫的连接违反协议结束。
+//!
+//! 声音（见 [`crate::audio`]）：手机在带流的 `SETUP` 中请求打开一路声音，配件在应答中给出该种流的数据端口与
+//! 控制端口（见 [`sound_ports`]），二者均为数据报端口。每种流同时至多打开一路，再次打开时先前的一路被关闭；
+//! 手机指定的格式无法识别时不打开。只接收来自当前呼叫的手机地址的包；无法解密的包、时间戳不晚于上一包的包
+//! 被丢弃。手机指定的格式未经压缩，且与计划中该路（流的种类与用途对应哪一路声音见 [`streams::lane`]）的
+//! 格式相同时，该路声音向上层交付：第一包之前报告该路开始出声，流关闭（`TEARDOWN`、同种流再次打开、
+//! 呼叫结束）时报告该路停止。两种流对应同一路声音时，先出声的一种占用该路，在它关闭之前另一种的声音
+//! 不向上层交付。控制端口上收到的数据报不作处理。手机查询各路声音的近况（`/feedback`）时，应答每一路
+//! 最近接收的一包的时间戳与当前时刻。
+//!
+//! 麦克风：麦克风的声音与手机的声音同属一路流，格式相同，报告的能力中因此声明麦克风与语音助手、通话两路
+//! 共用格式。手机在一路声音上请求车机麦克风的声音（见 [`streams::Audio::microphone`]），且指定的格式是计划中
+//! 麦克风的格式之一时，按该格式向上层报告手机开始使用麦克风；该路关闭、手机明确撤回请求或呼叫结束时，报告手机
+//! 停止使用麦克风。同种流再次打开且仍以同一种格式请求时不重复报告，格式更换时先报告停止、再按新的格式报告
+//! 开始。会话转来的麦克风声音转换为线上的字节序并封包
+//! （见 [`audio::Sender`]），从该路的数据端口发送到手机给出的端口；没有任何一路在请求，或数据不是整数个
+//! 采样时，不发送。
+//!
+//! 时间同步（见 [`crate::timing`]）使用数据报端口 [`TIMING`]，每次呼叫各有一只时钟，起点为运行环境给出的时刻。
+//! 只处理来自当前呼叫的手机地址的报文：手机询问时间时应答；手机在建立会话时给出了它的时间同步端口的，
+//! 此后只处理来自该端口的报文，并且每隔 [`timing::INTERVAL`] 向该端口询问一次，按应答校正时钟。
+//!
+//! 结束：当前呼叫的控制连接被手机关闭时，向上层报告结束（[`EndReason::PeerClosed`]）；当前呼叫的任一连接上
+//! 收到违反协议的字节，或手机不取走控制连接上的应答、积压超过 [`MOST_UNSENT`] 时，同样报告结束
+//! （[`EndReason::Internal`]）。画面流中的一条记录开始到达之后经过 [`RECORD_LIMIT`] 仍未到齐时也是如此：
+//! 记录的长度一旦读错，此后到达的字节全部被当作该记录的正文，画面不再出现，而连接本身并无异样。报告结束之后，当前呼叫名下的连接全部关闭，计划作废；下一次呼叫建立时重新
+//! 报告能力。事件连接、画面连接被手机关闭不视为结束：手机可以重新建立连接，也可以用 `TEARDOWN` 关闭
+//! 画面流而保留呼叫。会话要求停止（[`SourceRequest::Stop`]）时同样关闭当前呼叫名下的连接、计划作废，
+//! 但不报告结束。
+//!
+//! 未通过验证的连接不属于任何呼叫：这类连接上收到违反协议的字节或被手机关闭时，只关闭该连接本身；
+//! 呼叫结束、会话要求停止、计划变更均不影响这类连接。
+//!
+//! 本模块分为几个部分：会话状态机本身（各个端口、计划、向上层的报告与结束）在本文件；
+//! `call` 是一次呼叫及其名下的事件连接、画面流、各路声音、麦克风与时间同步；`viewing` 是画面连接上
+//! 画面的解析；`desk` 是已建立的各条连接及其归属。
+//!
+//! 参照 CastLink 的 `Sources/MediaSources/CarPlayLoopback/CarPlayLoopbackSource.swift` 与同目录的
+//! `CallDesk.swift` 写成，见仓库根目录的 `THIRD_PARTY_NOTICES.md`。
+
+mod call;
+mod desk;
+mod viewing;
+
+use alloc::boxed::Box;
+use alloc::collections::VecDeque;
+use alloc::string::String;
+use alloc::vec::Vec;
+use core::convert::Infallible;
+use core::fmt;
+use core::mem;
+use core::net::SocketAddr;
+use core::time::Duration;
+
+use box_model::audio::{Format, Lane, PerLane};
+use box_model::capability::{MicrophoneAccepted, Plan, Sizes, SourceOffer, VideoOffered};
+use box_model::display::Appearance;
+use box_model::endpoint::{Feedback, SourceEnd, SourceNotice, SourceRequest};
+use box_model::input::InputKinds;
+use box_model::status::EndReason;
+use box_model::video::Codec;
+use box_types::datagram::{self, Datagrams};
+use box_types::stream::{ConnId, Notice, Request, Streams};
+use box_types::{
+    Both, Boundary, Either, Input, InputOf, Instant, Job, Machine, Output, OutputOf, Segments,
+    Supply,
+};
+use bytes::BytesMut;
+
+use crate::control::{Asked, Event, Keys};
+use crate::entropy::Entropy;
+use crate::info::{self, Profile};
+use crate::modes::{self, Entity};
+use crate::pairing::{Identity, Phones, Shared, Work, Worked};
+use crate::plist::Value;
+use crate::streams::{self, Kind};
+use crate::timing::Stamp;
+
+use self::call::{Aftermath, Call, Greeting};
+use self::desk::Desk;
+
+/// 控制端口。
+pub const CONTROL: u16 = 7000;
+/// 画面端口。
+pub const SCREEN: u16 = 7100;
+/// 事件端口。
+pub const EVENTS: u16 = 7200;
+/// 时间同步端口，数据报。
+pub const TIMING: u16 = 7010;
+
+const PORTS: [u16; 3] = [CONTROL, SCREEN, EVENTS];
+
+/// 一种声音流的数据端口与控制端口，二者均为数据报端口。
+pub fn sound_ports(kind: Kind) -> (u16, u16) {
+    match kind {
+        Kind::Main => (7300, 7301),
+        Kind::Alternate => (7302, 7303),
+        Kind::MainHigh => (7304, 7305),
+    }
+}
+
+/// 未通过验证的控制连接的保留数量上限。
+pub const MOST_UNVERIFIED: usize = 4;
+/// 一条控制连接上手机尚未取走的应答的字节数上限。
+pub const MOST_UNSENT: usize = 1024 * 1024;
+/// 计划变更、当前呼叫被关闭之后，等待手机重新接入并构成新的呼叫的最长时间。
+pub const RETURN_LIMIT: Duration = Duration::from_secs(15);
+/// 画面流中的一条记录自开始到达至到齐的最长时间。手机的一条记录是一次写入，应当随即到齐。
+pub const RECORD_LIMIT: Duration = Duration::from_secs(5);
+
+/// 配对记录边界：已配对的手机有变化时，上层把整份记录交给下层保存。没有报告，没有通道。
+pub enum Records {}
+
+impl Boundary for Records {
+    type Request = Phones;
+    type Notice = Infallible;
+    type Lane = Infallible;
+}
+
+/// 一条控制连接交出的计算。
+pub struct Task {
+    conn: ConnId,
+    work: Box<Work>,
+}
+
+impl fmt::Debug for Task {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "Task({:?})", self.conn)
+    }
+}
+
+/// [`Task`] 的结果，及其所属的连接。
+pub struct Finished {
+    conn: ConnId,
+    worked: Worked,
+}
+
+impl Job for Task {
+    type Done = Finished;
+
+    fn run(self) -> Finished {
+        Finished {
+            conn: self.conn,
+            worked: self.work.run(),
+        }
+    }
+}
+
+/// 转接盒一侧的设定。
+pub struct Settings {
+    /// 在手机上显示的名称。
+    pub name: String,
+    /// 设备标识，格式同以冒号分隔的 MAC 地址。
+    pub device_id: String,
+    /// 配件的长期身份。
+    pub identity: Identity,
+    /// 配对口令。
+    pub pin: String,
+    /// 本次运行的随机数种子，取自操作系统。
+    pub seed: [u8; 32],
+    /// 屏幕的物理宽度，单位为毫米。
+    pub width_mm: u16,
+    /// 方向盘位于右侧。
+    pub right_hand_drive: bool,
+    /// 单调时刻的起点（[`Instant::ORIGIN`]）对应的时刻，采用时间同步所用的表示，由运行环境给出。
+    pub epoch: Stamp,
+}
+
+/// 从手机接管主声音的进度。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Hold {
+    /// 未接管：主声音按常规归手机。
+    Not,
+    /// 须向手机发送「接管」，手机尚未确认。
+    Asked,
+    /// 当前呼叫的手机已声明主声音归配件。
+    Held,
+}
+
+impl Hold {
+    /// 手机声明主声音的归属之后的进度。
+    fn told(self, owner: Option<Entity>) -> Hold {
+        match (self, owner) {
+            (Hold::Asked, Some(Entity::Accessory)) => Hold::Held,
+            (Hold::Held, Some(Entity::Phone)) => Hold::Not,
+            (hold, _) => hold,
+        }
+    }
+
+    /// 呼叫结束之后的进度：手机此前的确认不再有效。
+    fn hung_up(self) -> Hold {
+        match self {
+            Hold::Held => Hold::Asked,
+            hold => hold,
+        }
+    }
+
+    fn taken(self) -> bool {
+        self != Hold::Not
+    }
+}
+
+/// CarPlay 扮演车机的会话状态机。
+pub struct Receiver {
+    settings: Settings,
+    /// 已配对的手机。
+    phones: Phones,
+    entropy: Entropy,
+    outputs: VecDeque<OutputOf<Receiver>>,
+    /// 按会话下达的计划生成的能力表。
+    profile: Option<Profile>,
+    /// 计划变更、当前呼叫被关闭的时刻：自该时刻起等待手机重新接入。
+    returning: Option<Instant>,
+    /// 车机的界面当前处于夜间模式。
+    night: bool,
+    hold: Hold,
+    desk: Desk,
+}
+
+impl Receiver {
+    /// `phones` 是上一次交给下层保存的配对记录。
+    pub fn new(settings: Settings, phones: Phones) -> Self {
+        let mut receiver = Receiver {
+            entropy: Entropy::new(settings.seed),
+            settings,
+            phones,
+            outputs: VecDeque::new(),
+            profile: None,
+            returning: None,
+            night: false,
+            hold: Hold::Not,
+            desk: Desk::default(),
+        };
+        for port in PORTS {
+            receiver.below(Request::Listen { port });
+        }
+        receiver.datagram(datagram::Request::Bind { port: TIMING });
+        for (data, control) in Kind::ALL.map(sound_ports) {
+            receiver.datagram(datagram::Request::Bind { port: data });
+            receiver.datagram(datagram::Request::Bind { port: control });
+        }
+        receiver
+    }
+
+    fn below(&mut self, request: Request) {
+        let request = Either::Left(Either::Left(request));
+        self.outputs.push_back(Output::Below(request));
+    }
+
+    fn datagram(&mut self, request: datagram::Request) {
+        let request = Either::Left(Either::Right(request));
+        self.outputs.push_back(Output::Below(request));
+    }
+
+    fn report(&mut self, notice: SourceNotice) {
+        self.outputs.push_back(Output::Above(notice));
+    }
+
+    fn close(&mut self, conn: ConnId) {
+        self.below(Request::Close { conn });
+    }
+
+    /// 向上层报告能力：手机可生成的任意尺寸的画面，两种编码方式均可；各路声音的若干种未压缩格式，
+    /// 麦克风与语音助手、通话两路共用格式；触控、按键、旋钮均接受。
+    fn offer(&mut self) {
+        let pcm = |sample_rate, channels| Format {
+            sample_rate,
+            channels,
+        };
+        let stereo = Vec::from([pcm(48_000, 2), pcm(44_100, 2)]);
+        let speech = Vec::from([pcm(16_000, 1), pcm(24_000, 1), pcm(8_000, 1)]);
+        self.report(SourceNotice::Offer(SourceOffer {
+            video: Some(VideoOffered {
+                codecs: Vec::from([Codec::H264, Codec::H265]),
+                sizes: Sizes::Within(info::SIZES),
+                max_frame_rate: info::FASTEST,
+            }),
+            audio: PerLane {
+                media: stereo.clone(),
+                guidance: stereo,
+                voice: Vec::from([pcm(24_000, 1), pcm(16_000, 1)]),
+                call: speech,
+            },
+            microphone: MicrophoneAccepted::SameAsSpeech,
+            inputs: InputKinds {
+                touch: true,
+                keys: true,
+                rotary: true,
+            },
+        }));
+    }
+
+    /// 执行处理一件事附带产生的动作：关闭连接，向上层报告内容。
+    fn settle(&mut self, aftermath: Aftermath) {
+        for conn in aftermath.closing {
+            self.close(conn);
+        }
+        for content in aftermath.said {
+            self.report(SourceNotice::Content(content));
+        }
+    }
+
+    /// 关闭当前呼叫名下的连接；该呼叫正在出声的各路停止，正在使用的麦克风停止使用。
+    fn hang_up(&mut self) {
+        let left = self.desk.leave();
+        self.hold = self.hold.hung_up();
+        self.settle(left);
+    }
+
+    /// 本次投屏不再继续：关闭当前呼叫名下的连接，计划作废。
+    fn reset(&mut self) {
+        self.hang_up();
+        self.profile = None;
+        self.returning = None;
+        self.hold = Hold::Not;
+    }
+
+    /// 本次投屏到此结束，向上层报告结束。
+    fn end(&mut self, reason: EndReason) {
+        self.reset();
+        self.report(SourceNotice::Ended(reason));
+    }
+
+    /// 会话下达了计划。
+    fn start(&mut self, now: Instant, plan: &Plan) {
+        if self.desk.call.is_none() && self.returning.is_none() {
+            return;
+        }
+        let Some(video) = plan.video.filter(|video| info::SIZES.includes(video.size)) else {
+            return self.end(EndReason::NegotiationFailed);
+        };
+        let profile = Profile {
+            name: self.settings.name.clone(),
+            device_id: self.settings.device_id.clone(),
+            size: video.size,
+            max_frame_rate: video.frame_rate,
+            width_mm: self.settings.width_mm,
+            audio: plan.audio.clone(),
+            microphone: plan.microphone.clone(),
+            hevc: video.codec == Codec::H265,
+            right_hand_drive: self.settings.right_hand_drive,
+        };
+        if self.profile.as_ref() == Some(&profile) {
+            return;
+        }
+        if self.profile.replace(profile).is_some() {
+            self.hang_up();
+            self.returning.get_or_insert(now);
+            return;
+        }
+        let call = self.desk.call.as_mut();
+        let held = call.and_then(|call| Some((call.control, call.held.take()?)));
+        if let Some((conn, asked)) = held {
+            self.reply(now, conn, asked);
+            self.serve(now, conn);
+        }
+    }
+
+    /// 到达唤醒时刻的处理：等待手机重新接入超过时限时，以对端不再应答结束；需要再次向手机请求关键帧时，发出请求。
+    fn advance(&mut self, now: Instant) {
+        if self
+            .returning
+            .is_some_and(|since| now >= since + RETURN_LIMIT)
+        {
+            return self.end(EndReason::Timeout);
+        }
+        let call = self.desk.call.as_mut();
+        let asked = call.map_or(Ok(()), |call| call.advance(now));
+        if asked.is_err() {
+            return self.end(EndReason::Internal);
+        }
+        let call = self.desk.call.as_mut();
+        if let Some(probe) = call.and_then(|call| call.probe(now)) {
+            self.datagram(probe);
+        }
+    }
+
+    /// 某个数据报端口上收到一份数据报：属于时间同步，或属于某一种声音流。其他端口上收到的不作处理。
+    fn received(&mut self, now: Instant, port: u16, from: SocketAddr, payload: &[u8]) {
+        let Some(call) = &mut self.desk.call else {
+            return;
+        };
+        if port == TIMING {
+            if let Some(reply) = call.timed(now, from, payload) {
+                self.datagram(reply);
+            }
+            return;
+        }
+        let sound = Kind::ALL
+            .into_iter()
+            .find(|kind| sound_ports(*kind).0 == port);
+        if let Some(kind) = sound {
+            let outputs = &mut self.outputs;
+            let report = |content| outputs.push_back(Output::Above(SourceNotice::Content(content)));
+            call.sounded(now, kind, from, payload, report);
+        }
+    }
+
+    /// 会话转来车机的一项回馈。昼夜模式予以记录，变化时才发送；媒体声音能否播放在有计划时予以记录，变化时才发送；
+    /// 其他回馈须有呼叫与计划才能发送。
+    fn feedback(&mut self, now: Instant, feedback: Feedback) {
+        let said = match (feedback, &mut self.desk.call, &self.profile) {
+            (Feedback::Appearance(appearance), call, _) => {
+                let night = appearance == Appearance::Night;
+                let changed = mem::replace(&mut self.night, night) != night;
+                let call = call.as_mut().filter(|_| changed);
+                call.map_or(Ok(()), |call| call.say(|events| events.night(night)))
+            }
+            (
+                Feedback::AudioOutput {
+                    lane: Lane::Media,
+                    available,
+                },
+                call,
+                Some(_),
+            ) => {
+                let changed = self.hold.taken() == available;
+                if changed {
+                    self.hold = if available { Hold::Not } else { Hold::Asked };
+                }
+                let call = call.as_mut().filter(|_| changed);
+                call.map_or(Ok(()), |call| call.main_audio(!available))
+            }
+            (Feedback::Microphone(voice), Some(call), _) => {
+                let packet = call.speak(&voice.data);
+                self.outputs.extend(
+                    packet.map(|packet| Output::Below(Either::Left(Either::Right(packet)))),
+                );
+                Ok(())
+            }
+            (feedback, Some(call), Some(profile)) => call.feedback(now, feedback, profile.size),
+            _ => Ok(()),
+        };
+        if said.is_err() {
+            self.end(EndReason::Internal);
+        }
+    }
+
+    /// 手机在某个端口上建立了连接。
+    fn accepted(&mut self, now: Instant, port: u16, conn: ConnId, from: SocketAddr) {
+        let greeting = Greeting {
+            night: self.night,
+            main_audio_taken: self.hold.taken(),
+        };
+        if let Some(refused) = self.desk.admit(port, conn, from, now, greeting) {
+            self.close(refused);
+        }
+    }
+
+    /// 某条连接上收到手机发来的字节。
+    fn data(&mut self, now: Instant, conn: ConnId, bytes: BytesMut) {
+        if let Some(link) = self.desk.link_mut(conn) {
+            link.control.push(bytes);
+            return self.serve(now, conn);
+        }
+        let Some(call) = &mut self.desk.call else {
+            return;
+        };
+        let outputs = &mut self.outputs;
+        let report = |content| outputs.push_back(Output::Above(SourceNotice::Content(content)));
+        if !call.received(now, conn, bytes, report) {
+            self.end(EndReason::Internal);
+        }
+    }
+
+    /// 手机关闭了一条连接。
+    fn closed(&mut self, conn: ConnId) {
+        let ended = self.desk.is_call(conn);
+        self.desk.forget(conn);
+        if ended {
+            self.end(EndReason::PeerClosed);
+        }
+    }
+
+    /// 处理一条控制连接上当前可以处理的全部事项。
+    fn serve(&mut self, now: Instant, conn: ConnId) {
+        loop {
+            let Some(link) = self.desk.link_mut(conn) else {
+                return;
+            };
+            let keys = Keys {
+                identity: &self.settings.identity,
+                pin: &self.settings.pin,
+                known: &self.phones,
+            };
+            let Some(event) = link.control.poll(&keys, &mut self.entropy) else {
+                return;
+            };
+            match event {
+                Event::Send(bytes) => {
+                    link.outbox.push(bytes);
+                    if link.outbox.bytes() > MOST_UNSENT {
+                        return self.broke(conn);
+                    }
+                }
+                Event::Work(work) => self.outputs.push_back(Output::Job(Task { conn, work })),
+                Event::Paired(paired) => {
+                    self.record(|phones| phones.remember(&paired.id, paired.key));
+                }
+                Event::Verified(verified) => {
+                    self.record(|phones| phones.seen(&verified.phone));
+                    self.promote(conn, verified.shared);
+                }
+                Event::Asked(asked) => self.asked(now, conn, asked),
+                Event::Failed(_) => self.broke(conn),
+            }
+        }
+    }
+
+    /// 关闭一条不属于任何呼叫的控制连接。
+    fn dismiss(&mut self, conn: ConnId) {
+        self.desk.forget(conn);
+        self.close(conn);
+    }
+
+    /// 一条控制连接违反协议。属于当前呼叫时，本次投屏到此结束；否则只关闭该连接。
+    fn broke(&mut self, conn: ConnId) {
+        if self.desk.is_call(conn) {
+            self.end(EndReason::Internal);
+        } else {
+            self.dismiss(conn);
+        }
+    }
+
+    /// 修改配对记录；确有变化时交给下层保存。
+    fn record(&mut self, change: impl FnOnce(&mut Phones)) {
+        let before = self.phones.clone();
+        change(&mut self.phones);
+        if self.phones != before {
+            let kept = Either::Right(self.phones.clone());
+            self.outputs.push_back(Output::Below(kept));
+        }
+    }
+
+    /// 该控制连接通过验证，构成当前呼叫。先前的呼叫被取代，其名下的连接全部关闭；
+    /// 先前没有呼叫、也不在等待手机重新接入时，向上层报告能力。
+    /// 该连接早于当前呼叫的控制连接建立时，不能取代当前呼叫，予以关闭。
+    fn promote(&mut self, conn: ConnId, shared: Shared) {
+        let arrival = |conn| self.desk.links.iter().position(|link| link.id == conn);
+        let current = self.desk.call.as_ref().map(|call| call.control);
+        if current.is_some_and(|current| arrival(conn) < arrival(current)) {
+            return self.dismiss(conn);
+        }
+        let Some(phone) = self.desk.link_mut(conn).map(|link| link.from) else {
+            return;
+        };
+        let expected = current.is_some() || self.returning.take().is_some();
+        self.hang_up();
+        self.desk.call = Some(Call::new(conn, phone, shared, self.settings.epoch));
+        if !expected {
+            self.offer();
+        }
+    }
+
+    /// 手机在一条控制连接上提出一条请求。能力表、建立会话与打开流须按计划应答：计划尚未下达时，
+    /// 当前呼叫的请求暂缓应答；能力表只应答给当前呼叫，其他连接请求时关闭该连接。
+    fn asked(&mut self, now: Instant, conn: ConnId, asked: Asked) {
+        let call = self.desk.call.as_mut();
+        let call = call.filter(|call| call.control == conn);
+        match (call, &self.profile, &asked) {
+            (Some(call), None, Asked::Info | Asked::Setup(_)) => call.held = Some(asked),
+            (None, _, Asked::Info) => self.dismiss(conn),
+            _ => self.reply(now, conn, asked),
+        }
+    }
+
+    /// 应答手机在一条控制连接上提出的一条请求。
+    fn reply(&mut self, now: Instant, conn: ConnId, asked: Asked) {
+        let answer = self.answer(now, conn, asked);
+        if let Some(link) = self.desk.link_mut(conn) {
+            link.control.answer(answer);
+        }
+    }
+
+    /// 一条请求的应答。没有内容可应答，或请求不是当前呼叫提出的，为 `None`。
+    fn answer(&mut self, now: Instant, conn: ConnId, asked: Asked) -> Option<Value> {
+        let call = self.desk.call.as_mut();
+        let call = call.filter(|call| call.control == conn)?;
+        let mut aftermath = Aftermath::default();
+        let answer = match (asked, &self.profile) {
+            (Asked::Info, Some(profile)) => Some(info::info(profile)),
+            (Asked::Setup(request), Some(profile)) => {
+                Some(call.setup(now, &request, profile, &mut aftermath))
+            }
+            (Asked::Teardown(body), _) => {
+                call.teardown(streams::closing(body.as_ref()), &mut aftermath);
+                None
+            }
+            (Asked::Feedback, _) => streams::feedback(call.clock.now(now), &call.heard()),
+            (Asked::Command(command), _) => {
+                let owner = modes::main_audio(&command).and_then(|said| said.owner());
+                self.hold = self.hold.told(owner);
+                None
+            }
+            _ => None,
+        };
+        call.tell_microphone(&mut aftermath);
+        self.settle(aftermath);
+        answer
+    }
+
+    /// 交出一条连接上待发送的字节。
+    fn transmit(&mut self, conn: ConnId, budget: usize, out: &mut Segments) {
+        if let Some(link) = self.desk.link_mut(conn) {
+            link.outbox.transfer(budget, out);
+            return;
+        }
+        let channel = self.desk.call.as_mut();
+        let channel = channel.and_then(|call| call.events.as_mut());
+        let Some(channel) = channel.filter(|channel| channel.id == conn) else {
+            return;
+        };
+        while channel.outbox.bytes() < budget {
+            match channel.events.transmit() {
+                Ok(Some(command)) => channel.outbox.push(command),
+                Ok(None) => break,
+                Err(_) => return self.end(EndReason::Internal),
+            }
+        }
+        channel.outbox.transfer(budget, out);
+    }
+}
+
+impl Machine for Receiver {
+    type Down = Both<Both<Streams, Datagrams>, Records>;
+    type Up = SourceEnd;
+    type Job = Task;
+
+    fn handle(&mut self, now: Instant, input: InputOf<Self>) {
+        match input {
+            Input::Below(Either::Left(Either::Left(notice))) => match notice {
+                Notice::Accepted { port, conn, from } => self.accepted(now, port, conn, from),
+                Notice::Data { conn, bytes } => self.data(now, conn, bytes),
+                Notice::Closed { conn } => self.closed(conn),
+                Notice::Connected { .. } | Notice::ConnectFailed { .. } => {}
+            },
+            Input::Below(Either::Left(Either::Right(datagram::Notice::Received {
+                port,
+                from,
+                payload,
+            }))) => self.received(now, port, from, &payload),
+            Input::Above(SourceRequest::Start(plan)) => self.start(now, &plan),
+            Input::Above(SourceRequest::Stop(_)) => self.reset(),
+            Input::Done(Finished { conn, worked }) => {
+                if let Some(link) = self.desk.link_mut(conn) {
+                    link.control.worked(worked);
+                    self.serve(now, conn);
+                }
+            }
+            Input::Above(SourceRequest::Feedback(feedback)) => self.feedback(now, feedback),
+            Input::Tick => {}
+            Input::Below(Either::Right(never)) => match never {},
+        }
+        self.advance(now);
+    }
+
+    fn poll_output(&mut self, _now: Instant) -> Option<OutputOf<Self>> {
+        self.outputs.pop_front()
+    }
+
+    fn poll_transmit(
+        &mut self,
+        _now: Instant,
+        lane: Either<Either<ConnId, Infallible>, Infallible>,
+        budget: usize,
+        out: &mut Segments,
+        _above: &mut dyn Supply<Infallible>,
+    ) {
+        match lane {
+            Either::Left(Either::Left(conn)) => self.transmit(conn, budget, out),
+            Either::Left(Either::Right(never)) | Either::Right(never) => match never {},
+        }
+    }
+
+    fn next_wake(&self) -> Option<Instant> {
+        let returning = self.returning.map(|since| since + RETURN_LIMIT);
+        let call = self.desk.call.as_ref();
+        returning.or_else(|| call?.next_wake())
+    }
+
+    fn check(&self) -> Result<(), String> {
+        if self.desk.unverified().count() > MOST_UNVERIFIED {
+            return Err(String::from("未通过验证的控制连接超过了上限"));
+        }
+        if self.desk.doubled() {
+            return Err(String::from("同一条连接被记录了两次"));
+        }
+        let broken = match (&self.desk.call, &self.profile, self.returning) {
+            (_, None, _) if self.hold.taken() => "没有计划，却持有主声音",
+            (None, _, _) if self.hold == Hold::Held => "没有呼叫，却记录了手机对主声音归配件的声明",
+            (None, Some(_), None) => "有计划，却没有呼叫，也不在等待手机重新接入",
+            (None, None, Some(_)) => "没有计划，却在等待手机重新接入",
+            (Some(_), _, Some(_)) => "有呼叫，却仍在等待手机重新接入",
+            (Some(call), _, _) if !self.desk.links.iter().any(|link| link.id == call.control) => {
+                "当前呼叫的控制连接不在已建立的连接之中"
+            }
+            (Some(call), Some(_), _) if call.held.is_some() => "计划已经下达，却仍有请求在等待计划",
+            (Some(call), None, _) if call.screen.is_some() => "没有计划，却打开了画面流",
+            (Some(call), _, _)
+                if call.events.is_some() && (call.lifted.is_some() || call.keyframe_owed) =>
+            {
+                "有事件连接，却仍有待发送的内容"
+            }
+            (Some(call), _, _) if call.events.is_some() && self.hold.taken() && !call.took => {
+                "持有主声音且有事件连接，却未向当前呼叫的手机发送过接管命令"
+            }
+            (Some(call), _, _) if !call.sounds_agree() => "正在出声的一路声音没有对应的流",
+            (Some(call), _, _) if !call.microphone_agrees() => {
+                "麦克风的请求状态与上层已知的状态或已打开的流不一致"
+            }
+            (Some(call), _, _) => return call.chaser.check().map_err(String::from),
+            (None, _, _) => return Ok(()),
+        };
+        Err(String::from(broken))
+    }
+}
+
+#[cfg(test)]
+mod tests;

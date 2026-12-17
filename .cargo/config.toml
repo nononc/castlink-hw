@@ -1,0 +1,11 @@
+[target.aarch64-unknown-linux-musl]
+linker = "rust-lld"
+runner = "qemu-aarch64"
+
+[target.armv7-unknown-linux-musleabihf]
+linker = "rust-lld"
+runner = "qemu-arm"
+
+[target.powerpc-unknown-linux-gnu]
+linker = "powerpc-linux-gnu-gcc"
+runner = ["qemu-ppc", "-L", "/usr/powerpc-linux-gnu"]

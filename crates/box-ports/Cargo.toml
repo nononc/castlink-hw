@@ -1,0 +1,15 @@
+[package]
+name = "box-ports"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+box-types.workspace = true
+
+[dev-dependencies]
+box-sim.workspace = true
+bytes.workspace = true
+
+[lints]
+workspace = true

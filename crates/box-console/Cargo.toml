@@ -1,0 +1,17 @@
+[package]
+name = "box-console"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+box-types.workspace = true
+link-http.workspace = true
+
+[dev-dependencies]
+box-budget.workspace = true
+box-sim.workspace = true
+bytes.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,26 @@
+[package]
+name = "proto-carplay"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+box-model.workspace = true
+box-types.workspace = true
+bytes.workspace = true
+chacha20poly1305.workspace = true
+crypto-bigint.workspace = true
+ed25519-dalek.workspace = true
+hkdf.workspace = true
+sha2.workspace = true
+video-framing.workspace = true
+x25519-dalek.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+box-budget.workspace = true
+box-conformance.workspace = true
+box-sim.workspace = true
+
+[lints]
+workspace = true

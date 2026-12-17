@@ -1,0 +1,74 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/adapters-linux",
+    "crates/box-types",
+    "crates/castlink-box",
+    "crates/castlink-box-lab",
+    "crates/box-sim",
+    "crates/box-budget",
+    "crates/box-model",
+    "crates/box-ports",
+    "crates/box-session",
+    "crates/box-supervisor",
+    "crates/video-framing",
+    "crates/proto-carplay",
+    "crates/proto-easyconn",
+    "crates/link-iap2",
+    "crates/box-console",
+    "crates/link-http",
+    "crates/link-mdns",
+    "crates/link-usbmux",
+    "crates/box-bench",
+    "crates/box-conformance",
+    "crates/box-runtime",
+    "xtask",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[workspace.dependencies]
+adapters-linux = { path = "crates/adapters-linux" }
+box-budget = { path = "crates/box-budget" }
+box-conformance = { path = "crates/box-conformance" }
+box-console = { path = "crates/box-console" }
+box-model = { path = "crates/box-model" }
+box-ports = { path = "crates/box-ports" }
+box-runtime = { path = "crates/box-runtime" }
+box-session = { path = "crates/box-session" }
+box-sim = { path = "crates/box-sim" }
+box-supervisor = { path = "crates/box-supervisor" }
+box-types = { path = "crates/box-types" }
+bytes = { version = "1", default-features = false }
+castlink-box = { path = "crates/castlink-box" }
+chacha20poly1305 = { version = "0.11", default-features = false }
+crypto-bigint = { version = "0.7", default-features = false, features = ["zeroize"] }
+ed25519-dalek = { version = "3", default-features = false, features = ["zeroize"] }
+hkdf = { version = "0.13", default-features = false }
+sha2 = { version = "0.11", default-features = false }
+link-iap2 = { path = "crates/link-iap2" }
+link-http = { path = "crates/link-http" }
+link-mdns = { path = "crates/link-mdns" }
+link-usbmux = { path = "crates/link-usbmux" }
+mio = { version = "1", features = ["net", "os-poll"] }
+proto-carplay = { path = "crates/proto-carplay" }
+proto-easyconn = { path = "crates/proto-easyconn" }
+serde_json = { version = "1", default-features = false, features = ["alloc"] }
+socket2 = "0.6"
+video-framing = { path = "crates/video-framing" }
+x25519-dalek = { version = "3", default-features = false, features = ["static_secrets", "zeroize"] }
+zeroize = { version = "1", default-features = false }
+
+[workspace.lints.rust]
+unsafe_code = "deny"
+
+# 用例中有成批的仿真，不优化时在模拟的目标平台上运行过慢。断言与溢出检查保持开启。
+[profile.dev]
+opt-level = 1
+
+# 装到设备上的程序与用例所运行的程序在整数溢出时的表现相同：终止运行，而不是得出回绕之后的数继续运行。
+[profile.release]
+overflow-checks = true

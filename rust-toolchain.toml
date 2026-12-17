@@ -1,0 +1,9 @@
+[toolchain]
+channel = "1.100.1"
+components = ["rustfmt", "clippy"]
+targets = [
+    "aarch64-unknown-linux-musl",
+    "armv7-unknown-linux-musleabihf",
+    "powerpc-unknown-linux-gnu",
+    "thumbv7em-none-eabihf",
+]

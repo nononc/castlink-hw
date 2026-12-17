@@ -1,0 +1,210 @@
+//! 由命令行的各个词得出一次运行的参数。
+
+use std::collections::BTreeMap;
+use std::net::{IpAddr, Ipv4Addr};
+use std::path::PathBuf;
+use std::time::Duration;
+
+use box_model::video::Size;
+use box_runtime::replay::Clip;
+
+/// 命令行的用法。
+pub const USAGE: &str = "用法：
+  castlink-box-lab play    --car <地址> --clip <文件> --size <宽>x<高> --fps <帧率> --seconds <秒数> \
+                     [--package <包名>]
+  castlink-box-lab convert --car <地址> --data <目录> --seconds <秒数> [--package <包名>] [--pin <口令>] \
+                     [--announce <本机的地址>]
+  castlink-box-lab phone   --box <地址> --clip <文件> --size <宽>x<高> --fps <帧率> --seconds <秒数> \
+                     [--pin <口令>]
+  castlink-box-lab car     --box <地址> --seconds <秒数> [--announce <本机的地址>]";
+/// 未指定时邀请中报告的应用包名。
+pub const PACKAGE: &str = "org.castlink.box";
+/// 未指定时的配对口令。
+pub const PIN: &str = "3939";
+
+/// 回放接入、亿连接出：把一段码流投到亿连车机上。
+pub struct Play {
+    /// 车机的地址。
+    pub car: IpAddr,
+    /// 邀请中报告的应用包名。
+    pub package: String,
+    /// 回放的码流。
+    pub clip: Clip,
+    /// 运行的时长。
+    pub duration: Duration,
+}
+
+/// CarPlay 接入、亿连接出：等待手机接入，邀请亿连车机，把手机的内容转给车机。
+pub struct Convert {
+    /// 车机的地址。
+    pub car: IpAddr,
+    /// 邀请中报告的应用包名。
+    pub package: String,
+    /// 保存配件的身份与已配对的手机的目录，须已存在。
+    pub data: PathBuf,
+    /// 配对口令。
+    pub pin: String,
+    /// 给出时，在网络上公布服务，手机据此找到转接盒；取值是转接盒在手机所处网络上的地址。
+    pub announce: Option<Ipv4Addr>,
+    /// 运行的时长。
+    pub duration: Duration,
+}
+
+/// 虚拟 iPhone：接入转接盒，放映一段码流与一段声音。
+pub struct Phone {
+    /// 转接盒的地址。
+    pub boxed: IpAddr,
+    /// 放映的码流。
+    pub clip: Clip,
+    /// 配对口令。
+    pub pin: String,
+    /// 运行的时长。
+    pub duration: Duration,
+}
+
+/// 虚拟亿连车机：等待邀请，反向连接转接盒，接收画面与声音。
+pub struct Car {
+    /// 转接盒的地址。
+    pub boxed: IpAddr,
+    /// 给出时，在网络上公布车机的服务，转接盒据此找到它；取值是车机在该网络上的地址，
+    /// 多播经该地址所在的接口收发。
+    pub announce: Option<Ipv4Addr>,
+    /// 运行的时长。
+    pub duration: Duration,
+}
+
+/// 一次运行的用途及其参数。
+pub enum Role {
+    Play(Play),
+    Convert(Convert),
+    Phone(Phone),
+    Car(Car),
+}
+
+/// 命令行中成对出现的 `--名称 值`。各项被读取之后从中移除，最后剩余的即为该用途不接受的参数。
+struct Given(BTreeMap<String, String>);
+
+impl Given {
+    fn read(mut words: impl Iterator<Item = String>) -> Result<Given, String> {
+        let mut given = BTreeMap::new();
+        while let Some(name) = words.next() {
+            let value = words.next().ok_or(format!("{name} 之后缺少取值"))?;
+            let name = name
+                .strip_prefix("--")
+                .ok_or(format!("无法识别的参数 {name}"))?;
+            given.insert(name.to_string(), value);
+        }
+        Ok(Given(given))
+    }
+
+    fn optional(&mut self, name: &str) -> Option<String> {
+        self.0.remove(name)
+    }
+
+    fn needed(&mut self, name: &str) -> Result<String, String> {
+        self.optional(name).ok_or(format!("缺少 --{name}"))
+    }
+
+    /// 名为 `name` 的地址，`whose` 说明它属于哪一方。
+    fn address(&mut self, name: &str, whose: &str) -> Result<IpAddr, String> {
+        let text = self.needed(name)?;
+        text.parse()
+            .map_err(|_| format!("{whose}的地址应当是一个 IP 地址"))
+    }
+
+    /// `--announce` 给出的地址；没有该项时为 `None`。
+    fn announce(&mut self) -> Result<Option<Ipv4Addr>, String> {
+        let address = |text: String| {
+            text.parse()
+                .map_err(|_| "公布所用的地址应当是一个 IPv4 地址")
+        };
+        Ok(self.optional("announce").map(address).transpose()?)
+    }
+
+    fn duration(&mut self) -> Result<Duration, String> {
+        let seconds = number(&self.needed("seconds")?, "秒数")?;
+        Ok(Duration::from_secs(seconds.into()))
+    }
+
+    /// 由 `--clip`、`--size`、`--fps` 三项读取码流文件。
+    fn clip(&mut self) -> Result<Clip, String> {
+        let path = self.needed("clip")?;
+        let size = self.needed("size")?;
+        let (width, height) = size.split_once('x').ok_or("画面的大小应当形如 1904x672")?;
+        let size = Size {
+            width: number(width, "宽")?,
+            height: number(height, "高")?,
+        };
+        let frame_rate = self
+            .needed("fps")?
+            .parse::<u8>()
+            .map_err(|_| "帧率应当是 1 至 255 的整数")?;
+        let stream = std::fs::read(&path).map_err(|error| format!("无法读取 {path}：{error}"))?;
+        Clip::new(size, frame_rate, &stream).map_err(|reason| format!("码流不可用：{reason:?}"))
+    }
+
+    /// 各项均已读取：仍有剩余时，指出其中一项。
+    fn done(self) -> Result<(), String> {
+        match self.0.into_keys().next() {
+            Some(name) => Err(format!("无法识别的参数 --{name}")),
+            None => Ok(()),
+        }
+    }
+}
+
+fn number(text: &str, what: &str) -> Result<u16, String> {
+    text.parse().map_err(|_| format!("{what}不是整数：{text}"))
+}
+
+fn play(given: &mut Given) -> Result<Role, String> {
+    Ok(Role::Play(Play {
+        clip: given.clip()?,
+        car: given.address("car", "车机")?,
+        package: given.optional("package").unwrap_or(PACKAGE.to_string()),
+        duration: given.duration()?,
+    }))
+}
+
+fn convert(given: &mut Given) -> Result<Role, String> {
+    Ok(Role::Convert(Convert {
+        car: given.address("car", "车机")?,
+        package: given.optional("package").unwrap_or(PACKAGE.to_string()),
+        data: given.needed("data")?.into(),
+        pin: given.optional("pin").unwrap_or(PIN.to_string()),
+        announce: given.announce()?,
+        duration: given.duration()?,
+    }))
+}
+
+fn phone(given: &mut Given) -> Result<Role, String> {
+    Ok(Role::Phone(Phone {
+        clip: given.clip()?,
+        boxed: given.address("box", "转接盒")?,
+        pin: given.optional("pin").unwrap_or(PIN.to_string()),
+        duration: given.duration()?,
+    }))
+}
+
+fn car(given: &mut Given) -> Result<Role, String> {
+    Ok(Role::Car(Car {
+        boxed: given.address("box", "转接盒")?,
+        announce: given.announce()?,
+        duration: given.duration()?,
+    }))
+}
+
+/// 由命令行的各个词（不含程序名）得出一次运行的用途及其参数，其间读取码流文件。无法得出时返回原因。
+pub fn role(mut words: impl Iterator<Item = String>) -> Result<Role, String> {
+    let purpose = words.next().ok_or("缺少用途")?;
+    let read = match purpose.as_str() {
+        "play" => play,
+        "convert" => convert,
+        "phone" => phone,
+        "car" => car,
+        other => return Err(format!("无法识别的用途 {other}")),
+    };
+    let mut given = Given::read(words)?;
+    let role = read(&mut given)?;
+    given.done()?;
+    Ok(role)
+}

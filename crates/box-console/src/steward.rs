@@ -1,0 +1,241 @@
+//! 配置页与转接盒其余部分之间的一层：把转接盒的状态交给配置页显示，把使用者在页面上提出的操作交给办理它的一层。
+//!
+//! 下方并排有三道边界：转接盒的命令与事件、配置页的命令与事件、配对的边界（`box_types::bonding`）。
+//! 上方并排有两道边界：转接盒的命令与事件，原样通过，[`Steward`] 只留意其中可以写成状态的事件
+//! （由构造时给出的函数判断）；朝运行环境的边界（[`Environment`]），运行环境经它给出运行日志新增的各行，
+//! 本层经它报告使用者提出的更改。
+//!
+//! 配对窗口：使用者在页面上要求开始配对时开启，在下列情形之一关闭——经过 [`WINDOW`]；完成了一次配对；
+//! 使用者要求结束；提供配对的一层不再可用。窗口何时关闭由本层决定，提供配对的一层只执行开启与关闭。
+//!
+//! 提供配对的一层是否可用以它自身的报告为准：得知可用之前按不可用处理，页面相应地显示无法配对，
+//! 使用者的要求不予办理。设备不具备相应的硬件时，该层从不报告，无须另行告知本层。
+//!
+//! 更改名称、更改配对口令与忘记已配对的手机：这些内容在组装转接盒时给出，更改之后须重新组装方能生效，
+//! 本层与其下各层均无从办理。使用者提出其中一项时，本层关闭配对窗口，要求页面说明转接盒即将重新启动，
+//! 经过 [`SETTLE`] 之后向上报告该项更改，此后不再办理任何操作：运行环境保存更改的内容并重新组装转接盒。
+
+use alloc::collections::VecDeque;
+use alloc::string::String;
+use alloc::vec::Vec;
+use core::convert::Infallible;
+use core::time::Duration;
+
+use box_types::bonding::{self, Bonding};
+use box_types::{Both, Control, Either, Input, InputOf, Instant, Machine, Output, OutputOf};
+
+use crate::page::{self, Change, Pairing, View};
+
+/// 配对窗口开启的时长。
+pub const WINDOW: Duration = Duration::from_secs(180);
+/// 对端的名称至多显示的字符数。
+pub const MOST_NAME: usize = 64;
+/// 使用者提出一项更改之后，经过该时长才向上报告：提交的应答与浏览器随后打开的首页先行送达，
+/// 使用者因此看到转接盒即将重新启动的说明。
+pub const SETTLE: Duration = Duration::from_secs(1);
+
+/// 朝运行环境的边界：运行环境给出运行日志新增的各行，本层原样交给配置页；本层报告使用者提出的更改，
+/// 由运行环境办理。
+pub type Environment = Control<Vec<String>, Change>;
+
+/// 下方的边界：自左至右是转接盒的命令与事件、配置页的命令与事件、配对的边界。
+type Below<C, E> = Both<Control<C, E>, Both<Control<page::Command, page::Event>, Bonding>>;
+/// 上方的边界：自左至右是转接盒的命令与事件、朝运行环境的边界。
+type Above<C, E> = Both<Control<C, E>, Environment>;
+/// 一项动作。
+type Act<C, E> = Output<Below<C, E>, Above<C, E>, Infallible>;
+
+/// 配置页与转接盒其余部分之间的一层。`C` 是转接盒的命令，`E` 是它的事件。
+pub struct Steward<C, E> {
+    outputs: VecDeque<Act<C, E>>,
+    /// 把转接盒的一项事件写成状态的各行；该事件与状态无关时没有。
+    describe: fn(&E) -> Option<Vec<String>>,
+    /// 页面此刻应当显示的内容。
+    view: View,
+    /// 提供配对的一层是否可用。
+    usable: bool,
+    /// 配对窗口开启期间，它关闭的时刻。
+    until: Option<Instant>,
+    /// 使用者提出、尚未向上报告的更改，以及向上报告它的时刻。
+    settling: Option<(Change, Instant)>,
+    /// 已有一项更改向上报告。
+    reported: bool,
+    /// 最近一次交给配置页的内容。
+    shown: View,
+}
+
+impl<C, E> Steward<C, E> {
+    /// `name` 是转接盒的名称，`pin` 是配对口令；`describe` 把转接盒的一项事件写成状态的各行，
+    /// 该事件与状态无关时给出 `None`。
+    pub fn new(name: &str, pin: &str, describe: fn(&E) -> Option<Vec<String>>) -> Self {
+        let view = View {
+            name: String::from(name),
+            status: Vec::new(),
+            pairing: Pairing::Unavailable,
+            bonded: None,
+            pin: String::from(pin),
+            applying: false,
+        };
+        Steward {
+            outputs: VecDeque::new(),
+            describe,
+            shown: view.clone(),
+            view,
+            usable: false,
+            until: None,
+            settling: None,
+            reported: false,
+        }
+    }
+
+    /// 是否有更改在办理：使用者已提出，运行环境尚未重新组装转接盒。
+    fn applying(&self) -> bool {
+        self.settling.is_some() || self.reported
+    }
+
+    /// 页面此刻应当显示的内容。
+    pub fn view(&self) -> &View {
+        &self.view
+    }
+
+    /// 配对一栏此刻应当显示的内容。
+    fn pairing(&self) -> Pairing {
+        match (self.usable, self.until) {
+            (false, _) => Pairing::Unavailable,
+            (true, None) => Pairing::Closed,
+            (true, Some(until)) => Pairing::Open { until },
+        }
+    }
+
+    fn ask(&mut self, request: bonding::Request) {
+        let request = Either::Right(Either::Right(request));
+        self.outputs.push_back(Output::Below(request));
+    }
+
+    /// 配对窗口开启时关闭它。
+    fn close(&mut self) {
+        if self.until.take().is_some() {
+            self.ask(bonding::Request::Close);
+        }
+    }
+
+    /// 使用者在页面上提出了一项操作。已有一项更改在办理时，其后的操作一概不予办理。
+    fn asked(&mut self, now: Instant, event: page::Event) {
+        if self.applying() {
+            return;
+        }
+        match event {
+            page::Event::Pair if self.usable && self.until.is_none() => {
+                self.until = Some(now + WINDOW);
+                self.ask(bonding::Request::Open);
+            }
+            page::Event::Pair => {}
+            page::Event::Unpair => self.close(),
+            page::Event::Change(change) => {
+                // 转接盒即将重新组装：提供配对的一层不应留在可被发现的状态。
+                self.close();
+                self.settling = Some((change, now + SETTLE));
+            }
+        }
+    }
+
+    /// 提出的更改到时向上报告。
+    fn settle(&mut self, now: Instant) {
+        if let Some((change, _)) = self.settling.take_if(|(_, at)| *at <= now) {
+            self.outputs.push_back(Output::Above(Either::Right(change)));
+            self.reported = true;
+        }
+    }
+
+    fn told(&mut self, notice: bonding::Notice) {
+        match notice {
+            bonding::Notice::Usable(usable) => {
+                self.usable = usable;
+                if !usable {
+                    // 提供配对的一层不再可用时，窗口已随之关闭，无须再要求。
+                    self.until = None;
+                }
+            }
+            bonding::Notice::Bonded { name } => {
+                self.view.bonded = Some(name.chars().take(MOST_NAME).collect());
+                self.close();
+            }
+        }
+    }
+
+    /// 应当显示的内容与最近一次交给配置页的不同时，交给配置页。
+    fn show(&mut self) {
+        self.view.pairing = self.pairing();
+        self.view.applying = self.applying();
+        if self.view != self.shown {
+            self.shown = self.view.clone();
+            let show = page::Command::Show(self.view.clone());
+            let show = Either::Right(Either::Left(show));
+            self.outputs.push_back(Output::Below(show));
+        }
+    }
+}
+
+impl<C, E> Machine for Steward<C, E> {
+    type Down = Below<C, E>;
+    type Up = Above<C, E>;
+    type Job = Infallible;
+
+    fn handle(&mut self, now: Instant, input: InputOf<Self>) {
+        match input {
+            Input::Below(Either::Left(event)) => {
+                if let Some(status) = (self.describe)(&event) {
+                    self.view.status = status;
+                }
+                self.outputs.push_back(Output::Above(Either::Left(event)));
+            }
+            Input::Below(Either::Right(Either::Left(event))) => self.asked(now, event),
+            Input::Below(Either::Right(Either::Right(notice))) => self.told(notice),
+            Input::Above(Either::Left(command)) => {
+                self.outputs.push_back(Output::Below(Either::Left(command)));
+            }
+            Input::Above(Either::Right(lines)) => {
+                let note = Either::Right(Either::Left(page::Command::Note(lines)));
+                self.outputs.push_back(Output::Below(note));
+            }
+            Input::Tick => {}
+        }
+        if self.until.is_some_and(|until| until <= now) {
+            self.close();
+        }
+        self.settle(now);
+        self.show();
+    }
+
+    fn poll_output(&mut self, _now: Instant) -> Option<OutputOf<Self>> {
+        self.outputs.pop_front()
+    }
+
+    fn next_wake(&self) -> Option<Instant> {
+        // 提出更改时配对窗口随之关闭：两个时刻至多有一个。
+        let settling = self.settling.as_ref().map(|(_, at)| *at);
+        settling.or(self.until)
+    }
+
+    /// 配对窗口只在提供配对的一层可用期间开启，办理更改期间不开启；页面上的配对一栏与配对窗口相符，
+    /// 页面是否说明即将重新启动与是否有更改在办理相符；
+    /// 交给配置页的内容与应当显示的一致。核对时不分配内存：驱动每次调用之后均核对一次。
+    fn check(&self) -> Result<(), String> {
+        if self.until.is_some() && !self.usable {
+            return Err(String::from("提供配对的一层不可用，配对窗口却开启"));
+        }
+        if self.until.is_some() && self.applying() {
+            return Err(String::from("有更改在办理，配对窗口却开启"));
+        }
+        if self.view.pairing != self.pairing() {
+            return Err(String::from("页面上的配对一栏与配对窗口不符"));
+        }
+        if self.view.applying != self.applying() {
+            return Err(String::from("页面的说明与是否有更改在办理不符"));
+        }
+        if self.view != self.shown {
+            return Err(String::from("交给配置页的内容与应当显示的不一致"));
+        }
+        Ok(())
+    }
+}

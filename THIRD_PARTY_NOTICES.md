@@ -1,0 +1,273 @@
+# 第三方声明
+
+本项目以 GNU Affero 通用公共许可证第 3 版发布，见 [LICENSE](LICENSE)。仓库内不包含第三方的源码；
+所依赖的 Rust 包在构建时由 Cargo 获取，版本锁定在 `Cargo.lock`。
+
+## 依赖
+
+下表列出 `Cargo.lock` 中的全部第三方包及其各自声明的许可。可以接受的许可是 MIT、Apache-2.0、BSD-3-Clause 与
+Unicode-3.0：许可表达式中由 `OR` 连接的各项有一项可以接受即可，由 `AND` 连接的各项须全部可以接受。
+门禁核对此表与 `Cargo.lock` 一致，并核对每个包的许可可以接受。依赖有增减或升级时，用以下命令重新生成此表：
+
+```sh
+tools/toolchain.sh cargo run --package xtask -- notices --table
+```
+
+| 名称 | 版本 | 许可 |
+| --- | --- | --- |
+| `aead` | 0.6.1 | MIT OR Apache-2.0 |
+| `autocfg` | 1.5.2 | Apache-2.0 OR MIT |
+| `block-buffer` | 0.12.2 | MIT OR Apache-2.0 |
+| `bytes` | 1.12.2 | MIT |
+| `cfg-if` | 1.0.5 | MIT OR Apache-2.0 |
+| `chacha20` | 0.10.2 | MIT OR Apache-2.0 |
+| `chacha20poly1305` | 0.11.0 | Apache-2.0 OR MIT |
+| `cipher` | 0.5.2 | MIT OR Apache-2.0 |
+| `cmov` | 0.5.4 | Apache-2.0 OR MIT |
+| `cpubits` | 0.1.1 | MIT OR Apache-2.0 |
+| `cpufeatures` | 0.3.2 | MIT OR Apache-2.0 |
+| `crypto-bigint` | 0.7.12 | Apache-2.0 OR MIT |
+| `crypto-common` | 0.2.2 | MIT OR Apache-2.0 |
+| `ctutils` | 0.4.9 | Apache-2.0 OR MIT |
+| `curve25519-dalek` | 5.1.0 | BSD-3-Clause |
+| `curve25519-dalek-derive` | 0.1.1 | MIT/Apache-2.0 |
+| `digest` | 0.11.3 | MIT OR Apache-2.0 |
+| `ed25519` | 3.0.0 | Apache-2.0 OR MIT |
+| `ed25519-dalek` | 3.0.0 | BSD-3-Clause |
+| `fiat-crypto` | 0.3.0 | MIT OR Apache-2.0 OR BSD-1-Clause |
+| `hkdf` | 0.13.0 | MIT OR Apache-2.0 |
+| `hmac` | 0.13.0 | MIT OR Apache-2.0 |
+| `hybrid-array` | 0.4.16 | MIT OR Apache-2.0 |
+| `inout` | 0.2.6 | MIT OR Apache-2.0 |
+| `itoa` | 1.0.19 | MIT OR Apache-2.0 |
+| `libc` | 0.2.191 | MIT OR Apache-2.0 |
+| `log` | 0.4.35 | MIT OR Apache-2.0 |
+| `memchr` | 2.8.4 | Unlicense OR MIT |
+| `mio` | 1.2.6 | MIT |
+| `num-traits` | 0.2.19 | MIT OR Apache-2.0 |
+| `poly1305` | 0.9.1 | Apache-2.0 OR MIT |
+| `proc-macro2` | 1.0.107 | MIT OR Apache-2.0 |
+| `quote` | 1.0.47 | MIT OR Apache-2.0 |
+| `rand_core` | 0.10.1 | MIT OR Apache-2.0 |
+| `rustc_version` | 0.4.1 | MIT OR Apache-2.0 |
+| `semver` | 1.0.28 | MIT OR Apache-2.0 |
+| `serde` | 1.0.230 | MIT OR Apache-2.0 |
+| `serde_core` | 1.0.230 | MIT OR Apache-2.0 |
+| `serde_derive` | 1.0.230 | MIT OR Apache-2.0 |
+| `serde_json` | 1.0.157 | MIT OR Apache-2.0 |
+| `sha2` | 0.11.3 | MIT OR Apache-2.0 |
+| `signature` | 3.0.0 | Apache-2.0 OR MIT |
+| `socket2` | 0.6.7 | MIT OR Apache-2.0 |
+| `subtle` | 2.6.1 | BSD-3-Clause |
+| `syn` | 2.0.119 | MIT OR Apache-2.0 |
+| `syn` | 3.0.10 | MIT OR Apache-2.0 |
+| `typenum` | 1.20.1 | MIT OR Apache-2.0 |
+| `unicode-ident` | 1.0.27 | (MIT OR Apache-2.0) AND Unicode-3.0 |
+| `universal-hash` | 0.6.1 | MIT OR Apache-2.0 |
+| `wasi` | 0.11.1+wasi-snapshot-preview1 | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT |
+| `windows-link` | 0.2.1 | MIT OR Apache-2.0 |
+| `windows-sys` | 0.61.2 | MIT OR Apache-2.0 |
+| `x25519-dalek` | 3.0.0 | BSD-3-Clause |
+| `zeroize` | 1.9.2 | Apache-2.0 OR MIT |
+| `zmij` | 1.0.23 | MIT |
+
+## 参照其他开源项目写成的源文件
+
+下列源文件实现的线上格式参照了其他开源项目中的实现。各文件的开头均已注明。
+
+- `crates/proto-carplay/src/screen.rs` 参照 CastLink（<https://github.com/nononc/castlink>，AGPL-3.0）的
+  `Sources/Protocols/CarPlayScreenStream/ScreenStream.swift` 写成。该文件注明其中一部分代码改写自
+  CarWithin（<https://github.com/xmz28/CarWithin>）的 `Sources/TDSCarKitCore/ScreenStream.swift`，
+  后者的文件头原文如下：
+
+  ```text
+  // SPDX-License-Identifier: GPL-3.0-or-later
+  // AirPlay screen framing adapted from PlayPort ScreenStream.kt.
+  ```
+
+- `crates/proto-carplay/src/audio.rs` 参照 CastLink（<https://github.com/nononc/castlink>，AGPL-3.0）的
+  `Sources/Protocols/CarPlayScreenStream/AudioStream.swift` 写成。该文件注明其中一部分代码改写自
+  CarWithin（<https://github.com/xmz28/CarWithin>）的 `Sources/TDSCarKitCore/AudioStream.swift`，
+  后者的文件头原文如下：
+
+  ```text
+  // SPDX-License-Identifier: GPL-3.0-or-later
+  // AirPlay RTP audio layout adapted from PlayPort AudioStream.kt.
+  ```
+
+  `crates/proto-carplay/tests/audio.rs` 中的对照值取自 CastLink 的
+  `Tests/CarPlayScreenStreamTests/AudioStreamReferenceVectorTests.swift`。
+
+- `crates/proto-carplay/src/control.rs` 参照 CastLink（<https://github.com/nononc/castlink>，AGPL-3.0）的
+  `Sources/Protocols/CarPlayReceiverControl/CarPlayReceiverControl.swift` 写成，
+  `crates/proto-carplay/tests/control.rs` 中的对照值取自 CastLink 的
+  `Tests/CarPlayReceiverControlTests/ControlChannelReferenceBytesTests.swift`。这两个文件没有改写自其他项目的声明。
+
+- `crates/proto-carplay/src/events.rs` 参照 CastLink（<https://github.com/nononc/castlink>，AGPL-3.0）的
+  `Sources/MediaSources/CarPlayLoopback/EventBox.swift` 写成。该文件没有改写自其他项目的声明。
+
+- `crates/proto-carplay/src/hid.rs` 参照 CastLink（<https://github.com/nononc/castlink>，AGPL-3.0）的
+  `Sources/Protocols/CarPlayReceiverControl/CarPlayReceiverInfo.swift`（四份描述符、触控报告）与
+  `Sources/MediaSources/CarPlayLoopback/CarPlayLoopbackSource.swift`（按键与旋钮的报告）写成。前一个文件注明
+  其中的四份描述符与触控报告的字节改写自 CarWithin（<https://github.com/xmz28/CarWithin>）的
+  `App/CarPlayInfo.swift`，后者的文件头原文如下：
+
+  ```text
+  // SPDX-License-Identifier: GPL-3.0-or-later
+  // Capability profile adapted from PlayPort AirPlayInfoPlist/AirPlayHid.
+  ```
+
+  `crates/proto-carplay/tests/hid.rs` 中的对照值取自 CastLink 的
+  `Tests/CastLinkCoreTests/CarPlayEventChannelReferenceTests.swift`。
+
+- `crates/proto-carplay/src/info.rs` 参照 CastLink（<https://github.com/nononc/castlink>，AGPL-3.0）的
+  `Sources/Protocols/CarPlayReceiverControl/CarPlayReceiverInfo.swift` 写成。该文件注明其中的音频格式表改写自
+  CarWithin（<https://github.com/xmz28/CarWithin>）的 `App/CarPlayInfo.swift`，后者的文件头原文见上文
+  `hid.rs` 条目；此处沿用的是该表中各种用途的清单，格式改为只报告未压缩的格式。
+  `crates/proto-carplay/tests/info.rs` 中对照的文本取自 CastLink 的
+  `Tests/CarPlayReceiverControlTests/CarPlayReceiverInfoReferenceTests.swift`，声音的两行除外。
+
+- `crates/proto-carplay/src/keyframes.rs` 参照 CastLink（<https://github.com/nononc/castlink>，AGPL-3.0）的
+  `Sources/MediaSources/CarPlayLoopback/KeyframeChaser.swift` 写成。该文件没有改写自其他项目的声明。
+
+- `crates/proto-carplay/src/modes.rs` 参照 CastLink（<https://github.com/nononc/castlink>，AGPL-3.0）的
+  `Sources/Protocols/CarPlayReceiverControl/CarPlayModes.swift` 与同一目录下 `CarPlayReceiverInfo.swift`
+  中描述初始模式的部分写成。前一个文件没有改写自其他项目的声明。
+
+- `crates/proto-carplay/src/plist.rs` 参照 CastLink（<https://github.com/nononc/castlink>，AGPL-3.0）的
+  `Sources/Protocols/BinaryPlist/BinaryPlist.swift` 写成。该文件没有改写自其他项目的声明。
+  `crates/proto-carplay/tests/plist.rs` 中的字节对照由 Python 标准库的 `plistlib` 生成。
+
+- `crates/proto-carplay/src/receiver.rs` 与同名目录中的各个文件参照 CastLink（<https://github.com/nononc/castlink>，AGPL-3.0）的
+  `Sources/MediaSources/CarPlayLoopback/CarPlayLoopbackSource.swift` 与同目录的 `CallDesk.swift`、
+  `MicrophoneDesk.swift` 写成。`crates/proto-carplay/src/phone.rs` 是按手机一侧的行为实现的虚拟 iPhone，
+  供仿真与用例使用，其中各步的先后、建立会话时携带的各项与提议的功能参照 CastLink 的
+  `Sources/Simulation/VirtualCarPlayPhone.swift`。这些文件没有改写自其他项目的声明。
+
+- `crates/proto-carplay/src/rtsp.rs` 参照 CastLink（<https://github.com/nononc/castlink>，AGPL-3.0）的
+  `Sources/Protocols/RTSPMessage/RTSPMessage.swift` 写成，`crates/proto-carplay/tests/rtsp.rs` 中的报文
+  取自 CastLink 的 `Tests/RTSPMessageTests/RTSPMessageTests.swift`。这两个文件没有改写自其他项目的声明。
+
+- `crates/proto-carplay/src/pairing.rs` 与 `crates/proto-carplay/src/pairing/` 下的各文件参照 CastLink
+  （<https://github.com/nononc/castlink>，AGPL-3.0）的 `Sources/Protocols/CarPlayPairing/` 下的
+  `PairSetupServer.swift`、`PairVerifyServer.swift`，`Sources/Protocols/CarPlayCrypto/` 下的
+  `CarPlaySetupCrypto.swift`、`CarPlayVerifyCrypto.swift`，与 `Sources/Protocols/TLV8/PairingTLV.swift` 写成；
+  `crates/proto-carplay/tests/pairing.rs` 中的对照值取自 CastLink 的
+  `Tests/CarPlayCryptoTests/PairingReferenceBytesTests.swift`。这些文件没有改写自其他项目的声明。
+
+- `crates/proto-carplay/src/secure.rs` 参照 CastLink（<https://github.com/nononc/castlink>，AGPL-3.0）的
+  `Sources/Protocols/CarPlayCrypto/HAPSecureSession.swift` 写成，两条通道各自的密钥用途取自 CastLink 的
+  `Sources/Protocols/CarPlayReceiverControl/CarPlayReceiverControl.swift` 与
+  `Sources/MediaSources/CarPlayLoopback/CarPlayLoopbackSource.swift`；`crates/proto-carplay/tests/secure.rs`
+  中的对照值取自 CastLink 的 `Tests/CarPlayCryptoTests/PairingReferenceBytesTests.swift` 与
+  `Tests/CastLinkCoreTests/CarPlayEventChannelReferenceTests.swift`。这些文件没有改写自其他项目的声明。
+
+- `crates/proto-carplay/src/srp.rs` 参照 CastLink（<https://github.com/nononc/castlink>，AGPL-3.0）的
+  `Sources/Protocols/CarPlayCrypto/SRP6aClient.swift` 写成，`crates/proto-carplay/tests/srp.rs` 中的对照值
+  取自 CastLink 的 `Tests/CarPlayCryptoTests/` 下的 `SRP6aClientTests.swift` 与
+  `SRPReferenceVectorTests.swift`。这些文件没有改写自其他项目的声明。
+
+- `crates/proto-carplay/src/streams.rs` 参照 CastLink（<https://github.com/nononc/castlink>，AGPL-3.0）的
+  `Sources/MediaSources/CarPlayLoopback/CarPlayLoopbackSource.swift`、`CarPlayMediaHooks.swift` 与
+  `Sources/Experimental/CarPlaySameDevice/CarPlayUDPAudioReceiver.swift` 写成。这些文件没有改写自其他项目的声明。
+
+- `crates/proto-carplay/src/timing.rs` 参照 CastLink（<https://github.com/nononc/castlink>，AGPL-3.0）的
+  `Sources/Experimental/CarPlaySameDevice/CarPlayMediaTiming.swift` 写成，`crates/proto-carplay/tests/timing.rs`
+  中的对照值取自 CastLink 的 `Tests/CarPlaySameDeviceTests/AudioAndTimingReferenceVectorTests.swift`。
+  这两个文件没有改写自其他项目的声明。
+
+- `crates/proto-carplay/src/tlv8.rs` 参照 CastLink（<https://github.com/nononc/castlink>，AGPL-3.0）的
+  `Sources/Protocols/TLV8/TLV8.swift` 写成，`crates/proto-carplay/tests/tlv8.rs` 中的字节取自 CastLink 的
+  `Tests/TLV8Tests/`。这些文件没有改写自其他项目的声明。
+
+- `crates/proto-carplay/src/touch.rs` 参照 CastLink（<https://github.com/nononc/castlink>，AGPL-3.0）的
+  `Sources/MediaSources/CarPlayLoopback/EventBox.swift` 中记录触点的部分写成。该文件没有改写自其他项目的声明。
+
+- `crates/link-iap2/src/packet.rs`、`control.rs`、`accessory.rs` 参照 CastLink（<https://github.com/nononc/castlink>，AGPL-3.0）的
+  `Sources/Experimental/CarPlaySameDevice/IAP2LinkCodec.swift` 写成，`crates/link-iap2/src/session.rs` 参照同一目录下的
+  `IAP2AccessorySession.swift` 写成。这两个文件没有改写自其他项目的声明，其中注明链路包的布局、识别报文中型号与厂商
+  两项的取值、对重置链路的判定依据 CarWithin（<https://github.com/xmz28/CarWithin>）的流程。
+  `crates/link-iap2/tests/reference.rs` 与 `tests/exact.rs` 中的参照字节取自 CastLink 的
+  `Tests/CarPlaySameDeviceTests/IAP2ReferenceBytesTests.swift`。
+
+- `crates/proto-easyconn/src/ble/wire.rs`、`message.rs` 参照 CastLink（<https://github.com/nononc/castlink>，AGPL-3.0）的
+  `Sources/Protocols/EasyConnProtocol/EasyConnBluetoothLink.swift`、`EasyConnBluetoothNet.swift` 写成，
+  `crates/proto-easyconn/tests/ble_wire.rs`、`ble_message.rs` 中的字节对照取自 CastLink 的
+  `Tests/EasyConnProtocolTests/EasyConnBluetoothLinkTests.swift`、`EasyConnBluetoothNetTests.swift` 与
+  `Tests/CastLinkCoreTests/EasyConnBluetoothProbeTests.swift`。这几个文件没有改写自其他项目的声明。
+
+- `crates/proto-easyconn/src/ble/negotiator.rs` 的步骤与各个时限参照 CastLink 的
+  `Sources/Protocols/EasyConnProtocol/EasyConnBluetoothProbe.swift`、`Sources/CastLinkPorts/BluetoothProbe.swift`、
+  `BluetoothCarConnect.swift` 与 `Sources/Sinks/EasyConnSink/EasyConnBluetoothProbeScript.swift`；
+  `car.rs` 的行为参照 CastLink 的 `Sources/Simulation/VirtualEasyConnBluetoothCar.swift`。
+  这几个文件没有改写自其他项目的声明。
+
+- `crates/proto-easyconn/src/business.rs`、`command.rs` 参照 CastLink（<https://github.com/nononc/castlink>，AGPL-3.0）的
+  `Sources/Protocols/EasyConnProtocol/EasyConnFraming.swift`、`ChannelReader.swift`、`EasyConnCommand.swift` 写成，
+  `crates/proto-easyconn/tests/business.rs`、`command.rs` 中的字节对照取自 CastLink 的
+  `Tests/EasyConnProtocolTests/EasyConnFramingTests.swift`、`EasyConnCommandTableTests.swift`。
+  这几个文件没有改写自其他项目的声明。
+
+- `crates/proto-easyconn/src/client_info.rs` 参照 CastLink（<https://github.com/nononc/castlink>，AGPL-3.0）的
+  `Sources/Protocols/EasyConnProtocol/EasyConnClientInfo.swift`、`EasyConnPhoneInfo.swift` 写成，
+  `crates/proto-easyconn/tests/client_info.rs` 中的字节对照取自 CastLink 的
+  `Tests/EasyConnProtocolTests/EasyConnClientInfoTests.swift`。这两个文件没有改写自其他项目的声明。
+
+- `crates/proto-easyconn/src/capture.rs` 参照 CastLink（<https://github.com/nononc/castlink>，AGPL-3.0）的
+  `Sources/Protocols/EasyConnProtocol/EasyConnCapture.swift` 写成，`crates/proto-easyconn/tests/capture.rs`
+  中的字节布局取自 CastLink 的 `Tests/EasyConnProtocolTests/EasyConnFramingTests.swift`。
+  这两个文件没有改写自其他项目的声明。
+
+- `crates/proto-easyconn/src/sink.rs` 与同名目录中的各个文件参照 CastLink（<https://github.com/nononc/castlink>，AGPL-3.0）的
+  `Sources/Sinks/EasyConnSink/EasyConnReverseSink.swift` 写成（参照其中以下部分：握手、回执规则、尺寸协商、
+  拉帧式供帧、触控与按键、声音、车机的声音焦点、画面通路断开与恢复的处置及其时限、
+  车机麦克风的开录、回执与停录）；车机久无动静时按掉线结束的两个时限取自 CastLink 的
+  `Sources/Sinks/EasyConnSink/EasyConnLiveness.swift`。
+  `crates/proto-easyconn/src/head_unit.rs` 是按车机一侧的行为实现的虚拟车机，供仿真使用，其中应答邀请的行为
+  与两种心跳的间隔参照 CastLink 的 `Sources/Simulation/VirtualEasyConnCar.swift`。
+  这几个文件没有改写自其他项目的声明。
+
+- `crates/proto-easyconn/src/audio.rs` 参照 CastLink（<https://github.com/nononc/castlink>，AGPL-3.0）的
+  `Sources/Protocols/EasyConnProtocol/EasyConnAudio.swift`（三种包的读写）与
+  `Sources/Sinks/EasyConnSink/AudioSender.swift`（各路声音走哪条音轨、按先后发、积压的上限、
+  起播之前垫入的静音及其各个时限）写成，
+  `crates/proto-easyconn/tests/audio.rs` 中的取值取自 CastLink 的
+  `Tests/EasyConnProtocolTests/EasyConnAudioTests.swift`。这几个文件没有改写自其他项目的声明。
+
+- `crates/proto-easyconn/src/microphone.rs` 参照 CastLink（<https://github.com/nononc/castlink>，AGPL-3.0）的
+  `Sources/Protocols/EasyConnProtocol/EasyConnMicUplink.swift` 写成，`crates/proto-easyconn/tests/microphone.rs`
+  中的取值取自 CastLink 的 `Tests/EasyConnProtocolTests/EasyConnMicUplinkTests.swift`。
+  这两个文件没有改写自其他项目的声明。
+
+- `crates/proto-easyconn/src/status.rs` 参照 CastLink（<https://github.com/nononc/castlink>，AGPL-3.0）的
+  `Sources/Protocols/EasyConnProtocol/EasyConnCarStatus.swift` 写成，`crates/proto-easyconn/tests/status.rs`
+  中的取值取自 CastLink 的 `Tests/EasyConnProtocolTests/EasyConnCarStatusTests.swift`。
+  这两个文件没有改写自其他项目的声明。
+
+- `crates/proto-easyconn/src/invite.rs` 参照 CastLink（<https://github.com/nononc/castlink>，AGPL-3.0）的
+  `Sources/Sinks/EasyConnSink/EasyConnReverseSink.swift`（邀请的步骤与各个时限）与
+  `Sources/Protocols/EasyConnProtocol/EasyConnInvite.swift`（手机种类的写法）写成，
+  `crates/proto-easyconn/tests/invite.rs` 中手机种类的取值取自 CastLink 的
+  `Tests/EasyConnProtocolTests/EasyConnInviteTests.swift`。这几个文件没有改写自其他项目的声明。
+
+- `crates/proto-easyconn/src/discovery.rs` 参照 CastLink（<https://github.com/nononc/castlink>，AGPL-3.0）的
+  `Sources/Protocols/EasyConnProtocol/EasyConnDiscovery.swift`（服务的类型、邀请端口的取法）写成，
+  `crates/proto-easyconn/tests/discovery.rs` 与 `crates/link-mdns/tests/browser.rs` 中车机公布的各项的样本取自
+  CastLink 的 `Tests/EasyConnProtocolTests/EasyConnDiscoveryTests.swift`。这两个文件没有改写自其他项目的声明。
+
+- `crates/proto-easyconn/src/touch.rs` 参照 CastLink（<https://github.com/nononc/castlink>，AGPL-3.0）的
+  `Sources/Protocols/EasyConnProtocol/EasyConnTouch.swift` 写成，只参照其中控制端口命令 `0x20` 与键码表；
+  `crates/proto-easyconn/tests/touch.rs` 中的取值取自 CastLink 的
+  `Tests/EasyConnProtocolTests/EasyConnTouchTests.swift`。CastLink 的该文件注明其中两处（业务端口命令 `0x40010`
+  的解码、坐标反映射）改写自 DashCast.Ford，此处未使用这两部分。
+
+- `crates/link-usbmux/src/packet.rs`、`wire.rs`、`device.rs`、`host.rs` 参照 usbmuxd
+  （<https://github.com/libimobiledevice/usbmuxd>）的 `src/device.c` 写成。usbmuxd 实现的是主机一侧；
+  此处的 `device.rs` 实现的是与之相对的设备一侧，`host.rs` 是按它的行为实现、仅供测试使用的主机一侧。
+  该文件的文件头中的版权与许可声明如下：
+
+  ```text
+  Copyright (C) 2009 Hector Martin "marcan" <hector@marcansoft.com>
+  Copyright (C) 2014 Mikkel Kamstrup Erlandsen <mikkel.kamstrup@xamarin.com>
+  SPDX-License-Identifier: GPL-2.0-only OR GPL-3.0-only
+  ```

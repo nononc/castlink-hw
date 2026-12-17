@@ -1,0 +1,15 @@
+[package]
+name = "box-sim"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+box-types.workspace = true
+bytes.workspace = true
+
+[dev-dependencies]
+box-budget.workspace = true
+
+[lints]
+workspace = true

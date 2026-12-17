@@ -1,0 +1,332 @@
+//! 由命令行的各个词得出一次运行的用途及其参数。
+
+use std::net::{IpAddr, Ipv4Addr};
+use std::path::PathBuf;
+use std::time::Duration;
+
+use castlink_box_lab::{role, run, Convert, Phone, Play, Role, PACKAGE, PIN, USAGE};
+
+/// 一段可以回放的码流：参数集与一个关键帧。
+const STREAM: &[u8] = &[
+    0, 0, 0, 1, 0x67, 0x64, 0x00, 0x1F, 0xAC, 0, 0, 0, 1, 0x68, 0xEE, 0x3C, 0, 0, 0, 1, 0x65, 0x88,
+    0x84,
+];
+
+/// 把码流写入供用例使用的临时目录，返回文件的路径。
+fn clip(name: &str, stream: &[u8]) -> String {
+    let path = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(name);
+    std::fs::write(&path, stream).expect("可以写入临时目录");
+    path.to_str().expect("路径是文字").to_owned()
+}
+
+fn parsed(words: &[&str]) -> Result<Role, String> {
+    role(words.iter().map(|word| word.to_string()))
+}
+
+/// 各种用途必须给出的各项及其取值；码流文件的路径为 `clip`。
+fn needed<'a>(purpose: &str, clip: &'a str) -> Vec<(&'static str, &'a str)> {
+    let stream = [("--clip", clip), ("--size", "1904x672"), ("--fps", "30")];
+    match purpose {
+        "play" => [
+            &[("--car", "192.0.2.7")],
+            &stream[..],
+            &[("--seconds", "20")],
+        ]
+        .concat(),
+        "convert" => vec![
+            ("--car", "192.0.2.7"),
+            ("--data", "/var/lib/box"),
+            ("--seconds", "20"),
+        ],
+        _ => [
+            &[("--box", "192.0.2.9")],
+            &stream[..],
+            &[("--seconds", "20")],
+        ]
+        .concat(),
+    }
+}
+
+/// 一组完整的参数，其中名为 `name` 的一项换成 `value`；`value` 为 `None` 时不给出该项。
+fn with(purpose: &str, clip: &str, name: &str, value: Option<&str>) -> Result<Role, String> {
+    let mut words = vec![purpose];
+    for (given, default) in needed(purpose, clip) {
+        match (given == name, value) {
+            (true, None) => {}
+            (true, Some(value)) => words.extend([given, value]),
+            (false, _) => words.extend([given, default]),
+        }
+    }
+    parsed(&words)
+}
+
+fn reason(result: Result<Role, String>) -> String {
+    result.err().expect("应当无法得出参数")
+}
+
+fn play(result: Result<Role, String>) -> Play {
+    match result {
+        Ok(Role::Play(options)) => options,
+        _ => panic!("应当得出回放的参数"),
+    }
+}
+
+fn convert(result: Result<Role, String>) -> Convert {
+    match result {
+        Ok(Role::Convert(options)) => options,
+        _ => panic!("应当得出转换的参数"),
+    }
+}
+
+fn phone(result: Result<Role, String>) -> Phone {
+    match result {
+        Ok(Role::Phone(options)) => options,
+        _ => panic!("应当得出虚拟手机的参数"),
+    }
+}
+
+fn address(text: &str) -> IpAddr {
+    text.parse().expect("是地址")
+}
+
+#[test]
+fn a_complete_command_line_for_playing_gives_the_options_and_the_package_has_a_default() {
+    let clip = clip("complete.h264", STREAM);
+
+    let given = play(with("play", &clip, "", None));
+
+    assert_eq!(given.car, address("192.0.2.7"));
+    assert_eq!(given.duration, Duration::from_secs(20));
+    assert_eq!(given.package, PACKAGE);
+    assert_eq!(given.clip.frames(), 1);
+
+    let named = play(parsed(&[
+        "play",
+        "--package",
+        "org.example.box",
+        "--seconds",
+        "3",
+        "--fps",
+        "25",
+        "--size",
+        "1280x720",
+        "--clip",
+        &clip,
+        "--car",
+        "::1",
+    ]));
+    assert_eq!(named.package, "org.example.box");
+    assert_eq!(named.duration, Duration::from_secs(3));
+    assert!(named.car.is_ipv6());
+}
+
+#[test]
+fn a_complete_command_line_for_converting_gives_the_options_with_defaults_for_package_and_pin() {
+    let given = convert(with("convert", "", "", None));
+
+    assert_eq!(given.car, address("192.0.2.7"));
+    assert_eq!(given.data, PathBuf::from("/var/lib/box"));
+    assert_eq!(given.duration, Duration::from_secs(20));
+    assert_eq!((given.package.as_str(), given.pin.as_str()), (PACKAGE, PIN));
+    // 未要求时不在网络上公布服务。
+    assert_eq!(given.announce, None);
+
+    let named = convert(parsed(&[
+        "convert",
+        "--pin",
+        "4826",
+        "--seconds",
+        "5",
+        "--data",
+        "kept",
+        "--package",
+        "org.example.box",
+        "--car",
+        "192.0.2.8",
+        "--announce",
+        "192.0.2.1",
+    ]));
+    assert_eq!(
+        (named.package.as_str(), named.pin.as_str()),
+        ("org.example.box", "4826")
+    );
+    assert_eq!(named.data, PathBuf::from("kept"));
+    assert_eq!(named.announce, Some(Ipv4Addr::new(192, 0, 2, 1)));
+}
+
+#[test]
+fn a_complete_command_line_for_a_phone_gives_the_options_and_the_pin_has_a_default() {
+    let clip = clip("phone.h264", STREAM);
+
+    let given = phone(with("phone", &clip, "", None));
+
+    assert_eq!(given.boxed, address("192.0.2.9"));
+    assert_eq!(given.duration, Duration::from_secs(20));
+    assert_eq!(given.pin, PIN);
+    assert_eq!(given.clip.frames(), 1);
+
+    let mut words = vec!["phone", "--pin", "4826"];
+    words.extend(
+        needed("phone", &clip)
+            .into_iter()
+            .flat_map(<[&str; 2]>::from),
+    );
+    assert_eq!(phone(parsed(&words)).pin, "4826");
+}
+
+#[test]
+fn what_is_missing_or_malformed_is_named() {
+    let clip = clip("named.h264", STREAM);
+
+    for purpose in ["play", "convert", "phone"] {
+        for (name, _) in needed(purpose, &clip) {
+            assert_eq!(
+                reason(with(purpose, &clip, name, None)),
+                format!("缺少 {name}"),
+                "{purpose}"
+            );
+        }
+    }
+    for (purpose, name, value, said) in [
+        ("play", "--size", "1904", "画面的大小应当形如 1904x672"),
+        ("play", "--size", "widex672", "宽不是整数：wide"),
+        ("phone", "--size", "1904x70000", "高不是整数：70000"),
+        ("play", "--fps", "300", "帧率应当是 1 至 255 的整数"),
+        ("phone", "--fps", "fast", "帧率应当是 1 至 255 的整数"),
+        (
+            "play",
+            "--car",
+            "head-unit.local",
+            "车机的地址应当是一个 IP 地址",
+        ),
+        (
+            "convert",
+            "--car",
+            "head-unit.local",
+            "车机的地址应当是一个 IP 地址",
+        ),
+        (
+            "phone",
+            "--box",
+            "box.local",
+            "转接盒的地址应当是一个 IP 地址",
+        ),
+        ("play", "--seconds", "-1", "秒数不是整数：-1"),
+        ("convert", "--seconds", "soon", "秒数不是整数：soon"),
+    ] {
+        assert_eq!(
+            reason(with(purpose, &clip, name, Some(value))),
+            said,
+            "{purpose} {name} {value}"
+        );
+    }
+    // 公布所用的地址只能是 IPv4 地址。
+    for value in ["box.local", "2001:db8::1"] {
+        let mut words = vec!["convert", "--announce", value];
+        words.extend(
+            needed("convert", &clip)
+                .into_iter()
+                .flat_map(<[&str; 2]>::from),
+        );
+        assert_eq!(
+            reason(parsed(&words)),
+            "公布所用的地址应当是一个 IPv4 地址",
+            "{value}"
+        );
+    }
+    assert_eq!(reason(parsed(&["play", "--car"])), "--car 之后缺少取值");
+    assert_eq!(
+        reason(parsed(&["play", "car", "192.0.2.7"])),
+        "无法识别的参数 car"
+    );
+}
+
+#[test]
+fn a_purpose_that_is_missing_or_unknown_and_an_option_the_purpose_does_not_take_are_named() {
+    let clip = clip("purpose.h264", STREAM);
+
+    assert_eq!(reason(parsed(&[])), "缺少用途");
+    assert_eq!(
+        reason(parsed(&["--car", "192.0.2.7"])),
+        "无法识别的用途 --car"
+    );
+    assert_eq!(reason(parsed(&["mirror"])), "无法识别的用途 mirror");
+
+    // 每种用途只接受它用到的各项。
+    for (purpose, name) in [
+        ("play", "--data"),
+        ("play", "--announce"),
+        ("convert", "--clip"),
+        ("phone", "--car"),
+    ] {
+        let mut words = vec![purpose, name, "extra"];
+        words.extend(
+            needed(purpose, &clip)
+                .into_iter()
+                .flat_map(<[&str; 2]>::from),
+        );
+        assert_eq!(
+            reason(parsed(&words)),
+            format!("无法识别的参数 {name}"),
+            "{purpose}"
+        );
+    }
+}
+
+#[test]
+fn a_clip_that_cannot_be_read_or_replayed_is_refused_with_the_reason() {
+    let missing = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("no-such-clip.h264");
+    let missing = missing.to_str().expect("路径是文字");
+    for purpose in ["play", "phone"] {
+        let said = reason(with(purpose, missing, "", None));
+        assert!(said.starts_with(&format!("无法读取 {missing}：")), "{said}");
+    }
+
+    // 只有参数集而没有任何一帧的码流。
+    let empty = clip("empty.h264", &STREAM[..16]);
+    let said = reason(with("play", &empty, "", None));
+    assert!(said.starts_with("码流不可用："), "{said}");
+}
+
+#[test]
+fn with_unusable_arguments_the_tool_says_why_and_how_it_is_used_and_exits_with_two() {
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+
+    let words = ["play", "--car"].map(str::to_string);
+    let code = run(words.into_iter(), &mut out, &mut err);
+
+    assert_eq!(code, 2);
+    assert_eq!(out, b"");
+    assert_eq!(
+        String::from_utf8(err).expect("是文字"),
+        format!("--car 之后缺少取值\n{USAGE}\n")
+    );
+}
+
+#[test]
+fn a_command_line_for_the_car_says_where_the_box_is_and_may_ask_to_announce() {
+    let given = |more: &[&str]| {
+        let words = ["car", "--box", "192.0.2.1", "--seconds", "20"];
+        let words = [&words[..], more].concat();
+        role(words.into_iter().map(str::to_string))
+    };
+    let Ok(Role::Car(plain)) = given(&[]) else {
+        panic!("应当得出虚拟车机的参数");
+    };
+    let boxed: IpAddr = Ipv4Addr::new(192, 0, 2, 1).into();
+    assert_eq!(
+        (plain.boxed, plain.announce, plain.duration),
+        (boxed, None, Duration::from_secs(20))
+    );
+    let Ok(Role::Car(announcing)) = given(&["--announce", "192.0.2.2"]) else {
+        panic!("应当得出虚拟车机的参数");
+    };
+    assert_eq!(announcing.announce, Some(Ipv4Addr::new(192, 0, 2, 2)));
+
+    let reason = |result: Result<Role, String>| result.err().expect("应当无法采用");
+    let astray = reason(given(&["--announce", "car.local"]));
+    assert_eq!(astray, "公布所用的地址应当是一个 IPv4 地址");
+    assert_eq!(reason(given(&["--clip", "x"])), "无法识别的参数 --clip");
+    let missing = role(["car", "--seconds", "20"].into_iter().map(str::to_string));
+    assert_eq!(reason(missing), "缺少 --box");
+}

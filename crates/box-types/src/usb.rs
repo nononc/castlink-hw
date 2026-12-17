@@ -1,0 +1,40 @@
+//! USB 设备一侧看到的一个功能：主机配置它之后，有输入与输出两个管道。
+
+use bytes::BytesMut;
+
+use crate::machine::Boundary;
+
+/// 一个 USB 功能的边界。下层是 USB 设备控制器，上层是在两个管道上收发数据的链路。
+///
+/// 发往主机的数据由下层拉取（通道为 [`ToHost`]）。每次拉取到的数据作为一次传输发出，传输以短包结束：
+/// 长度恰为包长的整数倍时，由下层补发一个空包。
+pub enum Function {}
+
+impl Boundary for Function {
+    type Request = Request;
+    type Notice = Notice;
+    type Lane = ToHost;
+}
+
+/// 上层向下层提出的要求。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Request {
+    /// 从总线上断开后重新连接。主机把设备视为刚接入的设备，此前的往来全部作废；
+    /// 下层随后依次报告 [`Notice::Disabled`] 与 [`Notice::Enabled`]。
+    Reconnect,
+}
+
+/// 发往主机的管道。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ToHost;
+
+/// 下层报告的事。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Notice {
+    /// 主机配置了该功能，两个管道已可使用。
+    Enabled,
+    /// 管道不可用：主机取消了配置、复位了总线，或线缆被拔出。此前的往来全部作废。
+    Disabled,
+    /// 主机发来的一段字节，按到达的先后。主机的一次传输可能分成几段交付。
+    Received(BytesMut),
+}

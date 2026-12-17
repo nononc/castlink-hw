@@ -1,0 +1,549 @@
+//! 运行日志：运行一台受监督的转接盒，其间留意它的状态、会话上报的事件与它对车机的了解，逐项交给调用方。
+//!
+//! 何时投屏由监督器决定。转接盒可以带有配置页，旁边可以并排有公布服务的状态机。各项内容可以写成文字（[`lines`]）：
+//! 指示灯、配置页与命令行读取的是同一份状态，文字只是其中一种呈现。
+//!
+//! 转接盒带有配置页时，交给调用方的每一件事同时记入它的运行日志（[`Watched::note`]）：设备没有屏幕与串口，
+//! 使用者以浏览器查看的与写到标准输出的是同样的各行。
+
+use box_model::audio::{Format, Lane};
+use box_model::capability::Plan;
+use box_model::endpoint::SourceEnd;
+use box_model::status::{EndReason, Liveness, Progress};
+use box_model::video::Codec;
+use box_ports::{Port, Reactor};
+use box_types::bonding::Bonding;
+use box_types::{Both, Boundary, Control, Either, Instant, Machine, Never, NoticeOf, RequestOf};
+use proto_easyconn::car::Car;
+use proto_easyconn::sink::Sink;
+
+use crate::console::{Change, Consoled, Managed};
+use crate::discovery::{self, Discoverable};
+use crate::driver::Driver;
+use crate::easyconn::{describe, Facing};
+use crate::session::{Assembled, Event, Origin, Side};
+use crate::supervisor::{self, Phase, Status, Supervised};
+
+/// 转接盒运行期间得知的一件事。
+#[derive(Clone, Copy)]
+pub enum Seen<'a> {
+    /// 会话上报的一项事件。
+    Event(&'a Event),
+    /// 转接盒的状态有变化：新的状态。
+    Status(&'a Status),
+    /// 新得知的内容，逐行说明。此前给出过的行不再给出。
+    Told(&'a [String]),
+    /// 使用者在配置页上提出了一项更改：运行环境保存更改的内容并重新组装转接盒。
+    Asked(&'a Change),
+}
+
+/// 转接盒的状态，写成文字。
+///
+/// 暂缓与按要求停止期间另说明两侧是否已到：两侧的去留在这两个阶段同样引起状态的变化，
+/// 写成的文字因此各不相同。
+pub fn phase(status: &Status) -> String {
+    let arrived = match (status.source, status.sink) {
+        (false, false) => "车机与手机均未到",
+        (true, false) => "手机已到，车机未到",
+        (false, true) => "车机已到，手机未到",
+        (true, true) => "车机与手机均已到齐",
+    };
+    match (status.phase, status.source, status.sink) {
+        (Phase::Waiting, false, false) => "等待车机与手机".to_string(),
+        (Phase::Waiting, true, false) => "等待车机".to_string(),
+        (Phase::Waiting, false, true) => "等待手机".to_string(),
+        (Phase::Waiting, true, true) => arrived.to_string(),
+        (Phase::Projecting, _, _) if status.flowing => "正在投屏".to_string(),
+        (Phase::Projecting, _, _) => "已开始投屏，等待画面".to_string(),
+        (Phase::Resting(_), _, _) => {
+            let failures = status.failures;
+            format!("连续失败 {failures} 次，暂缓之后重试；{arrived}")
+        }
+        (Phase::Held, _, _) => format!("已按要求停止；{arrived}"),
+    }
+}
+
+/// 一侧的对端：内容源一侧是手机，接收端一侧是车机。
+fn peer(side: Side) -> &'static str {
+    match side {
+        Side::Source => "手机",
+        Side::Sink => "车机",
+    }
+}
+
+/// 一次投屏结束的原因，写成文字。`origin` 是结束的来源。
+fn why(reason: EndReason, origin: Origin) -> String {
+    let who = match origin {
+        Origin::Side(side) => peer(side),
+        Origin::Session => "转接盒",
+    };
+    match (reason, origin) {
+        (EndReason::NegotiationFailed, _) => "手机与车机可用的内容没有交集".to_string(),
+        (EndReason::Requested, Origin::Session) => "按要求停止".to_string(),
+        (EndReason::Requested, _) => format!("{who}要求停止"),
+        (EndReason::PeerClosed, _) => format!("{who}断开了连接"),
+        (EndReason::Timeout, _) => format!("{who}不再应答"),
+        (EndReason::AuthenticationFailed, _) => format!("{who}未通过认证"),
+        (EndReason::Internal, _) => format!("{who}一侧出错"),
+    }
+}
+
+/// 最近一次投屏结束的原因与来源，写成一行文字。
+pub fn ended(reason: EndReason, origin: Origin) -> String {
+    format!("最近一次结束：{}", why(reason, origin))
+}
+
+/// 一路声音或麦克风的格式，写成文字。
+fn sound(format: Format) -> String {
+    let channels = match format.channels {
+        1 => "单声道".to_string(),
+        2 => "双声道".to_string(),
+        other => format!("{other} 声道"),
+    };
+    format!("{} Hz {channels}", format.sample_rate)
+}
+
+/// 一次投屏的计划，写成文字：画面、各路声音、麦克风与输入。
+pub fn plan(plan: &Plan) -> String {
+    let picture = plan.video.map_or("没有画面".to_string(), |video| {
+        let codec = match video.codec {
+            Codec::H264 => "H.264",
+            Codec::H265 => "H.265",
+        };
+        let (width, height) = (video.size.width, video.size.height);
+        format!(
+            "画面 {width}×{height}，每秒 {} 帧，{codec}",
+            video.frame_rate
+        )
+    });
+    let lanes = [
+        (Lane::Media, "媒体"),
+        (Lane::Guidance, "播报"),
+        (Lane::Voice, "语音助手"),
+        (Lane::Call, "通话"),
+    ];
+    let planned = lanes.iter().filter_map(|(lane, name)| {
+        let format = (*plan.audio.get(*lane))?;
+        Some(format!("{name} {}", sound(format)))
+    });
+    let sounds = match planned.collect::<Vec<_>>() {
+        none if none.is_empty() => "没有声音".to_string(),
+        sounds => format!("声音：{}", sounds.join("、")),
+    };
+    let microphone = match plan.microphone.as_slice() {
+        [] => "不使用麦克风".to_string(),
+        formats => {
+            let formats: Vec<String> = formats.iter().copied().map(sound).collect();
+            format!("麦克风：{}", formats.join("、"))
+        }
+    };
+    let kinds = [
+        (plan.inputs.touch, "触控"),
+        (plan.inputs.keys, "按键"),
+        (plan.inputs.rotary, "旋钮"),
+    ];
+    let kinds = kinds
+        .iter()
+        .filter_map(|(planned, name)| planned.then_some(*name));
+    let inputs = match kinds.collect::<Vec<_>>() {
+        none if none.is_empty() => "没有输入".to_string(),
+        kinds => format!("输入：{}", kinds.join("、")),
+    };
+    format!("{picture}；{sounds}；{microphone}；{inputs}")
+}
+
+/// 会话上报的一项事件，写成一行文字。两侧可否投屏的变化已体现在状态中，没有相应的一行。
+pub fn event(event: &Event) -> Option<String> {
+    let line = match event {
+        Event::Ready { .. } => return None,
+        Event::Started(planned) => format!("投屏开始：{}", plan(planned)),
+        Event::Replanned(planned) => format!("投屏的内容有变化：{}", plan(planned)),
+        Event::Liveness { side, liveness } => match liveness {
+            Liveness::Alive => format!("{}恢复应答", peer(*side)),
+            Liveness::Suspect => format!("{}迟迟没有应答", peer(*side)),
+        },
+        Event::Progress(Progress::FirstPicture) => "第一帧画面已交给车机".to_string(),
+        Event::Ended { reason, origin } => format!("投屏结束：{}", why(*reason, *origin)),
+    };
+    Some(line)
+}
+
+/// 以一行文字说明转接盒的状态。
+pub fn state(status: &Status) -> String {
+    format!("状态：{}", phase(status))
+}
+
+/// 把得知的一件事写成若干行文字。两侧可否投屏的变化已体现在状态中，不另行写出。
+pub fn lines(seen: Seen) -> Vec<String> {
+    match seen {
+        Seen::Event(told) => Vec::from_iter(event(told)),
+        Seen::Status(status) => Vec::from([state(status)]),
+        Seen::Told(lines) => lines.to_vec(),
+        // 配对口令不写入日志。
+        Seen::Asked(change) => {
+            let what = match change {
+                Change::Name(name) => format!("名称改为「{name}」"),
+                Change::Pin(_) => "更改配对口令".to_string(),
+                Change::Forget => "忘记已配对的手机".to_string(),
+            };
+            Vec::from([format!("配置页：{what}；重新启动")])
+        }
+    }
+}
+
+/// 公布服务的状态机上方的边界。
+type Publishing = Control<discovery::Command, discovery::Event>;
+
+/// 无法公布服务时给出的说明。
+const UNPUBLISHED: &str = "服务无法公布：名称或附加说明不符合要求";
+
+/// 可以留意的一台状态机：其中有一台受监督的、以亿连接入车机的转接盒。
+pub trait Watched: Machine<Up: Boundary<Lane: Never>> {
+    /// 转接盒的内容源。
+    type Source: Machine<Up = SourceEnd>;
+    /// 转接盒朝车机的一侧。
+    type Car: Facing;
+
+    /// 其中受监督的转接盒。
+    fn supervised(&self) -> &Supervised<Self::Source, Self::Car>;
+
+    /// 把它上报的一件事交给 `report`。
+    fn tell(event: &NoticeOf<Self::Up>, report: &mut dyn FnMut(Seen));
+
+    /// 把运行期间得知的一件事记入它的运行日志的命令：带有配置页时，页面上因此可以查看。
+    /// 它没有运行日志，或该事写不成文字时没有。
+    fn note(seen: Seen) -> Option<RequestOf<Self::Up>>;
+}
+
+impl<S, C> Watched for Supervised<S, C>
+where
+    S: Machine<Up = SourceEnd>,
+    C: Facing,
+    Supervised<S, C>: Machine<Up = Control<supervisor::Command, supervisor::Event>>,
+{
+    type Source = S;
+    type Car = C;
+
+    fn supervised(&self) -> &Supervised<S, C> {
+        self
+    }
+
+    fn tell(event: &supervisor::Event, report: &mut dyn FnMut(Seen)) {
+        match event {
+            supervisor::Event::Session(event) => report(Seen::Event(event)),
+            supervisor::Event::Status(status) => report(Seen::Status(status)),
+        }
+    }
+
+    fn note(_: Seen) -> Option<supervisor::Command> {
+        None
+    }
+}
+
+impl<M, B> Watched for Consoled<M, B>
+where
+    M: Watched<Up = Control<supervisor::Command, supervisor::Event>>,
+    B: Machine<Up = Bonding>,
+    Consoled<M, B>: Machine<Up = Managed>,
+{
+    type Source = M::Source;
+    type Car = M::Car;
+
+    fn supervised(&self) -> &Supervised<M::Source, M::Car> {
+        self.lower().left().supervised()
+    }
+
+    fn tell(event: &Either<supervisor::Event, Change>, report: &mut dyn FnMut(Seen)) {
+        match event {
+            Either::Left(event) => M::tell(event, report),
+            Either::Right(change) => report(Seen::Asked(change)),
+        }
+    }
+
+    fn note(seen: Seen) -> Option<RequestOf<Managed>> {
+        let lines = lines(seen);
+        (!lines.is_empty()).then_some(Either::Right(lines))
+    }
+}
+
+impl<M> Watched for Discoverable<M>
+where
+    M: Watched,
+    Discoverable<M>: Machine<Up = Both<M::Up, Publishing>>,
+{
+    type Source = M::Source;
+    type Car = M::Car;
+
+    fn supervised(&self) -> &Supervised<M::Source, M::Car> {
+        self.left().supervised()
+    }
+
+    fn tell(event: &Either<NoticeOf<M::Up>, discovery::Event>, report: &mut dyn FnMut(Seen)) {
+        match event {
+            Either::Left(event) => M::tell(event, report),
+            Either::Right(discovery::Event::Unusable) => {
+                report(Seen::Told(&[UNPUBLISHED.to_string()]));
+            }
+        }
+    }
+
+    fn note(seen: Seen) -> Option<Either<RequestOf<M::Up>, discovery::Command>> {
+        M::note(seen).map(Either::Left)
+    }
+}
+
+/// 朝车机的一侧对车机的了解为 `known` 时的各行说明。结论按该侧实际所用的设定得出。
+fn learned(facing: &Sink, known: &Car) -> Vec<String> {
+    describe(facing.reported(), known, facing.settings())
+}
+
+/// 运行到时刻 `until`，不给出时一直运行；其间监督器上报的状态、会话上报的事件，以及关于车机新得知的内容
+/// （见 [`describe`]），交给 `report`。
+///
+/// 使用者在配置页上提出更改时不再运行，返回该项更改：它须重新组装转接盒方能生效，由调用方办理。
+/// 运行到 `until` 时没有。
+pub fn watch<M, P, R>(
+    driver: &mut Driver<M, P, R>,
+    until: Option<Instant>,
+    report: impl FnMut(Seen),
+) -> Option<Change>
+where
+    M: Watched,
+    P: Port<M::Down>,
+    R: Reactor,
+{
+    watch_with(driver, until, |_| Vec::new(), report)
+}
+
+/// 同 [`watch`]，另在每一轮驱动之间以各个端口调用 `inspect`：它逐行说明端口新出现的故障
+/// （例如须保留的内容未能保存），各行交给 `report`。没有新的故障时它不给出任何一行。
+///
+/// 端口的故障不经状态机上报：转接盒一直运行，没有结束的时刻，故障须在运行期间说明。
+pub fn watch_with<M, P, R>(
+    driver: &mut Driver<M, P, R>,
+    until: Option<Instant>,
+    mut inspect: impl FnMut(&P) -> Vec<String>,
+    mut report: impl FnMut(Seen),
+) -> Option<Change>
+where
+    M: Watched,
+    P: Port<M::Down>,
+    R: Reactor,
+{
+    let mut known = Car::default();
+    let mut told: Vec<String> = Vec::new();
+    loop {
+        // 本轮得知的每一件事交给调用方，并记入转接盒的运行日志。
+        let mut notes = Vec::new();
+        let mut tell = |seen: Seen| {
+            notes.extend(M::note(seen));
+            report(seen);
+        };
+        let news = inspect(driver.ports());
+        if !news.is_empty() {
+            tell(Seen::Told(&news));
+        }
+        let assembled: &Assembled<M::Source, M::Car> = driver.machine().supervised().lower();
+        let facing = assembled.lower().right().sink();
+        if *facing.car() != known {
+            known = facing.car().clone();
+            let mut news = learned(facing, &known);
+            news.retain(|line| !told.contains(line));
+            tell(Seen::Told(&news));
+            told.extend(news);
+        }
+        let mut asked = None;
+        for event in driver.take_events() {
+            M::tell(&event, &mut |seen| {
+                if let Seen::Asked(change) = seen {
+                    asked = Some(change.clone());
+                }
+                tell(seen);
+            });
+        }
+        if asked.is_some() {
+            return asked;
+        }
+        for note in notes {
+            driver.command(note);
+        }
+        match until {
+            Some(end) if driver.now() >= end => return None,
+            Some(end) => driver.turn_until(end),
+            None => driver.turn(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use box_model::video::Size;
+    use box_types::Missing;
+
+    use crate::console::{consoled, Shown};
+    use crate::discovery::discoverable;
+    use crate::easyconn::Invited;
+    use crate::replay::{Clip, Replay};
+    use crate::replay_easyconn::player;
+    use crate::supervisor::{supervise, Policy};
+    use proto_easyconn::sink::Settings;
+
+    use super::*;
+
+    /// 回放接入、亿连接出的转接盒，其上是监督器。
+    type Playing = Supervised<Replay, Invited>;
+    /// 带有配置页的转接盒；设备不具备配对所用的硬件。
+    type WithPage = Consoled<Playing, Missing<Bonding>>;
+
+    fn playing() -> Playing {
+        let stream = [
+            &[0, 0, 0, 1, 0x67, 0x64, 0x00, 0x1F, 0xAC][..],
+            &[0, 0, 0, 1, 0x68, 0xEE, 0x3C],
+            &[0, 0, 0, 1, 0x65, 0x88, 0x84],
+        ]
+        .concat();
+        let size = Size {
+            width: 1904,
+            height: 672,
+        };
+        let clip = Clip::new(size, 25, &stream).expect("码流可用");
+        let car = std::net::Ipv4Addr::new(192, 0, 2, 2).into();
+        supervise(player(clip, car, "org.example.box"), Policy::default())
+    }
+
+    /// 经 `tell` 交给调用方的各项状态。
+    fn statuses(tell: impl FnOnce(&mut dyn FnMut(Seen))) -> Vec<Status> {
+        let mut seen = Vec::new();
+        tell(&mut |told: Seen| match told {
+            Seen::Status(status) => seen.push(*status),
+            Seen::Event(_) | Seen::Told(_) | Seen::Asked(_) => panic!("只应当给出状态"),
+        });
+        seen
+    }
+
+    #[test]
+    fn what_is_told_about_the_car_follows_the_settings_of_the_side_facing_it() {
+        use proto_easyconn::capture::Config;
+        use proto_easyconn::car::Medium;
+        let wired = Settings {
+            medium: Medium::Wired,
+            max_frame_rate: 20,
+            ..Settings::default()
+        };
+        let mut known = Car::default();
+        known.configure(Config::h264(800, 480));
+
+        let told = learned(&Sink::new(wired), &known);
+
+        let concluded = told.last().expect("有结论");
+        assert!(concluded.contains("每秒至多 20 帧"), "{concluded}");
+        assert!(concluded.contains("6 秒没有数据时判定掉线"), "{concluded}");
+    }
+
+    #[test]
+    fn a_box_with_a_page_is_watched_as_the_supervised_box_inside_it() {
+        let status = Status {
+            phase: Phase::Held,
+            flowing: false,
+            source: true,
+            sink: false,
+            ended: None,
+            failures: 2,
+        };
+        let event = supervisor::Event::Status(status);
+
+        let shown = Shown {
+            name: "样机",
+            pin: "3939",
+        };
+        let with_page: WithPage = consoled(playing(), shown, Some(80), Missing::new());
+        assert!(std::ptr::eq(
+            with_page.supervised(),
+            with_page.lower().left()
+        ));
+        let event = Either::Left(event);
+        assert_eq!(statuses(|report| WithPage::tell(&event, report)), [status]);
+
+        // 其旁并排有公布服务的状态机时同样如此。
+        let found = discoverable(with_page, 7);
+        assert!(std::ptr::eq(
+            found.supervised(),
+            found.left().lower().left()
+        ));
+        let event = Either::Left(event);
+        let told = statuses(|report| Discoverable::<WithPage>::tell(&event, report));
+        assert_eq!(told, [status]);
+    }
+
+    #[test]
+    fn what_is_told_is_noted_only_by_a_box_that_has_a_page() {
+        let told = ["第一行".to_string(), "第二行".to_string()];
+        let seen = Seen::Told(&told);
+
+        // 没有配置页：没有运行日志可记。
+        assert_eq!(Playing::note(seen), None);
+        assert_eq!(Discoverable::<Playing>::note(seen), None);
+        // 带有配置页：记入的是写成文字的各行；旁边并排有公布服务的状态机时同样如此。
+        assert_eq!(WithPage::note(seen), Some(Either::Right(told.to_vec())));
+        let beside = Discoverable::<WithPage>::note(seen);
+        assert_eq!(beside, Some(Either::Left(Either::Right(told.to_vec()))));
+        // 写不成文字的事不记。
+        let ready = Event::Ready {
+            side: Side::Sink,
+            ready: true,
+        };
+        assert_eq!(WithPage::note(Seen::Event(&ready)), None);
+        assert_eq!(WithPage::note(Seen::Told(&[])), None);
+    }
+
+    /// 经 `tell` 交给调用方的各项更改。
+    fn asked(tell: impl FnOnce(&mut dyn FnMut(Seen))) -> Vec<Change> {
+        let mut changes = Vec::new();
+        tell(&mut |seen: Seen| match seen {
+            Seen::Asked(change) => changes.push(change.clone()),
+            Seen::Event(_) | Seen::Status(_) | Seen::Told(_) => panic!("只应当给出更改"),
+        });
+        changes
+    }
+
+    #[test]
+    fn a_change_asked_on_the_page_is_told_whatever_stands_beside_the_box() {
+        let change = Change::Name("后排的屏".to_string());
+        let expected = std::slice::from_ref(&change);
+
+        let event = Either::Right(change.clone());
+        assert_eq!(asked(|report| WithPage::tell(&event, report)), expected);
+        let event = Either::Left(event);
+        let told = asked(|report| Discoverable::<WithPage>::tell(&event, report));
+        assert_eq!(told, expected);
+    }
+
+    #[test]
+    fn a_change_is_written_in_one_line_that_does_not_give_the_pin_away() {
+        let line = |change: Change| lines(Seen::Asked(&change));
+
+        assert_eq!(
+            line(Change::Name("后排的屏".to_string())),
+            ["配置页：名称改为「后排的屏」；重新启动"]
+        );
+        assert_eq!(
+            line(Change::Pin("2468".to_string())),
+            ["配置页：更改配对口令；重新启动"]
+        );
+        assert_eq!(line(Change::Forget), ["配置页：忘记已配对的手机；重新启动"]);
+    }
+
+    #[test]
+    fn a_service_that_cannot_be_published_is_told_in_one_line() {
+        let mut lines: Vec<String> = Vec::new();
+        let mut report = |seen: Seen| match seen {
+            Seen::Told(told) => lines.extend(told.iter().cloned()),
+            Seen::Event(_) | Seen::Status(_) | Seen::Asked(_) => panic!("只应当给出说明"),
+        };
+        let unusable = Either::Right(discovery::Event::Unusable);
+
+        Discoverable::<Supervised<Replay, Invited>>::tell(&unusable, &mut report);
+
+        assert_eq!(lines, [UNPUBLISHED]);
+    }
+}
