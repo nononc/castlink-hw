@@ -1,10 +1,17 @@
 //! 画面通路：控制端口与视频端口的连接中断与恢复，以及车机每请求一帧、应答一帧的视频端口。
+//!
+//! 车机的每一个请求都须得到应答：它在请求之后的时限之内（它自身声明的时限加一秒）得不到应答时，
+//! 关闭视频连接并结束整次投屏。画面静止时内容源不给出新的帧，因此没有画面可发的请求在等待
+//! [`PULL_HOLD`] 之后以一个空帧应答（长度为零，没有帧体）：车机得到空帧时等待片刻再次请求。
+//! 等待的这段时长使即将到达的一帧仍然作为应答发出，空帧只在确实没有画面时发出。
 
 use box_model::display::Presence;
 use box_model::endpoint::{Feedback, SinkNotice};
 use box_model::status::{EndReason, Progress};
 use box_model::video::VideoFrame;
 use box_types::Instant;
+use bytes::Bytes;
+use core::time::Duration;
 
 use crate::business::Packet;
 use crate::video;
@@ -13,6 +20,10 @@ use super::{Picture, Sink, Waiting};
 
 /// 视频端口上车机请求一帧。
 const VIDEO_PULL: u32 = 0x0072;
+/// 车机请求一帧而没有画面可发时，等待该时长仍然没有，即应答一个空帧。
+pub const PULL_HOLD: Duration = Duration::from_millis(80);
+/// 空帧：长度为零的长度字段，其后没有帧体。
+const EMPTY: [u8; 4] = [0; 4];
 
 impl Sink {
     /// 画面通路中断：已缓存的帧作废，处于按下状态的手指被放开。
@@ -62,11 +73,29 @@ impl Sink {
     }
 
     /// 视频端口：车机请求一帧。
-    pub(super) fn video(&mut self, packet: Packet) {
+    pub(super) fn video(&mut self, now: Instant, packet: Packet) {
         if packet.command == VIDEO_PULL {
             self.live.wanted = self.live.wanted.saturating_add(1);
-            self.serve();
+            self.serve(now);
         }
+    }
+
+    /// 车机的请求全部作废：视频连接已不在。
+    pub(super) fn forget_pulls(&mut self) {
+        self.live.wanted = 0;
+        self.live.hold = None;
+    }
+
+    /// 车机的请求等待已满 [`PULL_HOLD`] 而没有画面可发：应答一个空帧。
+    ///
+    /// 上一份应答尚未被下层取尽时不应答：视频连接上待发送的至多是一份应答，稍后再次查看。
+    pub(super) fn answer_empty(&mut self, now: Instant) {
+        let idle = |conn: &&mut super::Conn| conn.outbox.is_empty();
+        if let Some(conn) = self.live.video.as_mut().filter(idle) {
+            conn.outbox.push(Bytes::from_static(&EMPTY));
+            self.live.wanted = self.live.wanted.saturating_sub(1);
+        }
+        self.live.hold = (self.live.wanted > 0).then_some(now + PULL_HOLD);
     }
 
     /// 缓存一帧。缓存已满时丢弃已缓存的全部帧并请求一个关键帧，此后只等待关键帧。
@@ -95,26 +124,36 @@ impl Sink {
     ///
     /// 一帧在移除定界符与增强信息之后没有剩余的单元时不发送，车机的请求留给下一帧。
     /// 一帧不是合乎结构的 Annex-B 时无法发送：其后的帧所依赖的画面已不完整，向上层请求一个关键帧。
-    pub(super) fn serve(&mut self) {
+    ///
+    /// 仍有请求没有应答时，应答空帧的时刻自最近一次应答起计；没有应答过时自请求到达起计。
+    pub(super) fn serve(&mut self, now: Instant) {
+        let mut answered = false;
         while self.live.wanted > 0 {
-            let Some(conn) = self.live.video.as_mut() else {
-                return;
+            let idle = |conn: &&mut super::Conn| conn.outbox.is_empty();
+            let Some(conn) = self.live.video.as_mut().filter(idle) else {
+                break;
             };
-            if !conn.outbox.is_empty() {
-                return;
-            }
             let Some(Waiting { frame, sets }) = self.live.backlog.pop_front() else {
-                return;
+                break;
             };
             match video::frame_with(&sets, &frame.data, &mut self.headers, &mut conn.outbox) {
                 Ok(0) => {}
                 Ok(_) => {
                     self.live.wanted -= 1;
+                    answered = true;
                     self.delivered();
                 }
-                Err(_) => return self.await_keyframe(),
+                Err(_) => {
+                    self.await_keyframe();
+                    break;
+                }
             }
         }
+        self.live.hold = match self.live.hold {
+            _ if self.live.wanted == 0 => None,
+            Some(hold) if !answered => Some(hold),
+            _ => Some(now + PULL_HOLD),
+        };
     }
 
     /// 一帧画面已交给视频连接：本次投屏的第一帧向上层报告一次。

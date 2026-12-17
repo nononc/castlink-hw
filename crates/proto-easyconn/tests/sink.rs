@@ -26,7 +26,7 @@ use proto_easyconn::client_info::PhoneInfo;
 use proto_easyconn::command::{c2p, p2c, sys};
 use proto_easyconn::microphone;
 use proto_easyconn::sink::{
-    Settings, Sink, BUSINESS, CONTROL, PICTURE_HIDDEN_AFTER, PICTURE_RETURN_LIMIT, VIDEO,
+    Settings, Sink, BUSINESS, CONTROL, PICTURE_HIDDEN_AFTER, PICTURE_RETURN_LIMIT, PULL_HOLD, VIDEO,
 };
 use proto_easyconn::status::{focus_body, run_body, Focus, Run};
 use video_framing::annex_b::units;
@@ -2483,12 +2483,23 @@ fn anything_the_car_sends_on_any_of_its_connections_is_a_sign_of_life() {
         };
         let heard = driven.now;
 
+        // 视频连接上到达的是一个请求：最近的唤醒是应答空帧的时刻，应答之后才是判定掉线的时刻。
+        let soonest = match which {
+            3 => heard + PULL_HOLD,
+            _ => heard + SILENCE_LIMIT,
+        };
+        assert_eq!(driven.sink.next_wake(), Some(soonest), "第 {which} 条");
+        assert_eq!(driven.advance(PULL_HOLD), [], "第 {which} 条");
         assert_eq!(
             driven.sink.next_wake(),
             Some(heard + SILENCE_LIMIT),
             "第 {which} 条"
         );
-        assert_eq!(driven.advance(SILENCE_LIMIT - MS), [], "第 {which} 条");
+        assert_eq!(
+            driven.advance(SILENCE_LIMIT - PULL_HOLD - MS),
+            [],
+            "第 {which} 条"
+        );
         assert_eq!(ended(&driven.feed(Input::Tick)), [], "第 {which} 条");
     }
 }
@@ -3635,4 +3646,238 @@ fn when_a_projection_starts_the_look_of_the_car_is_reported_as_last_told_or_as_d
         driven.command(SinkRequest::Start(picture_plan())),
         [appearance(Appearance::Night)]
     );
+}
+
+/// 视频连接上没有任何字节。
+const NOTHING: [u8; 0] = [];
+/// 空帧在线上的字节：一个取值为零的长度字段，其后没有帧体。
+const EMPTY: [u8; 4] = [0; 4];
+
+impl Driven {
+    /// 视频连接上手机发出的全部字节。与下层相同，反复拉取直至没有所得。
+    fn wire(&mut self, conn: ConnId) -> Vec<u8> {
+        let mut wire = Vec::new();
+        loop {
+            let mut out = Segments::new();
+            self.sink
+                .poll_transmit(self.now, conn, 1 << 20, &mut out, &mut Top);
+            self.drain();
+            if out.is_empty() {
+                return wire;
+            }
+            wire.extend(out.parts().concat());
+        }
+    }
+
+    /// 车机在视频连接上请求一帧，不取走手机的应答。
+    fn ask(&mut self, video: ConnId) {
+        let outputs = self.send(video, Kind::Control, &pull());
+        assert_eq!(outputs, [], "请求一帧不产生其他动作");
+    }
+}
+
+#[test]
+fn a_request_with_no_picture_to_send_is_answered_with_an_empty_frame_after_a_short_hold() {
+    let mut driven = Driven::new();
+    let on = driven.showing();
+    let asked = driven.now;
+
+    // 请求到达时没有画面可发：先等待，不立即应答。
+    driven.ask(on.video);
+    assert_eq!(driven.wire(on.video), NOTHING);
+    assert_eq!(driven.sink.next_wake(), Some(asked + PULL_HOLD));
+    assert_eq!(driven.advance(PULL_HOLD - MS), []);
+    assert_eq!(driven.wire(on.video), NOTHING);
+
+    // 等待已满：应答一个空帧，即一个取值为零的长度字段，其后没有帧体。不向上层报告进展。
+    assert_eq!(driven.advance(MS), []);
+    assert_eq!(driven.wire(on.video), EMPTY);
+    // 该请求已经应答：没有尚未应答的请求时不再计时。
+    assert_eq!(driven.sink.next_wake(), Some(asked + SILENCE_LIMIT));
+    assert_eq!(driven.advance(4 * PULL_HOLD), []);
+    assert_eq!(driven.wire(on.video), NOTHING);
+
+    // 此后到达的一帧等待下一次请求。
+    driven.command(picture(unit(0x65, b"key"), true));
+    assert_eq!(driven.wire(on.video), NOTHING);
+    assert_eq!(driven.pull(on.video), [Bytes::from_static(b"PSkey")]);
+    assert_eq!(driven.sink.next_wake(), Some(driven.now + SILENCE_LIMIT));
+}
+
+#[test]
+fn a_picture_that_arrives_during_the_hold_is_the_answer_and_no_empty_frame_follows() {
+    let mut driven = Driven::new();
+    let on = driven.showing();
+
+    driven.ask(on.video);
+    driven.advance(PULL_HOLD - MS);
+    let outputs = driven.command(picture(unit(0x65, b"key"), true));
+    assert_eq!(
+        outputs,
+        [Output::Above(SinkNotice::Progress(Progress::FirstPicture))]
+    );
+
+    assert_eq!(driven.frames(on.video), [Bytes::from_static(b"PSkey")]);
+    assert_eq!(driven.advance(4 * PULL_HOLD), []);
+    assert_eq!(driven.wire(on.video), NOTHING, "请求已由该帧应答");
+}
+
+#[test]
+fn each_unanswered_request_is_answered_in_turn_one_hold_after_the_answer_before_it() {
+    let mut driven = Driven::new();
+    let on = driven.showing();
+    let asked = driven.now;
+    for _ in 0..3 {
+        driven.ask(on.video);
+    }
+    // 其后到达的请求不推迟第一个请求的应答。
+    assert_eq!(driven.sink.next_wake(), Some(asked + PULL_HOLD));
+
+    for round in 1..=3 {
+        driven.advance(PULL_HOLD - MS);
+        assert_eq!(driven.wire(on.video), NOTHING, "第 {round} 个");
+        driven.advance(MS);
+        assert_eq!(driven.wire(on.video), EMPTY, "第 {round} 个");
+    }
+    assert_eq!(driven.advance(4 * PULL_HOLD), []);
+    assert_eq!(driven.wire(on.video), NOTHING);
+
+    // 一帧应答了其中一个请求时，下一个请求的等待自该帧起计。
+    driven.ask(on.video);
+    driven.ask(on.video);
+    driven.advance(PULL_HOLD - MS);
+    driven.command(picture(unit(0x65, b"key"), true));
+    assert_eq!(driven.frames(on.video), [Bytes::from_static(b"PSkey")]);
+    assert_eq!(driven.sink.next_wake(), Some(driven.now + PULL_HOLD));
+    driven.advance(PULL_HOLD - MS);
+    assert_eq!(driven.wire(on.video), NOTHING);
+    driven.advance(MS);
+    assert_eq!(driven.wire(on.video), EMPTY);
+}
+
+#[test]
+fn an_empty_frame_does_not_queue_behind_an_answer_the_layer_below_has_not_taken() {
+    let mut driven = Driven::new();
+    let on = driven.showing();
+    driven.ask(on.video);
+    driven.ask(on.video);
+    driven.command(picture(unit(0x65, b"key"), true));
+
+    // 下层没有取走该帧：等待已满时不再放入一份应答，稍后再次查看。
+    let stuck = driven.now + PULL_HOLD;
+    assert_eq!(driven.advance(PULL_HOLD), []);
+    assert_eq!(driven.sink.next_wake(), Some(stuck + PULL_HOLD));
+    assert_eq!(driven.advance(3 * PULL_HOLD), []);
+    assert_eq!(driven.frames(on.video), [Bytes::from_static(b"PSkey")]);
+
+    // 下层取走之后，余下的一个请求在下一次查看时得到空帧。
+    let waited = driven.sink.next_wake().expect("仍有请求尚未应答");
+    assert!(waited <= driven.now + PULL_HOLD);
+    driven.advance(PULL_HOLD);
+    assert_eq!(driven.wire(on.video), EMPTY);
+}
+
+#[test]
+fn requests_made_on_a_video_connection_that_is_gone_are_never_answered() {
+    // 视频连接被车机关闭。
+    let mut driven = Driven::new();
+    let on = driven.showing();
+    driven.ask(on.video);
+    driven.feed(Input::Below(Notice::Closed { conn: on.video }));
+    assert_ne!(driven.sink.next_wake(), Some(driven.now + PULL_HOLD));
+    driven.advance(PULL_HOLD);
+    assert_eq!(driven.wire(on.video), NOTHING);
+
+    // 车机另建了一条视频连接：此前的请求属于先前的连接，新的连接上没有请求时不应答。
+    let mut driven = Driven::new();
+    let on = driven.showing();
+    driven.ask(on.video);
+    let (renewed, _) = driven.accept(VIDEO);
+    driven.advance(4 * PULL_HOLD);
+    assert_eq!(driven.wire(renewed), NOTHING);
+    driven.ask(renewed);
+    driven.advance(PULL_HOLD);
+    assert_eq!(driven.wire(renewed), EMPTY);
+
+    // 会话要求停止。
+    let mut driven = Driven::new();
+    let on = driven.showing();
+    driven.ask(on.video);
+    driven.command(SinkRequest::Stop(EndReason::Requested));
+    assert_eq!(driven.sink.next_wake(), None);
+}
+
+#[test]
+fn while_only_a_keyframe_will_do_requests_are_still_answered_with_empty_frames() {
+    let mut driven = Driven::new();
+    let on = driven.showing();
+    // 缓存已满：已缓存的帧作废，此后只等待关键帧。
+    driven.command(picture(unit(0x65, b"key"), true));
+    let mut asked = Vec::new();
+    for _ in 0..settings().backlog {
+        asked.extend(driven.command(picture(unit(0x41, b"delta"), false)));
+    }
+    assert_eq!(
+        asked,
+        [Output::Above(SinkNotice::Feedback(
+            Feedback::KeyframeNeeded
+        ))]
+    );
+
+    for _ in 0..3 {
+        driven.ask(on.video);
+        driven.advance(PULL_HOLD);
+        assert_eq!(driven.wire(on.video), EMPTY);
+    }
+    // 关键帧到达之后，请求由它应答。
+    driven.ask(on.video);
+    driven.command(picture(unit(0x65, b"again"), true));
+    assert_eq!(driven.frames(on.video), [Bytes::from_static(b"PSagain")]);
+}
+
+#[test]
+fn answering_with_empty_frames_takes_no_allocations() {
+    let mut driven = Driven::new();
+    let showing = showing_with(&mut driven, annex_b(&[SPS, PPS]));
+    let asked: Vec<BytesMut> = (0..64)
+        .map(|_| {
+            let mut asked = BytesMut::new();
+            business::encode(Kind::Control, &pull(), &mut asked).expect("可以容纳");
+            asked
+        })
+        .collect();
+    let mut out = Segments::new();
+    // 每一轮：车机请求一帧，等待已满，取走空帧。
+    let mut round = |driven: &mut Driven, asked: BytesMut| {
+        let asked = Notice::Data {
+            conn: showing.video,
+            bytes: asked,
+        };
+        driven.sink.handle(driven.now, Input::Below(asked));
+        while driven.sink.poll_output(driven.now).is_some() {}
+        driven.now = driven.sink.next_wake().expect("有请求尚未应答");
+        driven.sink.handle(driven.now, Input::Tick);
+        while driven.sink.poll_output(driven.now).is_some() {}
+        out.clear();
+        driven
+            .sink
+            .poll_transmit(driven.now, showing.video, 1 << 20, &mut out, &mut Top);
+        while driven.sink.poll_output(driven.now).is_some() {}
+        out.bytes()
+    };
+    let mut asked = asked.into_iter();
+    for each in asked.by_ref().take(32) {
+        assert_eq!(round(&mut driven, each), 4);
+    }
+
+    let (sent, usage) = box_budget::measure(|| {
+        let mut sent = 0;
+        for each in asked {
+            sent += round(&mut driven, each);
+        }
+        sent
+    });
+
+    assert_eq!(sent, 32 * 4);
+    assert_eq!(usage.allocations, 0, "{usage:?}");
 }

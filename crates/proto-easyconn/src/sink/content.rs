@@ -5,6 +5,7 @@ use box_model::capability::Plan;
 use box_model::display::Appearance;
 use box_model::endpoint::{Content, Feedback};
 use box_model::video::VideoConfig;
+use box_types::Instant;
 use bytes::Bytes;
 
 use crate::audio::{track_for, Track};
@@ -15,14 +16,14 @@ use crate::microphone::Recording;
 use super::{Picture, Sink};
 
 impl Sink {
-    pub(super) fn content(&mut self, content: Content) {
+    pub(super) fn content(&mut self, now: Instant, content: Content) {
         match content {
             Content::VideoConfig(VideoConfig { parameter_sets, .. }) => {
                 self.live.parameter_sets = parameter_sets;
             }
             Content::Video(frame) => {
                 self.queue(frame);
-                self.serve();
+                self.serve(now);
             }
             Content::AudioStart { lane, format } => {
                 self.live.sound.start(lane, format);

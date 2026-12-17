@@ -14,6 +14,8 @@
 //! 3. 控制端口（[`CONTROL`]）：视频尺寸协商 `0x10`、心跳 `0x40`、握手 `0x70`；车机的触控与按键 `0x20` 也经此到达。
 //! 4. 视频端口（[`VIDEO`]）：车机发送 `0x72` 请求一帧，手机应答一帧（`[4 字节小端长度][裸 Annex-B]`，
 //!    见 [`crate::video`]）：关键帧以参数集开头，访问单元定界符与增强信息不在其中。帧体的字节不复制。
+//!    车机的每一个请求都须得到应答，否则它在自身的时限之后断开：没有画面可发时，等待 [`PULL_HOLD`]
+//!    之后应答一个空帧（长度为零），车机稍后再次请求。画面静止时两侧如此往复。
 //!
 //! 各台车机的能力不同，均由车机自行报告：握手中声明的能力，以及控制端口上的视频配置。本端把这些报告累积为
 //! 对该车机的了解（[`Car`]），向上层报告的能力与本端的各项做法均由它得出。控制端口上协商出视频尺寸之后，
@@ -66,6 +68,8 @@ mod channels;
 mod content;
 mod control;
 mod picture;
+
+pub use picture::PULL_HOLD;
 
 use alloc::collections::VecDeque;
 use alloc::string::String;
@@ -255,8 +259,10 @@ struct Live {
     parameter_sets: Bytes,
     /// 已到达而车机尚未请求的帧。
     backlog: VecDeque<Waiting>,
-    /// 车机已请求、尚未发送的帧数。
+    /// 车机已请求、尚未应答的帧数。
     wanted: u32,
+    /// 车机有请求尚未应答时，应答空帧的时刻（见 [`PULL_HOLD`]）。
+    hold: Option<Instant>,
     /// 因缓存已满丢弃过帧，关键帧之前的其他帧均无用。
     awaiting_keyframe: bool,
     /// 控制端口上协商出尺寸之后车机的镜像视图。
@@ -298,6 +304,7 @@ impl Live {
             parameter_sets: Bytes::new(),
             backlog: VecDeque::new(),
             wanted: 0,
+            hold: None,
             awaiting_keyframe: false,
             view: None,
             held: [None; SLOTS],
@@ -431,7 +438,7 @@ impl Sink {
             VIDEO => {
                 let old = self.live.video.replace(Conn::new(id, Kind::Control));
                 // 车机此前请求的帧是在先前的连接上请求的。
-                self.live.wanted = 0;
+                self.forget_pulls();
                 if old.is_some() && self.live.picture == Picture::Showing {
                     self.await_keyframe();
                 }
@@ -466,6 +473,9 @@ impl Sink {
         let limit = self.silence_limit();
         if self.live.heard.is_some_and(|heard| now >= heard + limit) {
             return self.end(EndReason::Timeout);
+        }
+        if self.live.hold.is_some_and(|hold| now >= hold) {
+            self.answer_empty(now);
         }
         match self.live.picture {
             Picture::Interrupted { since } | Picture::Returning { since }
@@ -546,7 +556,7 @@ impl Sink {
             Role::C2P => self.c2p(now, packet),
             Role::P2C => self.p2c(packet),
             Role::Control => self.control(packet),
-            Role::Video => self.video(packet),
+            Role::Video => self.video(now, packet),
         }
     }
 }
@@ -582,13 +592,13 @@ impl Machine for Sink {
                 }
                 Some(Role::Video) => {
                     self.live.forget(conn);
-                    self.live.wanted = 0;
+                    self.forget_pulls();
                     self.picture_closed(now);
                 }
                 None => {}
             },
             Input::Above(SinkRequest::Start(plan)) => self.start(plan),
-            Input::Above(SinkRequest::Content(content)) => self.content(content),
+            Input::Above(SinkRequest::Content(content)) => self.content(now, content),
             Input::Above(SinkRequest::Stop(_)) => self.hang_up(),
             Input::Below(Notice::Connected { .. } | Notice::ConnectFailed { .. }) | Input::Tick => {
             }
@@ -607,7 +617,10 @@ impl Machine for Sink {
             }
             Picture::Showing | Picture::Away => None,
         };
-        [silence, picture].into_iter().flatten().min()
+        [silence, picture, self.live.hold]
+            .into_iter()
+            .flatten()
+            .min()
     }
 
     fn poll_output(&mut self, _now: Instant) -> Option<OutputOf<Self>> {
@@ -626,7 +639,7 @@ impl Machine for Sink {
             self.live.sound.release(now, budget, &mut conn.outbox);
         }
         // 视频连接上的上一帧已被取尽时，车机请求过的下一帧此时交出。
-        self.serve();
+        self.serve(now);
         if let Some(conn) = self.conn_mut(lane) {
             conn.outbox.transfer(budget, out);
         }
@@ -654,6 +667,9 @@ impl Machine for Sink {
         }
         if self.live.video.is_none() && self.live.wanted > 0 {
             return Err(String::from("没有视频连接，却记录有车机请求过的帧"));
+        }
+        if self.live.hold.is_some() != (self.live.wanted > 0) {
+            return Err(String::from("应答空帧的时刻与车机有无尚未应答的请求不符"));
         }
         if self.live.hidden && self.live.picture == Picture::Showing {
             return Err(String::from("画面在显示，向上层报告的却是不显示"));

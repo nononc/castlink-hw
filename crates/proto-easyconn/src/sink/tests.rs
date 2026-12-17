@@ -38,6 +38,7 @@ fn the_states_a_projection_passes_through_satisfy_the_check() {
     showing.live.video = Some(conn(4));
     showing.live.backlog.push_back(kept());
     showing.live.wanted = 2;
+    showing.live.hold = Some(Instant::ORIGIN + PULL_HOLD);
     let mut away = sink();
     away.live.picture = Picture::Away;
     away.live.hidden = true;
@@ -121,6 +122,24 @@ fn frames_owed_without_a_video_connection_or_a_picture_shown_but_reported_hidden
     assert_eq!(
         broken(|sink| sink.live.hidden = true),
         Err(String::from("画面在显示，向上层报告的却是不显示"))
+    );
+}
+
+#[test]
+fn a_time_for_an_empty_answer_that_no_unanswered_request_accounts_for_does_not_pass() {
+    let mismatch = Err(String::from("应答空帧的时刻与车机有无尚未应答的请求不符"));
+    // 有请求尚未应答，却没有应答空帧的时刻：车机将一直得不到应答。
+    assert_eq!(
+        broken(|sink| {
+            sink.live.video = Some(conn(4));
+            sink.live.wanted = 1;
+        }),
+        mismatch
+    );
+    // 没有尚未应答的请求，却记有应答空帧的时刻。
+    assert_eq!(
+        broken(|sink| sink.live.hold = Some(Instant::ORIGIN + PULL_HOLD)),
+        mismatch
     );
 }
 

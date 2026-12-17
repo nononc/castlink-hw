@@ -4,13 +4,13 @@ use std::time::Duration;
 
 use box_model::audio::{AudioFrame, Format, Lane, MicrophoneAudio, PerLane};
 use box_model::capability::{Plan, VideoPlan};
-use box_model::display::Presence;
+use box_model::display::{Appearance, Presence};
 use box_model::endpoint::{Content, Feedback, SinkNotice, SinkRequest};
 use box_model::input::{Input, InputKinds, Key, Phase, Point, Ratio, Touch};
-use box_model::status::EndReason;
+use box_model::status::{EndReason, Progress};
 use box_model::video::{Codec, Size, VideoConfig, VideoFrame};
 use box_sim::{sweep, Node, Sim};
-use box_types::Strict;
+use box_types::{Machine, Strict};
 use bytes::Bytes;
 use proto_easyconn::audio::{Start, Track, FORMAT_S16LE};
 use proto_easyconn::business::Packet;
@@ -946,5 +946,103 @@ fn in_harsh_worlds_a_car_that_reports_in_is_never_given_up() {
 
         assert!(scene.sim.take_events(scene.boxed).is_empty(), "种子 {seed}");
         assert_eq!(scene.sim.census().links, 4, "种子 {seed}");
+    });
+}
+
+/// 车机收到的各帧画面。
+fn pictures(events: Vec<Event>) -> Vec<Bytes> {
+    let picture = |event| match event {
+        Event::Picture(frame) => Some(inner(&frame)),
+        _ => None,
+    };
+    events.into_iter().filter_map(picture).collect()
+}
+
+/// 车机已接入，计划已下达，参数集已给出。
+fn projecting(sim: Sim) -> Scene {
+    let mut scene = scene(sim, Manner::default());
+    scene.sim.command(scene.car, Command::Dial);
+    scene.sim.run_for(Duration::from_secs(10));
+    scene.sim.take_events(scene.car);
+    scene.sim.take_events(scene.boxed);
+    scene.sim.command(scene.boxed, SinkRequest::Start(plan()));
+    let config = VideoConfig {
+        codec: Codec::H264,
+        parameter_sets: sets(b"PS"),
+    };
+    content(&mut scene, Content::VideoConfig(config));
+    // 投屏开始时报告一次车机的明暗，此外没有其他报告。
+    scene.sim.run_for(Duration::from_millis(100));
+    let appearance = Feedback::Appearance(Appearance::Day);
+    assert_eq!(
+        scene.sim.take_events(scene.boxed),
+        [SinkNotice::Feedback(appearance)]
+    );
+    scene
+}
+
+#[test]
+fn a_picture_that_stands_still_for_minutes_does_not_cost_the_projection() {
+    let mut scene = projecting(Sim::new(1));
+    let now = scene.sim.now();
+    content(&mut scene, keyframe(b"one", now));
+    scene.sim.command(scene.car, Command::Pull);
+    scene.sim.run_for(Duration::from_secs(1));
+    assert_eq!(
+        pictures(scene.sim.take_events(scene.car)),
+        [Bytes::from_static(b"PSone")]
+    );
+    assert_eq!(
+        scene.sim.take_events(scene.boxed),
+        [SinkNotice::Progress(Progress::FirstPicture)]
+    );
+
+    // 车机请求下一帧，而画面此后五分钟没有变化：车机的每个请求在它的时限之内得到空帧，
+    // 两侧均不结束，四条连接俱在。
+    scene.sim.command(scene.car, Command::Pull);
+    scene.sim.run_for(Duration::from_secs(300));
+    assert_eq!(scene.sim.take_events(scene.car), []);
+    assert_eq!(scene.sim.take_events(scene.boxed), []);
+    assert_eq!(scene.sim.census().links, 4);
+
+    // 画面再次变化：车机无须上层再次要求即得到它，且不迟于两次请求之间的间隔。
+    let now = scene.sim.now();
+    content(&mut scene, keyframe(b"two", now));
+    scene.sim.run_for(Duration::from_millis(200));
+    assert_eq!(
+        pictures(scene.sim.take_events(scene.car)),
+        [Bytes::from_static(b"PStwo")]
+    );
+    // 此后车机没有在等待的请求：转接盒不再为应答空帧而计时，下一次唤醒是判定掉线的时刻。
+    let wake = scene.sim.machine(scene.boxed).next_wake();
+    let wake = wake.expect("车机在场时总有判定掉线的时刻");
+    assert!(wake > scene.sim.now() + Duration::from_secs(5), "{wake:?}");
+}
+
+#[test]
+fn in_harsh_worlds_a_still_picture_is_waited_out_and_the_next_one_arrives() {
+    sweep(0..40, |seed| {
+        let mut scene = projecting(Sim::harsh(seed));
+        scene.sim.command(scene.car, Command::Pull);
+
+        // 画面尚未出现的一分钟。
+        scene.sim.run_for(Duration::from_secs(60));
+        assert_eq!(scene.sim.take_events(scene.car), [], "种子 {seed}");
+        assert_eq!(scene.sim.take_events(scene.boxed), [], "种子 {seed}");
+        assert_eq!(scene.sim.census().links, 4, "种子 {seed}");
+
+        let now = scene.sim.now();
+        content(&mut scene, keyframe(b"one", now));
+        scene.sim.run_for(Duration::from_secs(2));
+        assert_eq!(
+            pictures(scene.sim.take_events(scene.car)),
+            [Bytes::from_static(b"PSone")],
+            "种子 {seed}"
+        );
+        assert_eq!(
+            scene.sim.take_events(scene.boxed),
+            [SinkNotice::Progress(Progress::FirstPicture)],
+            "种子 {seed}"
+        );
     });
 }

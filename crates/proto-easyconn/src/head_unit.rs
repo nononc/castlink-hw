@@ -2,7 +2,9 @@
 //!
 //! 它分阶段接入转接盒：先在业务端口上先后建立两条连接（请求通道、下行通道），再连接控制端口，最后连接视频端口。
 //! 每条连接建立之后进行该阶段的握手，收到应答之后才建立下一条。连通之后，上层每要求拉取一帧，它在视频连接上
-//! 发送一个 `0x72`，收到的每一帧上报一次；上层交来的触控与按键，它在控制连接上发送。下行通道上收到的声音
+//! 发送一个 `0x72`，收到的每一帧上报一次。应答是空帧（长度为零）时不上报：它等待 [`EMPTY_BACKOFF`] 之后
+//! 自行再次请求，直到得到一帧。请求发出之后经过 [`Manner::patience`] 仍未得到任何应答时，它断开全部连接，
+//! 本次投屏到此结束。上层交来的触控与按键，它在控制连接上发送。下行通道上收到的声音
 //! （开始、数据、停止）各上报一次，可解析的开始与停止回复一个「命令号加一」的回执，数据不回复。手机请求它
 //! 开始、停止录制麦克风时同样各上报一次并回执；录到的声音由上层用 [`Command::Ask`] 在请求通道上发送。
 //!
@@ -52,6 +54,10 @@ use crate::touch;
 pub const BEAT: Duration = Duration::from_secs(3);
 /// 控制连接上发送心跳的间隔。
 pub const CONTROL_BEAT: Duration = Duration::from_secs(1);
+/// 请求一帧而得到空帧之后，再次请求之前等待的时长。
+pub const EMPTY_BACKOFF: Duration = Duration::from_millis(30);
+/// 请求一帧之后等待应答的通常时限。
+pub const PATIENCE: Duration = Duration::from_secs(10);
 
 /// 握手之外，请求通道上的心跳与手机对它的应答。
 const HEARTBEAT: u32 = 0x7000_0000;
@@ -70,6 +76,8 @@ pub struct Manner {
     pub routing: Option<Routing>,
     /// 请求通道上发送心跳的间隔。
     pub beat: Duration,
+    /// 请求一帧之后等待应答的时限：至此仍未得到一帧或空帧时，断开全部连接。
+    pub patience: Duration,
 }
 
 impl Default for Manner {
@@ -79,6 +87,7 @@ impl Default for Manner {
             capability: Bytes::from_static(br#"{"HUID":"HU-TEST","supportScreenTouch":true}"#),
             routing: None,
             beat: BEAT,
+            patience: PATIENCE,
         }
     }
 }
@@ -188,6 +197,12 @@ pub struct Car {
     video: Option<Wire>,
     /// 上层已要求拉取、尚未发出的次数（连接尚未进行到视频端口阶段时先累计）。
     pending_pulls: u32,
+    /// 已发出、尚未得到应答的请求的个数。
+    unanswered: u32,
+    /// 有请求尚未得到应答时，开始等待的时刻：最早的一个请求发出的时刻，或最近一次得到应答的时刻。
+    waiting_since: Option<Instant>,
+    /// 得到空帧之后须再次发出的请求的个数，以及发出它们的时刻。
+    backing_off: Option<(u32, Instant)>,
     /// 邀请端口上的连接。再建立一条时，新连接取代它。
     inviter: Option<Wire>,
     /// 请求通道、控制连接上下一个心跳的时刻。
@@ -211,6 +226,9 @@ impl Car {
             control: None,
             video: None,
             pending_pulls: 0,
+            unanswered: 0,
+            waiting_since: None,
+            backing_off: None,
             inviter: None,
             beat: None,
             control_beat: None,
@@ -315,7 +333,7 @@ impl Car {
         }
     }
 
-    fn connected(&mut self, conn: ConnId) {
+    fn connected(&mut self, now: Instant, conn: ConnId) {
         match self.step {
             Step::C2P => {
                 let mut wire = Wire::new(conn, Kind::Business);
@@ -338,14 +356,45 @@ impl Car {
                 self.video = Some(wire);
                 self.step = Step::Linked;
                 self.report(Event::Linked);
-                self.drain_pulls();
+                self.drain_pulls(now);
             }
             Step::Idle | Step::Linked | Step::Away => {}
         }
     }
 
+    /// 视频连接上到达了一份应答：一帧上报一次；空帧不上报，等待 [`EMPTY_BACKOFF`] 之后再次请求。
+    fn answered(&mut self, now: Instant, frame: Bytes) {
+        self.unanswered = self.unanswered.saturating_sub(1);
+        self.waiting_since = (self.unanswered > 0).then_some(now);
+        if !frame.is_empty() {
+            return self.report(Event::Picture(frame));
+        }
+        let (owed, at) = self.backing_off.unwrap_or((0, now + EMPTY_BACKOFF));
+        self.backing_off = Some((owed.saturating_add(1), at));
+    }
+
+    /// 请求画面的节奏：得到空帧之后等待的时长已满时再次请求；请求等待应答的时限已到时断开全部连接。
+    fn pace(&mut self, now: Instant) {
+        if let Some((owed, _)) = self.backing_off.take_if(|(_, at)| now >= *at) {
+            self.pending_pulls = self.pending_pulls.saturating_add(owed);
+            self.drain_pulls(now);
+        }
+        let limit = self.manner.patience;
+        if self.waiting_since.is_some_and(|since| now >= since + limit) {
+            self.hang_up();
+        }
+    }
+
+    /// 画面的请求全部作废：视频连接已不在。
+    fn forget_pulls(&mut self) {
+        self.pending_pulls = 0;
+        self.unanswered = 0;
+        self.waiting_since = None;
+        self.backing_off = None;
+    }
+
     /// 读取一条连接上到达的字节。
-    fn received(&mut self, conn: ConnId, bytes: &[u8]) {
+    fn received(&mut self, now: Instant, conn: ConnId, bytes: &[u8]) {
         if self.video.as_ref().is_some_and(|wire| wire.conn == conn) {
             if let Some(video) = self.video.as_mut() {
                 video.frames.push(bytes);
@@ -356,7 +405,7 @@ impl Car {
                     .as_mut()
                     .and_then(|v| v.frames.poll().ok().flatten());
                 match frame {
-                    Some(frame) => self.report(Event::Picture(frame)),
+                    Some(frame) => self.answered(now, frame),
                     None => break,
                 }
             }
@@ -444,11 +493,13 @@ impl Car {
         }
     }
 
-    fn drain_pulls(&mut self) {
+    fn drain_pulls(&mut self, now: Instant) {
         while self.pending_pulls > 0 && self.step == Step::Linked {
             self.pending_pulls -= 1;
             if let Some(wire) = self.video.as_mut() {
                 wire.send(Kind::Control, &Car::business(0x0072, Bytes::new()));
+                self.unanswered = self.unanswered.saturating_add(1);
+                self.waiting_since.get_or_insert(now);
             }
         }
     }
@@ -497,7 +548,7 @@ impl Car {
         }
         let linked = self.step != Step::Idle;
         self.step = Step::Idle;
-        self.pending_pulls = 0;
+        self.forget_pulls();
         if linked {
             self.report(Event::Ended);
         }
@@ -523,7 +574,7 @@ impl Machine for Car {
             }
             Input::Above(Command::Pull) => {
                 self.pending_pulls = self.pending_pulls.saturating_add(1);
-                self.drain_pulls();
+                self.drain_pulls(now);
             }
             Input::Above(Command::Enter(event)) => {
                 if let Some(wire) = self.control.as_mut() {
@@ -548,6 +599,7 @@ impl Machine for Car {
                             .push_back(Output::Below(Request::Close { conn: wire.conn }));
                     }
                     self.step = Step::Away;
+                    self.forget_pulls();
                 }
             }
             Input::Above(Command::Return) => {
@@ -559,7 +611,7 @@ impl Machine for Car {
             Input::Below(Notice::Connected { request, conn }) => {
                 if self.dialing == Some(request) {
                     self.dialing = None;
-                    self.connected(conn);
+                    self.connected(now, conn);
                 } else {
                     self.outputs
                         .push_back(Output::Below(Request::Close { conn }));
@@ -571,7 +623,7 @@ impl Machine for Car {
                     self.hang_up();
                 }
             }
-            Input::Below(Notice::Data { conn, bytes }) => self.received(conn, &bytes),
+            Input::Below(Notice::Data { conn, bytes }) => self.received(now, conn, &bytes),
             Input::Below(Notice::Closed { conn }) => {
                 self.inviter.take_if(|wire| wire.conn == conn);
                 if self.drop_wire(conn) {
@@ -581,11 +633,14 @@ impl Machine for Car {
             Input::Below(Notice::Accepted { conn, .. }) => self.inviter(conn),
             Input::Tick => {}
         }
+        self.pace(now);
         self.beats(now);
     }
 
     fn next_wake(&self) -> Option<Instant> {
-        [self.beat, self.control_beat]
+        let again = self.backing_off.map(|(_, at)| at);
+        let give_up = self.waiting_since.map(|since| since + self.manner.patience);
+        [self.beat, self.control_beat, again, give_up]
             .into_iter()
             .flatten()
             .min()
