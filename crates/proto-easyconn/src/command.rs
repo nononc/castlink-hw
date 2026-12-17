@@ -88,7 +88,7 @@ pub mod c2p {
 /// 手机发给车机的请求命令号（`0x0002xxxx`）。
 ///
 /// 请求号均为偶数：车机只按偶数号分发，处理之后以「请求号加一」的奇数号作为回执；向车机发送奇数号时，
-/// 车机判为不支持并应答 [`super::sys::UNSUPPORT`]。整张表列于 [`REQUESTS`]。
+/// 车机判为不支持并应答 [`sys::UNSUPPORT`]。整张表列于 [`p2c::REQUESTS`]。
 pub mod p2c {
     pub const REMOTE_AUTH_RESULT: u32 = 0x0002_0010;
     pub const APP_STATUS_FOREGROUND: u32 = 0x0002_0020;

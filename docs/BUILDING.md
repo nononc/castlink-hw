@@ -66,6 +66,7 @@ tools/ci/gate.sh
 | --- | --- |
 | 格式 | `cargo fmt --check` |
 | 静态检查 | `cargo clippy`，警告视为错误 |
+| 文档 | `cargo doc`，警告视为错误：文档注释中的链接须指向存在的条目 |
 | 架构规则 | `xtask architecture`，见 [ARCHITECTURE.md](ARCHITECTURE.md) 第 9 节 |
 | 第三方声明 | `xtask notices`：`THIRD_PARTY_NOTICES.md` 的依赖表与 `Cargo.lock` 一致，各依赖的许可在允许之列 |
 | 本机用例与覆盖率 | `xtask coverage`：全部用例，x86-64，以插桩运行；每个 crate 的行覆盖率不低于 95%，见 [TESTING.md](TESTING.md) 第 7 节 |
