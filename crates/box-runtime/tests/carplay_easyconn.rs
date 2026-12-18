@@ -3,6 +3,7 @@
 //! 投屏期间断电后重新上电，凭此前交给存放处的配对记录重新投屏；
 //! 手机先在网络上找到转接盒，再按找到的地址与端口接入；
 //! 手机须经配件通道邀请才发起连接时，在配件通道上被邀请之后接入并投屏，转接盒断电后重新上电时再次被邀请；
+//! 邀请失效之后才来的手机留在门外，配件通道再次发出邀请之后才被接纳；
 //! 车机经 USB 线缆上的复用通道接入时，同样通过成对端点的一致性场景；
 //! 转接盒与车机尚不在同一网络时，先经低功耗蓝牙向车机请求热点并加入，再邀请车机；
 //! 两侧均经邀请、车机的网络经蓝牙商定时，不论链路的状况如何，投屏无需任何命令即开始。
@@ -843,6 +844,84 @@ fn a_phone_invited_over_the_accessory_channel_joins_and_is_invited_again_after_a
     );
     assert!(pictures(&sim.take_events(car)) > 50);
     assert_eq!(invitations(&sim), [invited.clone(), invited]);
+}
+
+#[test]
+fn a_phone_that_comes_before_it_is_invited_waits_until_the_accessory_channel_invites_it() {
+    let size = Size {
+        width: 1904,
+        height: 672,
+    };
+    let clip = Clip::new(size, 25, &stream(&[SPS, PPS, KEY, SECOND, THIRD])).expect("码流可用");
+    let mut sim = Sim::new(29);
+    let (box_at, car_at) = (Sim::nth_address(0), Sim::nth_address(1));
+    let boxed = sim.add_node("box", wireless(paired(), box_at, car_at));
+    let car = sim.add_node("car", car(box_at));
+    // 按先前的一次邀请前来的手机：配件通道此刻并未建立。
+    let early = Stack::new(phone(box_at), Presenter::new(clip, None));
+    sim.add_node("phone", early);
+
+    sim.run_for(Duration::from_secs(5));
+
+    // 车机已到齐，手机留在门外：会话没有得知手机，投屏没有开始，手机的连接也没有被关闭。
+    assert_eq!(wireless_phases(&mut sim, boxed), [Phase::Waiting; 2]);
+    assert_eq!(pictures(&sim.take_events(car)), 0);
+
+    // 配件通道建立，邀请发出：门外的手机随即被接纳，投屏开始；手机既已接入，配件不再邀请。
+    let target = SocketAddr::new(box_at, CHANNEL);
+    let dialing = channel::Phone::new(target, channel::Manner::default());
+    let dialing = sim.add_node("channel", dialing);
+    sim.command(dialing, channel::Command::Dial);
+    sim.run_for(Duration::from_secs(20));
+
+    assert_eq!(
+        wireless_phases(&mut sim, boxed).last(),
+        Some(&Phase::Projecting)
+    );
+    assert!(pictures(&sim.take_events(car)) > 50);
+    let invited = |event: &channel::Event| matches!(event, channel::Event::Invited(_));
+    let invitations = sim.take_events(dialing).into_iter().filter(invited).count();
+    assert_eq!(invitations, 1);
+}
+
+#[test]
+fn a_phone_that_comes_after_the_accessory_channel_ended_waits_for_the_next_invitation() {
+    let size = Size {
+        width: 1904,
+        height: 672,
+    };
+    let clip = Clip::new(size, 25, &stream(&[SPS, PPS, KEY, SECOND, THIRD])).expect("码流可用");
+    let mut sim = Sim::new(31);
+    let (box_at, car_at) = (Sim::nth_address(0), Sim::nth_address(1));
+    let boxed = sim.add_node("box", wireless(paired(), box_at, car_at));
+    let car = sim.add_node("car", car(box_at));
+    let target = SocketAddr::new(box_at, CHANNEL);
+    let dialing = channel::Phone::new(target, channel::Manner::default());
+    let dialing = sim.add_node("channel", dialing);
+
+    // 邀请发出之后，手机前来之前，配件通道断开：已发出的邀请由此失效。
+    sim.command(dialing, channel::Command::Dial);
+    sim.run_for(Duration::from_secs(1));
+    let invited = |event: &channel::Event| matches!(event, channel::Event::Invited(_));
+    assert!(sim.take_events(dialing).iter().any(invited));
+    sim.command(dialing, channel::Command::HangUp);
+    sim.run_for(Duration::from_secs(1));
+    let early = Stack::new(phone(box_at), Presenter::new(clip, None));
+    sim.add_node("phone", early);
+    sim.run_for(Duration::from_secs(5));
+
+    assert_eq!(wireless_phases(&mut sim, boxed), [Phase::Waiting; 2]);
+    assert_eq!(pictures(&sim.take_events(car)), 0);
+
+    // 配件通道重新建立，再次邀请：手机被接纳，投屏开始。
+    sim.command(dialing, channel::Command::Dial);
+    sim.run_for(Duration::from_secs(20));
+
+    assert_eq!(
+        wireless_phases(&mut sim, boxed).last(),
+        Some(&Phase::Projecting)
+    );
+    assert!(pictures(&sim.take_events(car)) > 50);
 }
 
 #[test]

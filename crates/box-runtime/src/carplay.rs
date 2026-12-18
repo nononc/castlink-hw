@@ -10,10 +10,11 @@
 //! - 无线 CarPlay 须经配件通道请求手机发起（[`invited`]）：CarPlay 扮演车机的状态机与配件通道上配件一侧的
 //!   状态机并排，手机的去留由 `box_supervisor::Usher` 转告给后者。下方自左至右依次是：朝手机的字节流、
 //!   朝手机的数据报、配对记录的存放处、配件身份、配件通道的字节流、配件通道所用的配件身份；上方是内容源的边界。
+//!   只接纳应邀而来的手机：邀请失效之后才来的留在门外，邀请再次发出之后才报告给会话。
 
 use std::io;
 use std::net::IpAddr;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use box_model::endpoint::SourceEnd;
 use box_ports::storage::{load, save, Disk, Fault};
@@ -247,10 +248,34 @@ pub fn hardware(device_id: &str) -> Option<DeviceId> {
     bytes.next().is_none().then_some([a, b, c, d, e, f])
 }
 
+/// 邀请发出之后，已在门外的手机经过该时长才被接纳。
+///
+/// 该时长使邀请先于应答送达手机。以一部真实的手机联调时，手机等待应答期间邀请才发出、应答与邀请几乎同时
+/// 到达的两次之中，一次会话建立之后没有画面；经过该时长再应答的一次有画面。样本很少，原因尚未查明。
+pub const SETTLE: Duration = Duration::from_secs(1);
+
+/// 配件通道上报的事件说明邀请此刻是否有效：邀请发出之后有效，发出该邀请的连接结束之后失效。
+fn standing(event: &session::Event) -> Option<bool> {
+    match event {
+        session::Event::Invited => Some(true),
+        session::Event::Ended(_) => Some(false),
+        session::Event::Linked
+        | session::Event::Authenticated
+        | session::Event::Identified
+        | session::Event::Available => None,
+    }
+}
+
 /// 组装朝手机的一侧，手机须经配件通道邀请才会发起连接。
 ///
 /// `carplay` 是对手机扮演车机时的设定，`phones` 是已配对的手机。配件在配件通道上报告的名称与硬件地址取自
 /// `carplay`：手机凭邀请中的硬件地址认出网络上公布的服务，二者须是同一个标识。设备标识不是硬件地址的形式时没有。
+///
+/// 只接纳应邀而来的手机：手机收到邀请之后、建立连接之前配件通道断开的，稍后仍会按已失效的邀请前来。
+/// 以一部真实的手机联调时，这样建立的会话有时始终没有画面，手机也不会自行离开，原因尚未查明；
+/// 把它的连接关闭，它立即再来。
+/// 这样的手机留在门外：它的能力在配件通道重新建立、邀请再次发出并经过 [`SETTLE`] 之后才报告给会话，
+/// 手机在此之前等待应答。
 pub fn invited(carplay: Settings, phones: Phones, wireless: Wireless) -> Option<Invited> {
     let accessory = Accessory::new(session::Settings {
         port: wireless.channel,
@@ -267,6 +292,33 @@ pub fn invited(carplay: Settings, phones: Phones, wireless: Wireless) -> Option<
         session::Command::Joined,
         session::Command::Left,
     );
+    let usher = usher.admitting_the_invited(standing, SETTLE);
     let receiver = Receiver::new(carplay, phones);
     Some(Stack::new(Beside::new(receiver, accessory), usher))
+}
+
+#[cfg(test)]
+mod tests {
+    use link_iap2::session::Reason;
+
+    use super::*;
+
+    #[test]
+    fn an_invitation_stands_from_the_time_it_is_sent_until_its_connection_ends() {
+        assert_eq!(standing(&session::Event::Invited), Some(true));
+        let ended = session::Event::Ended(Reason::PeerClosed);
+        assert_eq!(standing(&ended), Some(false));
+
+        // 连接建立过程中的各步与邀请是否有效无关：手机在场期间配件通道重新建立时，并没有新的邀请。
+        let steps = [
+            session::Event::Linked,
+            session::Event::Authenticated,
+            session::Event::Identified,
+            session::Event::Available,
+        ];
+        for step in steps {
+            assert_eq!(standing(&step), None, "{step:?}");
+        }
+        assert_eq!(SETTLE, Duration::from_secs(1));
+    }
 }
