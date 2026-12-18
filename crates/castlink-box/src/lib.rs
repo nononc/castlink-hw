@@ -25,7 +25,7 @@ use std::io::{self, Write};
 use std::time::{Duration, SystemTime};
 
 use adapters_linux::storage::Folder;
-use adapters_linux::{entropy, Reactor, Tcp, Udp};
+use adapters_linux::{entropy, Arp, Reactor, Tcp, Udp};
 use box_ports::storage::Keeper;
 use box_ports::{Absent, Port};
 use box_runtime::carplay::{
@@ -47,6 +47,8 @@ pub use config::Config;
 pub const USAGE: &str = "用法：castlink-box <配置文件>";
 /// 配置没有给出车机的地址时的说明。
 pub const SEEKING: &str = "没有给出车机的地址：在所处的网络上查找车机";
+/// 配置给出了邻居表时说明的一行的开头，其后是邻居表所在的文件。
+pub const PROBING: &str = "在邻居中试探等待邀请的车机：";
 
 /// 组装所依据的各项设定：使用者在配置页上更改过的名称与配对口令优先于配置给出的取值，其余各项取自配置。
 pub fn chosen(config: &Config, preferences: Preferences) -> Config {
@@ -256,11 +258,17 @@ fn assemble(
         }
         None => {
             say(&[SEEKING.to_string()]);
+            if let Some(table) = &config.neighbours {
+                say(&[format!("{PROBING}{}", table.display())]);
+            }
             let converting = seeking(settings, phones, toward_car, &config.package);
             let supervised = supervise(converting, Policy::default());
             let machine = discoverable(consoled(supervised, shown, port, bonding()), seed);
+            // 查找车机所用的各个端口：多播 DNS 所用的数据报、试探邻居所用的字节流、邻居表。
+            let neighbours = Arp::new(config.neighbours.clone());
+            let finding = (reactor.datagrams(), (reactor.streams()?, neighbours));
             // 设备不具备低功耗蓝牙与无线网络的客户端一侧：相应的两处没有端口。
-            let car = (sink, (Absent, (Absent, (invites, reactor.datagrams()))));
+            let car = (sink, (Absent, (Absent, (invites, finding))));
             let ports = (((phone, car), console), found);
             let told = attend(
                 machine,

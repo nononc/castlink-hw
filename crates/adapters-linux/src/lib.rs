@@ -1,19 +1,23 @@
-//! Linux 上的端口：以操作系统的套接字提供字节流与数据报，以文件提供存放处。
+//! Linux 上的端口：以操作系统的套接字提供字节流与数据报，以文件提供存放处，以内核的邻居表提供邻居。
 //!
 //! [`Reactor`] 给出单调时刻，并等待套接字有动静；[`Tcp`] 以非阻塞的 TCP 套接字提供字节流边界，
 //! [`Udp`] 以非阻塞的 UDP 套接字提供数据报边界。
 //! 套接字只用于等待时的唤醒：每次被询问时，端口对它持有的各个套接字逐一尝试，直到操作系统表示暂无可做的事。
+//!
+//! [`Arp`] 提供邻居的边界：每次被询问时读取邻居表，即内核给出的 `/proc/net/arp` 或格式相同的文件。
 //!
 //! [`storage`] 以一个目录中的文件提供存放处所需的文件系统原语。[`entropy`] 给出操作系统的随机字节。
 
 use std::fs::File;
 use std::io::{self, Read};
 
+mod arp;
 mod reactor;
 pub mod storage;
 mod tcp;
 mod udp;
 
+pub use arp::Arp;
 pub use reactor::Reactor;
 pub use tcp::{Census, Tcp, MOST_LINGERING};
 pub use udp::Udp;

@@ -30,6 +30,7 @@ pub mod discovery;
 pub mod head_unit;
 pub mod invite;
 pub mod microphone;
+pub mod probe;
 pub mod sink;
 pub mod status;
 pub mod touch;

@@ -9,6 +9,7 @@
 //! | `pin` | 配对口令；使用者在配置页上更改之后以更改的为准 | 必须给出 |
 //! | `data` | 保存配件的身份与已配对的手机的目录，须已存在 | 必须给出 |
 //! | `car` | 车机的地址 | 在所处的网络上查找车机 |
+//! | `neighbours` | 邻居表所在的文件，格式同 Linux 的 `/proc/net/arp`；查找车机时另行试探其中各台主机的邀请端口 | 不试探 |
 //! | `package` | 邀请车机时报告的应用包名 | [`PACKAGE`] |
 //! | `screen-width-mm` | 屏幕的物理宽度，单位为毫米 | 按默认的宽度报告 |
 //! | `right-hand-drive` | 方向盘是否位于右侧：`yes` 或 `no` | `no` |
@@ -40,6 +41,8 @@ pub struct Config {
     pub data: PathBuf,
     /// 车机的地址。没有给出时在所处的网络上查找车机。
     pub car: Option<IpAddr>,
+    /// 邻居表所在的文件。给出时，查找车机期间另行试探其中各台主机的邀请端口。
+    pub neighbours: Option<PathBuf>,
     /// 邀请车机时报告的应用包名。
     pub package: String,
     /// 屏幕的物理宽度，单位为毫米；为零时按默认的宽度报告。
@@ -57,12 +60,13 @@ pub struct Config {
 }
 
 /// 各项的名称，按说明中的次序。
-const NAMES: [&str; 12] = [
+const NAMES: [&str; 13] = [
     "name",
     "device-id",
     "pin",
     "data",
     "car",
+    "neighbours",
     "package",
     "screen-width-mm",
     "right-hand-drive",
@@ -126,6 +130,12 @@ impl Config {
             Some(car) => Some(car.parse().map_err(|_| "car 应当是一个 IP 地址")?),
             None => None,
         };
+        let neighbours = match given.take("neighbours") {
+            Some(table) if table.is_empty() => {
+                return Err("neighbours 应当是一个文件的路径".to_string());
+            }
+            table => table.map(PathBuf::from),
+        };
         let width_mm = match given.take("screen-width-mm") {
             Some(width) => width
                 .parse()
@@ -164,6 +174,7 @@ impl Config {
             pin: given.needed("pin")?,
             data: given.needed("data")?.into(),
             car,
+            neighbours,
             package: given.take("package").unwrap_or(PACKAGE.to_string()),
             width_mm,
             right_hand_drive,

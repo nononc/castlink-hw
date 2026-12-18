@@ -44,6 +44,7 @@ fn the_items_that_must_be_given_are_enough_and_the_rest_have_defaults() {
             pin: "3939".to_string(),
             data: PathBuf::from("/var/lib/castlink"),
             car: Some(IpAddr::V4(Ipv4Addr::new(192, 168, 43, 1))),
+            neighbours: None,
             package: PACKAGE.to_string(),
             width_mm: 0,
             right_hand_drive: false,
@@ -68,6 +69,7 @@ fn every_item_can_be_given_in_any_order_among_comments_and_blank_lines() {
           right-hand-drive = yes
         screen-width-mm = 310
         package = org.example.box
+        neighbours = /proc/net/arp
         car = 2001:db8::7
         data = kept here
         pin = 48 26
@@ -86,6 +88,7 @@ fn every_item_can_be_given_in_any_order_among_comments_and_blank_lines() {
             pin: "48 26".to_string(),
             data: PathBuf::from("kept here"),
             car: Some("2001:db8::7".parse().expect("是地址")),
+            neighbours: Some(PathBuf::from("/proc/net/arp")),
             package: "org.example.box".to_string(),
             width_mm: 310,
             right_hand_drive: true,
@@ -116,6 +119,10 @@ fn without_the_address_of_the_car_the_car_is_to_be_sought_on_the_network() {
     // 给出而没有取值时不视为没有给出。
     let emptied = format!("{}car =\n", without("car"));
     assert_eq!(reason(&emptied), "car 应当是一个 IP 地址");
+    // 邻居表同样如此。
+    assert_eq!(sought.neighbours, None);
+    let emptied = format!("{NEEDED}neighbours =\n");
+    assert_eq!(reason(&emptied), "neighbours 应当是一个文件的路径");
 }
 
 #[test]

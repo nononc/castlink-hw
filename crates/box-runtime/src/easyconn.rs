@@ -5,9 +5,11 @@
 //!   上方是接收端的边界。
 //! - 车机的地址事先并不知道时（[`negotiated`]），转接盒在所处的网络上查找车机，同时经低功耗蓝牙与车机商定网络，
 //!   得知地址之后邀请：亿连扮演手机的状态机之外，并排有向车机请求热点的状态机、无线网络的客户端一侧、
-//!   邀请车机的状态机与查找服务的状态机，四者之上是向车机靠拢的状态机（`proto_easyconn::approach`），
-//!   车机的去留同样由 `Usher` 转告。下方自左至右依次是：接收端的字节流、低功耗蓝牙的中心一侧、
-//!   无线网络的客户端一侧、邀请所用的字节流、查找车机所用的数据报。
+//!   邀请车机的状态机与查找车机的一层，四者之上是向车机靠拢的状态机（`proto_easyconn::approach`），
+//!   车机的去留同样由 `Usher` 转告。查找车机的一层由两台状态机并排而成，二者找到的车机合并上报：
+//!   一台在多播 DNS 上查找车机公布的服务，另一台在邻居中试探等待邀请的车机（`proto_easyconn::probe`），
+//!   车机不公布服务时由后者得知。下方自左至右依次是：接收端的字节流、低功耗蓝牙的中心一侧、
+//!   无线网络的客户端一侧、邀请所用的字节流、查找车机所用的数据报、试探邻居所用的字节流、邻居。
 //!   设备不具备低功耗蓝牙与无线网络的客户端一侧时（[`sought`]），二者以缺席的一层代替：车机只由查找得知，
 //!   例如它自行连接转接盒的热点之后；下方相应的两处没有边界。
 //! - 经 USB 线缆传输时（[`wired`]），车机经 USB 上的复用通道连接转接盒上的端口：亿连扮演手机的状态机叠在
@@ -25,7 +27,7 @@ use std::time::Duration;
 
 use box_model::endpoint::SinkEnd;
 use box_supervisor::Usher;
-use box_types::{Beside, Control, Machine, Missing, Passthrough, Stack, Station};
+use box_types::{Beside, Control, Lookup, Machine, Merged, Missing, Passthrough, Stack, Station};
 use link_mdns::browser::Browser;
 use link_usbmux::device::Device;
 use proto_easyconn::approach::{self, Approach};
@@ -33,6 +35,7 @@ use proto_easyconn::ble::message::AccessPoint;
 use proto_easyconn::ble::negotiator::{self, Negotiator};
 use proto_easyconn::car::Medium;
 use proto_easyconn::invite::{self, Inviter};
+use proto_easyconn::probe::Prober;
 use proto_easyconn::sink::{self, Sink};
 
 pub use describe::describe;
@@ -66,9 +69,12 @@ pub fn invited(car: IpAddr, package: &str, settings: sink::Settings) -> Invited 
     Stack::new(Beside::new(Sink::new(settings), inviter), usher)
 }
 
-/// 向车机靠拢所需的各台状态机：向车机请求热点的一层 `N`、无线网络的客户端一侧 `S`、邀请车机的、查找服务的，
+/// 查找车机的一层：在多播 DNS 上查找的状态机与在邻居中试探的状态机并排，二者找到的车机合并上报。
+type Finder = Stack<Beside<Browser, Prober>, Merged<Lookup>>;
+
+/// 向车机靠拢所需的各台状态机：向车机请求热点的一层 `N`、无线网络的客户端一侧 `S`、邀请车机的、查找车机的，
 /// 四者之上是向车机靠拢的状态机。
-type Approaching<N, S> = Stack<Beside<N, Beside<S, Beside<Inviter, Browser>>>, Approach>;
+type Approaching<N, S> = Stack<Beside<N, Beside<S, Beside<Inviter, Finder>>>, Approach>;
 
 /// 亿连扮演手机的状态机与向车机靠拢的各台状态机并排，其上是转告车机去留的一层。
 /// `N` 是向车机请求热点的一层，`S` 是无线网络的客户端一侧。
@@ -108,7 +114,8 @@ where
 {
     let inviter = Inviter::new(invite::Settings { package });
     let approach = Approach::new(approach::Settings { hotspot });
-    let found = Beside::new(inviter, Browser::new());
+    let finder = Stack::new(Beside::new(Browser::new(), Prober::new()), Merged::new());
+    let found = Beside::new(inviter, finder);
     let parts = Beside::new(negotiator, Beside::new(station, found));
     let usher = usher(
         Vec::new(),

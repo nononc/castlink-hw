@@ -25,7 +25,8 @@ use box_runtime::replay::Clip;
 use box_runtime::session::{assemble, Command, Event};
 use box_runtime::supervisor::{self, supervise, Phase, Policy, Supervised};
 use box_sim::{
-    sweep, Advertiser, Cable, End, Full, Hotspot, Hotspots, Rng, Scanner, Shelf, Signer, Sim,
+    sweep, Advertiser, Cable, End, Full, Hotspot, Hotspots, Rng, Roster, Scanner, Shelf, Signer,
+    Sim,
 };
 use box_types::datagram::Datagrams;
 use box_types::lookup;
@@ -997,20 +998,36 @@ fn own_hotspot() -> AccessPoint {
     }
 }
 
-/// 邀请所用的字节流，与查找车机所用的数据报。
-type Reaching = Beside<Passthrough<Streams>, Passthrough<Datagrams>>;
+/// 查找车机所用的各个端口：多播 DNS 所用的数据报、试探邻居所用的字节流、邻居表。
+type Finding = Beside<Passthrough<Datagrams>, Beside<Passthrough<Streams>, Roster>>;
 
-/// 朝车机的一侧在仿真中的各个端口：字节流、低功耗蓝牙、无线网络、邀请所用的字节流、查找车机所用的数据报。
+/// 邀请所用的字节流，与查找车机所用的各个端口。
+type Reaching = Beside<Passthrough<Streams>, Finding>;
+
+/// 邻居表中是 `neighbours` 时的 [`Reaching`]。
+fn reaching(neighbours: &[IpAddr]) -> Reaching {
+    let listed = neighbours.iter().filter_map(|address| match address {
+        IpAddr::V4(address) => Some(*address),
+        IpAddr::V6(_) => None,
+    });
+    let finding = Beside::new(
+        Passthrough::new(),
+        Beside::new(Passthrough::new(), Roster::new(listed)),
+    );
+    Beside::new(Passthrough::new(), finding)
+}
+
+/// 朝车机的一侧在仿真中的各个端口：字节流、低功耗蓝牙、无线网络、邀请所用的字节流、查找车机所用的各个端口。
 type TowardCar = Beside<Passthrough<Streams>, Beside<Scanner, Beside<Hotspots, Reaching>>>;
 
 /// 朝车机的一侧在仿真中的各个端口：车机在低功耗蓝牙上位于 `car`，转接盒所处的环境中只有热点 `hotspot`。
 fn toward_car(car: IpAddr, hotspot: Hotspot) -> TowardCar {
-    let reaching = Beside::new(Passthrough::new(), Passthrough::new());
+    // 邻居表是空的：车机只由低功耗蓝牙上的协商与多播 DNS 上的查找得知。
     Beside::new(
         Passthrough::new(),
         Beside::new(
             Scanner::new(SocketAddr::new(car, RADIO)),
-            Beside::new(Hotspots::new(vec![hotspot]), reaching),
+            Beside::new(Hotspots::new(vec![hotspot]), reaching(&[])),
         ),
     )
 }
@@ -1988,7 +2005,7 @@ fn a_car_found_on_the_network_is_not_asked_over_bluetooth_to_prepare_one() {
 
 /// 仿真中接在只靠查找得知车机的转接盒下方的各个端口：朝手机的字节流与数据报、配对记录的存放处、
 /// 朝车机的字节流、两处没有边界（设备不具备的低功耗蓝牙与无线网络的客户端一侧）、邀请所用的字节流、
-/// 查找车机所用的数据报。
+/// 查找车机所用的各个端口。
 type SeekingPorts = Beside<
     Beside<Passthrough<Full>, Shelf<Records>>,
     Beside<
@@ -1996,6 +2013,18 @@ type SeekingPorts = Beside<
         Beside<Passthrough<Nothing>, Beside<Passthrough<Nothing>, Reaching>>,
     >,
 >;
+
+/// 邻居表中是 `neighbours` 时的 [`SeekingPorts`]。
+fn seeking_ports(neighbours: &[IpAddr]) -> SeekingPorts {
+    let toward_car = Beside::new(
+        Passthrough::new(),
+        Beside::new(
+            Passthrough::new(),
+            Beside::new(Passthrough::new(), reaching(neighbours)),
+        ),
+    );
+    Beside::new(Beside::new(Passthrough::new(), Shelf::new()), toward_car)
+}
 
 #[test]
 fn a_box_with_neither_bluetooth_nor_a_wifi_client_finds_the_car_on_its_network_and_projects() {
@@ -2006,16 +2035,8 @@ fn a_box_with_neither_bluetooth_nor_a_wifi_client_finds_the_car_on_its_network_a
     let clip = Clip::new(size, 25, &stream(&[SPS, PPS, KEY, SECOND, THIRD])).expect("码流可用");
     let mut sim = Sim::new(73);
     let (box_at, car_at) = (Sim::nth_address(0), Sim::nth_address(1));
-    let absent = || Beside::new(Passthrough::new(), Passthrough::new());
-    let toward_car = Beside::new(
-        Passthrough::new(),
-        Beside::new(
-            Passthrough::new(),
-            Beside::new(Passthrough::new(), absent()),
-        ),
-    );
-    let ports: SeekingPorts =
-        Beside::new(Beside::new(Passthrough::new(), Shelf::new()), toward_car);
+    // 邻居表是空的：车机只由它公布的服务得知。
+    let ports = seeking_ports(&[]);
     let seeking = seeking(carplay(), paired(), easyconn(), "org.example.box");
     let boxed = sim.add_node(
         "box",
@@ -2058,6 +2079,54 @@ fn a_box_with_neither_bluetooth_nor_a_wifi_client_finds_the_car_on_its_network_a
 }
 
 #[test]
+fn a_car_that_announces_nothing_is_found_among_the_neighbours_and_projects() {
+    let size = Size {
+        width: 1904,
+        height: 672,
+    };
+    let clip = Clip::new(size, 25, &stream(&[SPS, PPS, KEY, SECOND, THIRD])).expect("码流可用");
+    let mut sim = Sim::new(83);
+    let (box_at, car_at, phone_at) = (
+        Sim::nth_address(0),
+        Sim::nth_address(1),
+        Sim::nth_address(2),
+    );
+    // 邻居表中依次是：手机、一台已不在网络上的主机、车机。
+    let ports = seeking_ports(&[phone_at, Sim::nth_address(9), car_at]);
+    let seeking = seeking(carplay(), paired(), easyconn(), "org.example.box");
+    let boxed = sim.add_node(
+        "box",
+        Stack::new(ports, supervise(seeking, Policy::default())),
+    );
+    // 车机已自行连接转接盒所处的网络，但不公布它的服务：它只是在邀请端口上等待。
+    let car = sim.add_node("car", Car::new(box_at, head_unit::Manner::default()));
+    let presenting = Stack::new(phone(box_at), Presenter::new(clip, None));
+    sim.add_node("phone", presenting);
+
+    sim.run_for(Duration::from_secs(10));
+
+    // 没有任何命令：转接盒在邻居中找到车机并邀请它；投屏开始。
+    assert_eq!(
+        phases(&sim.take_events(boxed)).last(),
+        Some(&Phase::Projecting)
+    );
+    let invited = head_unit::Event::Invited {
+        comes: true,
+        package: Some("org.example.box".to_string()),
+    };
+    let seen = sim.take_events(car);
+    assert!(seen.contains(&invited), "{seen:?}");
+
+    // 车机重新启动：转接盒仍知道它的地址，再次邀请，投屏恢复。
+    sim.power_cycle(car, Car::new(box_at, head_unit::Manner::default()));
+    sim.run_for(Duration::from_secs(20));
+    assert_eq!(
+        phases(&sim.take_events(boxed)).last(),
+        Some(&Phase::Projecting)
+    );
+}
+
+#[test]
 fn a_car_no_longer_where_it_was_found_is_sought_again_and_found_where_it_is_now() {
     let size = Size {
         width: 1904,
@@ -2070,16 +2139,8 @@ fn a_car_no_longer_where_it_was_found_is_sought_again_and_found_where_it_is_now(
         Sim::nth_address(1),
         Sim::nth_address(2),
     );
-    let absent = || Beside::new(Passthrough::new(), Passthrough::new());
-    let toward_car = Beside::new(
-        Passthrough::new(),
-        Beside::new(
-            Passthrough::new(),
-            Beside::new(Passthrough::new(), absent()),
-        ),
-    );
-    let ports: SeekingPorts =
-        Beside::new(Beside::new(Passthrough::new(), Shelf::new()), toward_car);
+    // 邻居表是空的：车机只由它公布的服务得知。
+    let ports = seeking_ports(&[]);
     let seeking = seeking(carplay(), paired(), easyconn(), "org.example.box");
     let boxed = sim.add_node(
         "box",

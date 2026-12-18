@@ -5,10 +5,10 @@
 //!
 //! 各个端口由协议规定，同一台机器上同一时刻只能有一处使用，因此本文件只有一条用例。
 //! 公布服务由联调工具的用例核对。没有给出车机的地址时，转接盒在多播 DNS 的端口上查找车机；
-//! 找到并邀请车机由仿真中的用例核对。
+//! 找到并邀请车机由仿真中的用例核对。配置给出了邻居表时，其中在邀请端口上监听的主机收到邀请。
 
 use std::io::{Read, Write};
-use std::net::{IpAddr, Ipv4Addr, TcpStream};
+use std::net::{IpAddr, Ipv4Addr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::Duration;
@@ -18,7 +18,7 @@ use box_ports::Port;
 use box_runtime::carplay::{Phones, PHONES};
 use box_runtime::journal::{lines, Seen};
 use castlink_box::config::{HOST, PACKAGE};
-use castlink_box::{run, serve, Config, Troubles, SEEKING, USAGE};
+use castlink_box::{run, serve, Config, Troubles, PROBING, SEEKING, USAGE};
 
 fn config(data: &Path) -> Config {
     Config {
@@ -28,6 +28,7 @@ fn config(data: &Path) -> Config {
         data: data.to_path_buf(),
         // 该地址上没有车机：邀请无法送达。
         car: Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+        neighbours: None,
         package: PACKAGE.to_string(),
         width_mm: 0,
         right_hand_drive: false,
@@ -55,6 +56,33 @@ fn browse(path: &'static str) -> thread::JoinHandle<Option<String>> {
             let mut answer = String::new();
             stream.read_to_string(&mut answer).expect("可以读取");
             return Some(answer);
+        }
+        None
+    })
+}
+
+/// 车机等待邀请的端口。
+const INVITE: u16 = 10930;
+
+/// 在另一个线程上充当等待邀请的车机：在本机的邀请端口上接受连接，返回第一条带有数据的连接上到达的字节。
+/// 不带数据即关闭的连接是试探，略过。两秒之内没有数据到达时没有结果。
+fn awaiting_invitation() -> thread::JoinHandle<Option<Vec<u8>>> {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, INVITE)).expect("邀请端口可以监听");
+    listener.set_nonblocking(true).expect("可以设定");
+    thread::spawn(move || {
+        for _ in 0..100 {
+            let Ok((mut stream, _)) = listener.accept() else {
+                thread::sleep(Duration::from_millis(20));
+                continue;
+            };
+            stream.set_nonblocking(false).expect("可以设定");
+            let patience = Some(Duration::from_millis(500));
+            stream.set_read_timeout(patience).expect("可以设定");
+            let mut bytes = [0; 512];
+            match stream.read(&mut bytes) {
+                Ok(count) if count > 0 => return Some(bytes[..count].to_vec()),
+                _ => {}
+            }
         }
         None
     })
@@ -185,6 +213,31 @@ fn with_nobody_there_the_box_restores_what_it_keeps_and_waits_for_both_sides() {
     let third = told(&seeking).expect("可以运行");
     assert_eq!(third[..2], second[..2]);
     assert_eq!(third[2..], [SEEKING, "状态：等待车机与手机"]);
+
+    // 配置另给出了邻居表：其中的一台主机在邀请端口上监听，转接盒先试探、再邀请它，
+    // 邀请中是配置给出的应用包名。
+    let table = scratch.join("serve-neighbours");
+    let rows = "IP address  HW type  Flags  HW address  Mask  Device\n\
+                127.0.0.1  0x1  0x2  02:00:00:00:00:01  *  lo\n";
+    std::fs::write(&table, rows).expect("可以写出");
+    let car = awaiting_invitation();
+    let probing = Config {
+        neighbours: Some(table.clone()),
+        ..seeking.clone()
+    };
+    let probed = told(&probing).expect("可以运行");
+    assert_eq!(probed[..3], third[..3]);
+    assert_eq!(
+        probed[3..],
+        [
+            format!("{PROBING}{}", table.display()),
+            "状态：等待车机与手机".to_string()
+        ]
+    );
+    let invitation = car.join().expect("线程正常结束").expect("车机收到邀请");
+    let invitation = String::from_utf8_lossy(&invitation);
+    let package = format!("\"packageName\":\"{PACKAGE}\"");
+    assert!(invitation.contains(&package), "{invitation}");
 
     // 配置给出了配置页的端口：运行期间浏览器可以打开配置页与它的样式。设备不具备配对所用的硬件。
     let paged = Config {

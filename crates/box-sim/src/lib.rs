@@ -8,6 +8,7 @@ mod hotspots;
 mod net;
 mod radio;
 mod rng;
+mod roster;
 mod shelf;
 mod signer;
 mod sim;
@@ -20,6 +21,7 @@ pub use hotspots::{Hotspot, Hotspots};
 pub use net::{Full, Network};
 pub use radio::{Advertiser, Scanner, RESCAN};
 pub use rng::Rng;
+pub use roster::Roster;
 pub use shelf::Shelf;
 pub use signer::Signer;
 pub use sim::{
