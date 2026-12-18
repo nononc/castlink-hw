@@ -5,7 +5,7 @@
 //! 连接建立之后的差错报成一次结束。时刻、与总线的连接以及等待的唤醒由 [`Host`] 提供。
 //!
 //! 一次尝试的步骤：列出 `bluetoothd` 的对象，取得网卡与已知提供所查找服务的设备；网卡未上电时令其上电；
-//! 按服务查找；收到一台提供该服务的设备的广播时停止查找并与之连接；连接建立、服务解析完成之后，
+//! 按服务查找；收到一台提供该服务的设备的广播时停止查找，经低功耗与之连接；连接建立、服务解析完成之后，
 //! 取得所查找服务下的特征，报告已连接。
 
 use std::collections::{HashMap, VecDeque};
@@ -34,6 +34,8 @@ pub const GATT: Duration = Duration::from_secs(10);
 pub const REST: Duration = Duration::from_secs(2);
 /// 查找持续这段时间而没有结果时，停止并重新开始：查找被其他原因停止而没有通知时，由此恢复。
 pub const RESCAN: Duration = Duration::from_secs(60);
+/// 连接建立之后才发现没有所查找的服务的设备，在这段时间之内不再与之连接。
+pub const SHUN: Duration = Duration::from_secs(60);
 /// 断开之后保留与总线的连接的时长：停止查找、断开设备的调用在此期间送达，此后关闭连接。
 pub const LINGER: Duration = Duration::from_secs(2);
 
@@ -49,8 +51,16 @@ const MANAGER: &str = "org.freedesktop.DBus.ObjectManager";
 const PROPERTIES: &str = "org.freedesktop.DBus.Properties";
 const ADAPTER: &str = "org.bluez.Adapter1";
 const DEVICE: &str = "org.bluez.Device1";
+/// 设备的低功耗一路。经它建立的连接只走低功耗；`bluetoothd` 未开启实验接口时没有它的方法。
+const BEARER: &str = "org.bluez.Bearer.LE1";
 const SERVICE: &str = "org.bluez.GattService1";
 const CHARACTERISTIC: &str = "org.bluez.GattCharacteristic1";
+
+/// 对象上没有所调用的方法或接口时，出错应答的名称。
+const UNKNOWN: [&str; 2] = [
+    "org.freedesktop.DBus.Error.UnknownMethod",
+    "org.freedesktop.DBus.Error.UnknownInterface",
+];
 
 /// 要求总线转来 `bluetoothd` 的信号。
 const SIGNALS: &str = "type='signal',sender='org.bluez'";
@@ -85,8 +95,10 @@ enum Role {
     Filtered,
     /// 开始查找。
     Started,
-    /// 与设备建立连接。
+    /// 经低功耗一路与设备建立连接。
     Linked,
+    /// 以不指定哪一路的方式与设备建立连接。
+    LinkedAny,
     /// 列出对象，以取得特征。
     Enumerated,
     /// 订阅通知。
@@ -99,7 +111,7 @@ impl Role {
     /// 等待应答的时限。
     fn within(self) -> Duration {
         match self {
-            Role::Linked => LINK,
+            Role::Linked | Role::LinkedAny => LINK,
             Role::Subscribed | Role::Written => GATT,
             Role::Matched
             | Role::Listed
@@ -193,6 +205,8 @@ pub struct Bluez<H> {
     adapter: String,
     /// 已知提供所查找服务的设备。
     offering: Vec<String>,
+    /// 暂不与之连接的设备，各自到某一时刻为止。每一项来自一次建立了的连接，其数量因此受这段时长所限。
+    shunned: Vec<(String, Instant)>,
     /// 尚未得到应答的调用。步骤被放弃、或转为与设备建立连接时清空，
     /// 此前的调用的应答因此不再被处理。
     calls: Vec<Call>,
@@ -210,6 +224,7 @@ impl<H: Host> Bluez<H> {
             until: None,
             adapter: String::new(),
             offering: Vec::new(),
+            shunned: Vec::new(),
             calls: Vec::new(),
             events: VecDeque::new(),
         }
@@ -407,7 +422,7 @@ impl<H: Host> Bluez<H> {
         match role {
             Role::Listed => self.listed(message),
             Role::Powered => self.scan(),
-            Role::Linked => self.linked(),
+            Role::Linked | Role::LinkedAny => self.linked(),
             Role::Enumerated => self.enumerated(message),
             Role::Subscribed => self.events.push_back(Event::Subscribed),
             Role::Written => self.events.push_back(Event::Written),
@@ -420,7 +435,11 @@ impl<H: Host> Bluez<H> {
         match role {
             // 已在查找：与成功相同。
             Role::Started if name == "org.bluez.Error.InProgress" => {}
-            Role::Linked if name == "org.bluez.Error.AlreadyConnected" => self.linked(),
+            // `bluetoothd` 没有只走低功耗的连接方法：改用不指定哪一路的连接。
+            Role::Linked if UNKNOWN.contains(&name) => self.link_any(),
+            Role::Linked | Role::LinkedAny if name == "org.bluez.Error.AlreadyConnected" => {
+                self.linked()
+            }
             Role::Subscribed | Role::Written => self.falter(ending(name, message)),
             _ => self.falter(Ending::Lost),
         }
@@ -435,7 +454,11 @@ impl<H: Host> Bluez<H> {
         };
         self.adapter = survey.adapter;
         self.offering = survey.offering;
-        match (survey.powered, survey.present) {
+        let present = survey
+            .present
+            .into_iter()
+            .find(|device| !self.shuns(device));
+        match (survey.powered, present) {
             (false, _) => {
                 let adapter = self.adapter.clone();
                 let on = (ADAPTER, "Powered", Variant::from(true));
@@ -467,13 +490,35 @@ impl<H: Host> Bluez<H> {
     }
 
     /// 停止查找，与设备 `device` 建立连接。
+    ///
+    /// 连接经设备的低功耗一路建立：外设兼有经典蓝牙、且以公开地址广播时，不指定哪一路的连接会被
+    /// `bluetoothd` 建立在经典蓝牙上，其上没有所查找的服务。
     fn link(&mut self, device: String) {
         let adapter = self.adapter.clone();
         self.tell(&adapter, ADAPTER, "StopDiscovery");
         // 查找的各条调用此后不再相干：其应答不再处理，也不再等待。
         self.calls.clear();
-        self.call(&device, DEVICE, "Connect", &(), Role::Linked);
+        self.call(&device, BEARER, "Connect", &(), Role::Linked);
         self.enter(Step::Linking { device }, None);
+    }
+
+    /// 以不指定哪一路的方式与正在连接的设备建立连接。
+    fn link_any(&mut self) {
+        let device = self.step.device().unwrap_or_default().to_string();
+        self.call(&device, DEVICE, "Connect", &(), Role::LinkedAny);
+    }
+
+    /// 此后一段时间之内不再与设备 `device` 连接。
+    fn shun(&mut self, device: &str) {
+        let until = self.host.now() + SHUN;
+        self.shunned.push((device.to_string(), until));
+    }
+
+    /// 此刻是否不与设备 `device` 连接。
+    fn shuns(&mut self, device: &str) -> bool {
+        let now = self.host.now();
+        self.shunned.retain(|(_, until)| now < *until);
+        self.shunned.iter().any(|(shunned, _)| shunned == device)
     }
 
     /// 与设备的连接已建立。
@@ -506,8 +551,11 @@ impl<H: Host> Bluez<H> {
             }
             Some(true) => match characteristics(&objects, &device, self.service) {
                 Some(found) => self.established(device, found),
-                // 该设备上没有所查找的服务。
-                None => self.falter(Ending::Lost),
+                // 该设备上没有所查找的服务：一段时间之内不再与之连接，以免反复打扰它。
+                None => {
+                    self.shun(&device);
+                    self.falter(Ending::Lost);
+                }
             },
             // 该设备已不存在。
             None => self.falter(Ending::Lost),
@@ -609,7 +657,7 @@ impl<H: Host> Bluez<H> {
         // 带有信号强度或服务列表的变化来自刚收到的广播：该设备此刻在场。
         let heard = properties.contains_key("RSSI") || properties.contains_key("UUIDs");
         let offering = self.offering.iter().any(|known| known == path);
-        if heard && offering && matches!(self.step, Step::Scanning) {
+        if heard && offering && matches!(self.step, Step::Scanning) && !self.shuns(path) {
             self.link(path.to_string());
         }
     }
@@ -666,6 +714,7 @@ impl<H: Host> Backend for Bluez<H> {
     fn connect(&mut self, service: Uuid) {
         self.release();
         self.events.clear();
+        self.shunned.clear();
         self.service = service;
         self.attempt();
         self.mend();
@@ -727,8 +776,8 @@ struct Survey {
     powered: bool,
     /// 已知提供所查找服务的设备。
     offering: Vec<String>,
-    /// 其中此刻在场、最宜连接的一台。
-    present: Option<String>,
+    /// 其中此刻在场的各台，最宜连接的在前。
+    present: Vec<String>,
 }
 
 /// 自列出的对象中取得网卡与提供服务 `service` 的设备。没有网卡时没有。有多块网卡时取路径最小的。
@@ -744,17 +793,17 @@ fn survey(objects: &Objects, service: Uuid) -> Option<Survey> {
         .collect();
     devices.sort_by_key(|(path, _)| *path);
     devices.truncate(OFFERING);
-    // 信号最强的一台；强度相同时取路径最小的。
-    let present = devices
+    // 信号强的在前；强度相同时路径小的在前。
+    let mut present: Vec<(std::cmp::Reverse<i32>, &str)> = devices
         .iter()
-        .filter_map(|(path, device)| Some((presence(device)?, std::cmp::Reverse(*path))))
-        .max()
-        .map(|(_, path)| path.0.to_string());
+        .filter_map(|(path, device)| Some((std::cmp::Reverse(presence(device)?), *path)))
+        .collect();
+    present.sort();
     Some(Survey {
         adapter: adapter.to_string(),
         powered: flag(properties, "Powered") == Some(true),
         offering: devices.iter().map(|(path, _)| path.to_string()).collect(),
-        present,
+        present: present.iter().map(|(_, path)| path.to_string()).collect(),
     })
 }
 

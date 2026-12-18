@@ -10,7 +10,7 @@ use std::os::unix::net::UnixStream;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
-use ble_bluez::central::{Bluez, Host, GATT, LINGER, LINK, REPLY, RESCAN, RESOLVE, REST};
+use ble_bluez::central::{Bluez, Host, GATT, LINGER, LINK, REPLY, RESCAN, RESOLVE, REST, SHUN};
 use ble_bluez::dbus::Dbus;
 use ble_central::{Backend, Event};
 use box_types::attribute::central::Ending;
@@ -24,6 +24,8 @@ const MANAGER: &str = "org.freedesktop.DBus.ObjectManager";
 const PROPERTIES: &str = "org.freedesktop.DBus.Properties";
 const ADAPTER: &str = "org.bluez.Adapter1";
 const DEVICE: &str = "org.bluez.Device1";
+const BEARER: &str = "org.bluez.Bearer.LE1";
+const UNKNOWN_METHOD: &str = "org.freedesktop.DBus.Error.UnknownMethod";
 const GATT_SERVICE: &str = "org.bluez.GattService1";
 const GATT_CHARACTERISTIC: &str = "org.bluez.GattCharacteristic1";
 
@@ -375,10 +377,10 @@ impl Rig {
         rig
     }
 
-    /// 后端停止查找，并与 `device` 建立连接；返回建立连接的调用。
+    /// 后端停止查找，并经低功耗与 `device` 建立连接；返回建立连接的调用。
     fn links(&mut self, device: &str) -> Message {
         self.expects(HCI0, ADAPTER, "StopDiscovery");
-        let connect = self.expects(device, DEVICE, "Connect");
+        let connect = self.expects(device, BEARER, "Connect");
         self.silent();
         connect
     }
@@ -1971,4 +1973,144 @@ fn an_ending_not_yet_taken_is_dropped_by_connecting_again_or_disconnecting() {
     rig.expects(PHONE, DEVICE, "Disconnect");
     rig.quiet();
     rig.silent();
+}
+
+#[test]
+fn a_daemon_without_the_low_energy_link_is_asked_for_a_plain_one() {
+    for unknown in [
+        UNKNOWN_METHOD,
+        "org.freedesktop.DBus.Error.UnknownInterface",
+    ] {
+        let (mut rig, connect) = Rig::linking();
+        rig.refuses(&connect, unknown, "");
+        rig.quiet();
+        let plain = rig.expects(PHONE, DEVICE, "Connect");
+        rig.silent();
+        assert_eq!(rig.recalled(), Some(LINK));
+        rig.returns(&plain, &());
+        rig.quiet();
+        let listing = rig.expects("/", MANAGER, "GetManagedObjects");
+        rig.returns(&listing, &resolved(Some(185)).0);
+        assert!(matches!(rig.poll(), Some(Event::Connected { .. })));
+    }
+
+    // 已经连接的设备：两种连接方式都按成功处理。
+    let (mut rig, connect) = Rig::linking();
+    rig.refuses(&connect, UNKNOWN_METHOD, "");
+    rig.quiet();
+    let plain = rig.expects(PHONE, DEVICE, "Connect");
+    rig.refuses(&plain, "org.bluez.Error.AlreadyConnected", "");
+    rig.quiet();
+    rig.expects("/", MANAGER, "GetManagedObjects");
+
+    // 不指定哪一路的连接同样没有，或被拒绝、没有应答：放弃本次尝试。
+    for refusal in [UNKNOWN_METHOD, "org.bluez.Error.Failed"] {
+        let (mut rig, connect) = Rig::linking();
+        rig.refuses(&connect, UNKNOWN_METHOD, "");
+        rig.quiet();
+        let plain = rig.expects(PHONE, DEVICE, "Connect");
+        rig.refuses(&plain, refusal, "");
+        rig.quiet();
+        rig.expects(PHONE, DEVICE, "Disconnect");
+        rig.retries();
+    }
+    let (mut rig, connect) = Rig::linking();
+    rig.refuses(&connect, UNKNOWN_METHOD, "");
+    rig.quiet();
+    rig.expects(PHONE, DEVICE, "Connect");
+    rig.pass(LINK);
+    rig.quiet();
+    rig.expects(PHONE, DEVICE, "Disconnect");
+    rig.retries();
+}
+
+#[test]
+fn a_device_found_to_lack_the_service_is_left_alone_for_a_while() {
+    let other = "/org/bluez/hci0/dev_AA_AA_AA_AA_AA_AA";
+    let present = |strength| device(&[SERVICE_TEXT], Some(strength), false, false);
+    let lacking = linked(true).with(OFFERED, GATT_SERVICE, vec![("UUID", word(OTHER_TEXT))]);
+
+    let (mut rig, listing) = Rig::enumerating();
+    rig.returns(&listing, &lacking.0);
+    rig.quiet();
+    rig.expects(PHONE, DEVICE, "Disconnect");
+    let listing = rig.retries();
+
+    // 列出对象时它在场、信号最强，仍不与之连接；与在场的另一台连接。
+    let tree = bare()
+        .with(PHONE, DEVICE, present(-40))
+        .with(other, DEVICE, present(-80));
+    rig.returns(&listing, &tree.0);
+    rig.quiet();
+    let connect = rig.links(other);
+    rig.refuses(&connect, "org.bluez.Error.Failed", "");
+    rig.quiet();
+    rig.expects(other, DEVICE, "Disconnect");
+    let listing = rig.retries();
+
+    // 只有它在场时改为查找；查找期间收到它的广播也不连接。
+    rig.returns(&listing, &bare().with(PHONE, DEVICE, present(-40)).0);
+    rig.quiet();
+    let (filter, start) = rig.starts();
+    rig.returns(&filter, &());
+    rig.returns(&start, &());
+    rig.changes(PHONE, DEVICE, vec![("RSSI", (-41i16).into())]);
+    rig.quiet();
+    rig.silent();
+
+    // 时长将满而未满时仍不连接。两次尝试之间各隔了一段间隔。
+    rig.pass(SHUN - REST - REST - Duration::from_millis(1));
+    rig.changes(PHONE, DEVICE, vec![("RSSI", (-42i16).into())]);
+    rig.quiet();
+    rig.silent();
+
+    // 时长已满：再次收到它的广播时与之连接。
+    rig.pass(Duration::from_millis(1));
+    rig.changes(PHONE, DEVICE, vec![("RSSI", (-43i16).into())]);
+    rig.quiet();
+    rig.links(PHONE);
+}
+
+#[test]
+fn asking_to_connect_anew_forgets_which_devices_were_left_alone() {
+    let lacking = linked(true).with(OFFERED, GATT_SERVICE, vec![("UUID", word(OTHER_TEXT))]);
+    let (mut rig, listing) = Rig::enumerating();
+    rig.returns(&listing, &lacking.0);
+    rig.quiet();
+    rig.expects(PHONE, DEVICE, "Disconnect");
+
+    rig.backend.connect(SERVICE);
+    let listing = rig.expects("/", MANAGER, "GetManagedObjects");
+    rig.returns(&listing, &bare().with(PHONE, DEVICE, advertising()).0);
+    rig.quiet();
+    rig.links(PHONE);
+}
+
+#[test]
+fn a_device_left_alone_twice_is_left_alone_from_the_later_time() {
+    let lacking = || linked(true).with(OFFERED, GATT_SERVICE, vec![("UUID", word(OTHER_TEXT))]);
+    let (mut rig, listing) = Rig::enumerating();
+    rig.returns(&listing, &lacking().0);
+    rig.quiet();
+    rig.expects(PHONE, DEVICE, "Disconnect");
+    let listing = rig.retries();
+
+    // 时长已满之后再次连接，仍没有所查找的服务。
+    rig.pass(SHUN);
+    rig.returns(&listing, &bare().with(PHONE, DEVICE, advertising()).0);
+    rig.quiet();
+    let connect = rig.links(PHONE);
+    rig.returns(&connect, &());
+    rig.quiet();
+    let listing = rig.expects("/", MANAGER, "GetManagedObjects");
+    rig.returns(&listing, &lacking().0);
+    rig.quiet();
+    rig.expects(PHONE, DEVICE, "Disconnect");
+    let listing = rig.retries();
+
+    // 自后一次起算：其间不连接。
+    rig.pass(SHUN - REST - Duration::from_millis(1));
+    rig.returns(&listing, &bare().with(PHONE, DEVICE, advertising()).0);
+    rig.quiet();
+    rig.starts();
 }
