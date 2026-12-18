@@ -1,12 +1,14 @@
 use std::cell::{Cell, RefCell};
 use std::io;
 use std::net::Ipv4Addr;
+use std::os::fd::{AsRawFd, BorrowedFd};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::{Instant as Monotonic, SystemTime};
 
 use box_types::Instant;
-use mio::{Events, Poll};
+use mio::unix::SourceFd;
+use mio::{Events, Interest, Poll, Registry, Token};
 
 use crate::tcp::Tcp;
 use crate::udp::{Sockets, Udp};
@@ -26,6 +28,39 @@ impl Recall {
     pub(crate) fn by(&self, at: Monotonic) {
         let earliest = self.0.get().map_or(at, |held| held.min(at));
         self.0.set(Some(earliest));
+    }
+}
+
+/// 外来的套接字在等待中的标记。事件只用于唤醒，其内容不被读取。
+const WAKE: Token = Token(0);
+
+/// 反应器交给不由本 crate 提供的端口的能力：它的时钟，要求等待按时结束，把套接字登记到等待中。
+///
+/// 这样的端口自行打开套接字（例如与某个守护进程的连接，或由守护进程交来的连接），经此使反应器的等待
+/// 被它们唤醒。
+pub struct Outlet {
+    registry: Registry,
+    recall: Recall,
+    origin: Monotonic,
+}
+
+impl Outlet {
+    /// 此刻的单调时刻，与反应器给出的一致。
+    pub fn now(&self) -> Instant {
+        Instant::from_origin(self.origin.elapsed())
+    }
+
+    /// 要求下一次等待至迟在 `at` 结束。只对下一次等待有效，仍然需要时在每次被询问时重新提出。
+    pub fn recall(&self, at: Instant) {
+        self.recall.by(self.origin + at.since_origin());
+    }
+
+    /// 把 `socket` 登记到等待中：它可读或可写时，反应器的等待结束。套接字须不阻塞；
+    /// 它被关闭时登记随之失效。同一个套接字只登记一次。
+    pub fn watch(&self, socket: BorrowedFd<'_>) -> io::Result<()> {
+        let raw = socket.as_raw_fd();
+        let interests = Interest::READABLE | Interest::WRITABLE;
+        self.registry.register(&mut SourceFd(&raw), WAKE, interests)
     }
 }
 
@@ -80,6 +115,15 @@ impl Reactor {
     /// 取自同一个反应器的各个数据报端口可以各自绑定同一个本地端口（见 [`Udp`]）。
     pub fn datagrams(&self) -> Udp {
         Udp::new(&self.sockets)
+    }
+
+    /// 交给不由本 crate 提供的端口的能力（见 [`Outlet`]）。
+    pub fn outlet(&self) -> io::Result<Outlet> {
+        Ok(Outlet {
+            registry: self.poll.registry().try_clone()?,
+            recall: self.recall.clone(),
+            origin: self.origin,
+        })
     }
 
     /// 一个提供无线网络客户端一侧的端口：经 `control` 处的 wpa_supplicant 控制套接字加入热点，

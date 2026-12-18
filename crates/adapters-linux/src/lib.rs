@@ -8,6 +8,9 @@
 //!
 //! [`Wireless`] 提供无线网络客户端的边界：经 wpa_supplicant 的控制接口加入热点，网关取自内核的路由表。
 //!
+//! 不由本 crate 提供的端口（例如经 D-Bus 与守护进程往来的蓝牙端口）经 [`Outlet`] 取得反应器的时钟，
+//! 并使反应器的等待被它们自行打开的套接字唤醒。
+//!
 //! [`storage`] 以一个目录中的文件提供存放处所需的文件系统原语。[`entropy`] 给出操作系统的随机字节。
 
 use std::fs::File;
@@ -21,7 +24,7 @@ mod udp;
 mod wireless;
 
 pub use arp::Arp;
-pub use reactor::Reactor;
+pub use reactor::{Outlet, Reactor};
 pub use tcp::{Census, Tcp, MOST_LINGERING};
 pub use udp::Udp;
 pub use wireless::Wireless;
