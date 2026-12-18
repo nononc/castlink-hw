@@ -1,0 +1,13 @@
+[package]
+name = "ble-central"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+box-ports.workspace = true
+box-types.workspace = true
+bytes.workspace = true
+
+[lints]
+workspace = true

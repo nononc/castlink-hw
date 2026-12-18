@@ -19,6 +19,7 @@ members = [
     "crates/link-http",
     "crates/link-mdns",
     "crates/link-usbmux",
+    "crates/ble-central",
     "crates/mfi-identity",
     "crates/box-bench",
     "crates/box-conformance",
