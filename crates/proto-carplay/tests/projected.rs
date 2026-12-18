@@ -11,7 +11,7 @@ use box_model::endpoint::{Content, Feedback, SourceNotice, SourceRequest};
 use box_model::input::{Input, Key, Phase, Point, Ratio, Touch};
 use box_model::status::EndReason;
 use box_model::video::{Codec, Size, VideoConfig};
-use box_sim::{sweep, Node, Sim};
+use box_sim::{sweep, End, Node, Sim};
 use box_types::datagram::Datagrams;
 use box_types::stream::Streams;
 use box_types::{Beside, Both, Instant, Passthrough, Stack, Strict};
@@ -20,9 +20,9 @@ use proto_carplay::audio;
 use proto_carplay::hid::Device;
 use proto_carplay::modes::{self, Entity};
 use proto_carplay::pairing::Phones;
-use proto_carplay::phone::{Command, Event, Manner, Phone, Sound};
+use proto_carplay::phone::{Command, Event, Manner, Phone, Sound, FEEDBACK};
 use proto_carplay::plist::Value;
-use proto_carplay::receiver::{Receiver, ALIVE};
+use proto_carplay::receiver::{Receiver, ALIVE, QUIET_LIMIT};
 use proto_carplay::streams::Kind;
 use proto_carplay::timing::Stamp;
 use support::{
@@ -229,17 +229,21 @@ fn a_second_phone_takes_the_projection_over_only_once_the_first_has_gone_quiet()
         events.into_iter().filter(plain).collect()
     };
 
-    // 车主的手机刚有字节到达：乘客的手机通过验证之后被关闭，投屏不受影响。
-    scene.sim.command(scene.phone, Command::AskFeedback);
+    // 车主的手机连通期间按时有字节到达：乘客的手机通过验证之后被关闭，投屏不受影响。
     scene.sim.command(other, Command::Dial);
-    scene.sim.run_for(ALIVE - Duration::from_secs(1));
+    scene.sim.run_for(SETTLE);
     assert_eq!(met(&mut scene), [Event::Ended]);
-    assert_eq!(seen(&mut scene).0, [Event::Heard(None)]);
+    assert_eq!(seen(&mut scene).0, []);
     assert_eq!(scene.sim.take_events(scene.boxed), []);
     assert_eq!(scene.sim.census().links, 3);
 
-    // 车主的手机超过 `ALIVE` 没有字节到达：乘客的手机取代它。
-    scene.sim.run_for(Duration::from_secs(1));
+    // 车主的手机的各条连接停滞而并未关闭，满 `ALIVE` 没有字节到达：乘客的手机取代它。
+    let owner = scene.phone.id();
+    let links = scene.sim.links();
+    for link in links.iter().filter(|link| link.initiator == owner) {
+        scene.sim.stall(link.id, End::Acceptor);
+    }
+    scene.sim.run_for(ALIVE);
     scene.sim.command(other, Command::Dial);
     scene.sim.run_for(SETTLE);
 
@@ -254,6 +258,39 @@ fn a_second_phone_takes_the_projection_over_only_once_the_first_has_gone_quiet()
         "不视为结束，也不再报告能力"
     );
     assert_eq!(scene.sim.census().links, 3);
+}
+
+#[test]
+fn a_phone_that_stays_linked_with_nothing_to_show_is_kept() {
+    let mut scene = linked(Sim::new(1), &plan());
+
+    // 手机没有画面可送，只按时查询各路声音的近况：投屏不因此结束。
+    scene.sim.run_for(QUIET_LIMIT * 4);
+
+    assert_eq!(seen(&mut scene).0, []);
+    assert_eq!(scene.sim.take_events(scene.boxed), []);
+    assert_eq!(scene.sim.census().links, 3);
+}
+
+#[test]
+fn a_phone_whose_connections_stall_without_closing_is_given_up() {
+    let mut scene = linked(Sim::new(1), &plan());
+    for link in scene.sim.links() {
+        scene.sim.stall(link.id, End::Acceptor);
+    }
+
+    // 停滞之前最近的一次查询至多在 `FEEDBACK` 之前到达。
+    let margin = Duration::from_secs(1);
+    scene.sim.run_for(QUIET_LIMIT - FEEDBACK - margin);
+    assert_eq!(scene.sim.take_events(scene.boxed), []);
+
+    scene.sim.run_for(FEEDBACK + margin + margin);
+    assert_eq!(
+        scene.sim.take_events(scene.boxed),
+        [SourceNotice::Ended(EndReason::Timeout)]
+    );
+    assert_eq!(seen(&mut scene).0, [Event::Ended]);
+    assert_eq!(scene.sim.census().links, 0);
 }
 
 #[test]

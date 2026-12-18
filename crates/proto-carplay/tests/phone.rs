@@ -5,6 +5,7 @@ mod support;
 
 use std::mem;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::time::Duration;
 
 use box_model::video::Codec;
 use box_types::datagram;
@@ -16,7 +17,7 @@ use proto_carplay::control::{Asked, Control, Event as Served, Keys};
 use proto_carplay::entropy::Entropy;
 use proto_carplay::pairing::Phones;
 use proto_carplay::phone::{
-    Command, Event, Manner, Phone, Sound, SCREEN_STREAM, SOUND, TIMING, VOICE,
+    Command, Event, Manner, Phone, Sound, FEEDBACK, SCREEN_STREAM, SOUND, TIMING, VOICE,
 };
 use proto_carplay::plist::{self, Value};
 use proto_carplay::receiver::{CONTROL, EVENTS, SCREEN};
@@ -1095,4 +1096,74 @@ fn it_answers_the_box_s_question_about_the_time_from_its_own_clock() {
         EPOCH,
         "按它的应答校正之后，即与它的时钟一致"
     );
+}
+
+#[test]
+fn while_linked_it_asks_how_the_sound_is_doing_at_intervals_and_reports_nothing() {
+    let (mut driven, mut accessory, [control, ..]) = linked();
+    let linked_at = driven.now;
+    assert_eq!(driven.phone.next_wake(), Some(linked_at + FEEDBACK));
+
+    // 时刻未到：不查询。
+    driven.now = linked_at + (FEEDBACK - Duration::from_millis(1));
+    driven.feed(Input::Tick);
+    talk(&mut driven, &mut accessory, control);
+    assert_eq!(accessory.seen(), Vec::<String>::new());
+
+    // 时刻到达：查询一次，不上报所得的应答；下一次自此刻起计。
+    driven.now = linked_at + FEEDBACK;
+    driven.feed(Input::Tick);
+    talk(&mut driven, &mut accessory, control);
+    assert_eq!(accessory.seen(), ["10 POST /feedback"]);
+    assert_eq!(accessory.asked, [Asked::Feedback]);
+    assert_eq!(driven.events(), []);
+    assert_eq!(driven.phone.next_wake(), Some(driven.now + FEEDBACK));
+
+    // 驱动迟了一些才唤醒它：下一次自被唤醒的时刻起计。
+    driven.now = driven.now + FEEDBACK + Duration::from_millis(300);
+    driven.feed(Input::Tick);
+    talk(&mut driven, &mut accessory, control);
+    assert_eq!(accessory.seen(), ["11 POST /feedback"]);
+    assert_eq!(driven.phone.next_wake(), Some(driven.now + FEEDBACK));
+    assert_eq!(FEEDBACK, Duration::from_secs(2));
+}
+
+#[test]
+fn it_skips_the_question_while_a_request_of_its_own_is_unanswered_or_waiting() {
+    let (mut driven, mut accessory, [control, ..]) = linked();
+    accessory.silent = true;
+    let said = Value::dict([("type", Value::string("modesChanged"))]);
+    driven.command(Command::Say(said.clone()));
+    talk(&mut driven, &mut accessory, control);
+    assert_eq!(accessory.seen(), ["10 POST /command"]);
+
+    // 有一条请求尚未得到应答：该次查询略过，也不排队。
+    driven.now = driven.now + FEEDBACK;
+    driven.feed(Input::Tick);
+    talk(&mut driven, &mut accessory, control);
+    assert_eq!(accessory.seen(), Vec::<String>::new());
+    let reply = accessory.speak_up();
+    driven.receive(control, &reply);
+    talk(&mut driven, &mut accessory, control);
+    assert_eq!(accessory.seen(), Vec::<String>::new(), "错过的一次不补");
+
+    // 应答之后，下一次查询按时发出。
+    driven.now = driven.now + FEEDBACK;
+    driven.feed(Input::Tick);
+    talk(&mut driven, &mut accessory, control);
+    assert_eq!(accessory.seen(), ["11 POST /feedback"]);
+}
+
+#[test]
+fn it_asks_at_intervals_only_while_it_is_linked() {
+    let mut driven = Driven::new(known());
+    assert_eq!(driven.phone.next_wake(), None);
+    driven.command(Command::Dial);
+    driven.connected();
+    assert_eq!(driven.phone.next_wake(), None, "尚未连通");
+
+    let (mut driven, _accessory, [.., screen]) = linked();
+    driven.below(Notice::Closed { conn: screen });
+    assert_eq!(driven.events(), [Event::Ended]);
+    assert_eq!(driven.phone.next_wake(), None, "已经断开");
 }

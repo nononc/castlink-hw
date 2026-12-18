@@ -9,6 +9,8 @@
 //!
 //! 连通之后，上层交来的配置记录与画面经画面连接发送；上层要求打开一路声音、关闭一路声音、发送一条命令、
 //! 查询各路声音的近况时，它在控制连接上提出请求。控制连接上同一时刻只有一条请求等待应答，其后的请求排队。
+//! 连通期间，它每隔 [`FEEDBACK`] 在控制连接上查询一次各路声音的近况，不上报所得的应答：真实的手机在投屏期间
+//! 即如此，扮演车机的一侧据此判断手机是否仍在。已有请求在等待应答或排队时，该次查询略过。
 //! 一路声音打开之后，上层交来的声音被封包，从它的声音发送端口（[`SOUND`]）发送到配件应答的数据端口。
 //! 它在一路声音上请求了车机麦克风的声音时，配件发送到它的声音接收端口（[`VOICE`]）的包经解密后上报。
 //!
@@ -36,6 +38,7 @@ use alloc::vec::Vec;
 use core::convert::Infallible;
 use core::mem;
 use core::net::{IpAddr, SocketAddr};
+use core::time::Duration;
 
 use box_types::datagram::{self, Datagrams};
 use box_types::stream::{ConnId, ConnectRequest, Notice, Request, Streams};
@@ -65,6 +68,8 @@ pub const VOICE: u16 = 50_021;
 /// 画面流的编号。
 pub const SCREEN_STREAM: u64 = 1;
 
+/// 连通期间每隔该时长在控制连接上查询一次各路声音的近况。
+pub const FEEDBACK: Duration = Duration::from_secs(2);
 const PLIST: &str = "application/x-apple-binary-plist";
 const TLV8: &str = "application/pairing+tlv8";
 const PAIR: &str = "/pair-setup";
@@ -300,6 +305,8 @@ struct Line {
     sounds: Vec<Speaking>,
     /// 正在请求麦克风的一路：流的种类，以及解包的一侧。
     listening: Option<(Kind, audio::Receiver)>,
+    /// 连通期间下一次查询各路声音的近况的时刻。
+    feedback_due: Option<Instant>,
 }
 
 /// 虚拟 iPhone。
@@ -752,6 +759,22 @@ impl Phone {
         busy
     }
 
+    /// 连通期间按时查询各路声音的近况；画面连接不在时不查询。
+    fn keep_alive(&mut self, now: Instant) {
+        if self.line.screen.is_none() {
+            self.line.feedback_due = None;
+            return;
+        }
+        let due = *self.line.feedback_due.get_or_insert(now + FEEDBACK);
+        if now < due {
+            return;
+        }
+        self.line.feedback_due = Some(now + FEEDBACK);
+        if self.line.waiting.is_none() && self.line.queue.is_empty() {
+            self.ask(Asking::Plain, "POST", String::from("/feedback"), None);
+        }
+    }
+
     /// 上层要求断开。此前正在接入或已经接入时，上报一次结束。
     fn hang_up(&mut self) {
         if self.release() {
@@ -802,6 +825,7 @@ impl Machine for Phone {
             }
             Input::Tick => Some(()),
         };
+        self.keep_alive(now);
         match went {
             Some(()) => self.pump(),
             // 本次接入无法继续。断开的可能正是仅有的一条连接：此时已没有连接可关闭，结束同样要上报。
@@ -814,6 +838,10 @@ impl Machine for Phone {
 
     fn poll_output(&mut self, _now: Instant) -> Option<OutputOf<Self>> {
         self.outputs.pop_front()
+    }
+
+    fn next_wake(&self) -> Option<Instant> {
+        self.line.feedback_due
     }
 
     fn poll_transmit(

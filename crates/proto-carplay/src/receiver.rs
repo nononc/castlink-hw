@@ -34,7 +34,11 @@
 //! 呼叫与计划齐备之后，手机应当随即打开画面流。以一部真实的手机联调时见到过另一种情形：手机保持连接、
 //! 应答各项请求，却始终不打开画面流，也不会自行离开；手机不待邀请自行再来时即是如此，是否另有其他起因
 //! 尚未查明。因此自二者齐备起超过 [`SCREEN_LIMIT`] 画面流仍未打开时，同样以对端不再应答结束，
-//! 使上层得以重新开始。画面流打开过之后不再计时：手机此后可以关闭画面流而保留呼叫。
+//! 使上层得以重新开始。画面流打开过之后不再按该时限计时：手机此后可以关闭画面流而保留呼叫。
+//!
+//! 手机离开时未必关闭连接：它离开了无线网络的覆盖范围或断电时，各条连接只是不再有字节到达。画面流打开过之后，
+//! 当前呼叫名下的连接超过 [`QUIET_LIMIT`] 没有字节到达时，同样以对端不再应答结束。以一部真实的手机联调时，
+//! 投屏期间控制连接上每 2 秒有一条请求到达，画面连接上至少每秒有一条记录到达。
 //!
 //! 画面：参数集齐备时以及此后每次变化时，向上层报告一次配置。画面自关键帧起向上层交付；参数集单独更换
 //! （未随一帧画面一同到达）之后，同样等待下一个关键帧。等待关键帧期间收到无法解码的画面时，向手机请求关键帧。
@@ -178,6 +182,8 @@ pub const SCREEN_LIMIT: Duration = Duration::from_secs(20);
 /// 当前呼叫名下的连接在这段时间之内有字节到达时，另一部手机不能取代该呼叫。以一部真实的手机联调时，
 /// 投屏期间控制连接上每 2 秒有一条请求到达，画面连接上至少每秒有一条记录到达。
 pub const ALIVE: Duration = Duration::from_secs(6);
+/// 画面流打开过之后，当前呼叫名下的连接超过该时长没有字节到达时，以对端不再应答结束。
+pub const QUIET_LIMIT: Duration = Duration::from_secs(15);
 
 /// 计划变更、当前呼叫被关闭之后，正在等待其重新接入的手机。
 struct Away {
@@ -456,13 +462,21 @@ impl Receiver {
         }
     }
 
-    /// 到达唤醒时刻的处理：等待手机重新接入、或等待手机打开画面流超过时限时，以对端不再应答结束；
-    /// 需要再次向手机请求关键帧时，发出请求。
+    /// 当前呼叫名下的连接至迟须在该时刻之前有字节到达：呼叫与计划齐备、画面流打开过之后才有。
+    fn quiet_by(&self) -> Option<Instant> {
+        let call = self.desk.call.as_ref()?;
+        let opened = self.profile.is_some() && self.expecting.is_none();
+        opened.then_some(call.heard + QUIET_LIMIT)
+    }
+
+    /// 到达唤醒时刻的处理：等待手机重新接入、等待手机打开画面流、或等待当前呼叫的字节到达超过时限时，
+    /// 以对端不再应答结束；需要再次向手机请求关键帧时，发出请求。
     fn advance(&mut self, now: Instant) {
         let returning = self.returning.as_ref();
         let returning = returning.map(|away| away.since + RETURN_LIMIT);
         let expecting = self.expecting.map(|since| since + SCREEN_LIMIT);
-        if returning.or(expecting).is_some_and(|by| now >= by) {
+        let limits = [returning, expecting, self.quiet_by()];
+        if limits.into_iter().flatten().any(|by| now >= by) {
             return self.end(EndReason::Timeout);
         }
         let call = self.desk.call.as_mut();
@@ -851,7 +865,8 @@ impl Machine for Receiver {
         let returning = returning.map(|away| away.since + RETURN_LIMIT);
         let expecting = self.expecting.map(|since| since + SCREEN_LIMIT);
         let call = self.desk.call.as_ref().and_then(Call::next_wake);
-        [returning, expecting, call].into_iter().flatten().min()
+        let wakes = [returning, expecting, self.quiet_by(), call];
+        wakes.into_iter().flatten().min()
     }
 
     fn check(&self) -> Result<(), String> {

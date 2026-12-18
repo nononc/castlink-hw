@@ -31,7 +31,7 @@ use proto_carplay::pairing::{phone, Identity, Phones};
 use proto_carplay::plist::{self, Value};
 use proto_carplay::receiver::{
     sound_ports, Receiver, Task, ALIVE, CONTROL, EVENTS, MOST_ATTESTING, MOST_UNSENT,
-    MOST_UNVERIFIED, RECORD_LIMIT, RETURN_LIMIT, SCREEN, SCREEN_LIMIT, TIMING,
+    MOST_UNVERIFIED, QUIET_LIMIT, RECORD_LIMIT, RETURN_LIMIT, SCREEN, SCREEN_LIMIT, TIMING,
 };
 use proto_carplay::rtsp::{self, Response, Version};
 use proto_carplay::screen::{self, Writer};
@@ -314,6 +314,11 @@ impl Driven {
     fn pass(&mut self, time: Duration) {
         self.now = self.now + time;
         self.feed(Input::Tick);
+    }
+
+    /// 手机最近一次有字节到达是在 `heard` 时，等待它的字节到达的时限距此刻的时长。
+    fn quiet_in(&self, heard: Instant) -> Option<Duration> {
+        Some(QUIET_LIMIT - self.now.saturating_duration_since(heard))
     }
 
     /// 状态机要求的唤醒时刻距此刻的时长。
@@ -786,7 +791,7 @@ fn projection() -> (Driven, Phone, Events, Screen) {
 }
 
 /// 有呼叫正在输出画面的投屏：事件连接开头的命令已取走，画面连接上已收到参数集与一个关键帧，
-/// 此后又经过两秒；没有待触发的定时唤醒。
+/// 此后又经过两秒；待触发的定时唤醒只有等待手机的字节到达的一项。
 fn showing() -> (Driven, Phone, Events, Screen) {
     let (mut driven, phone, mut events, mut screen) = projection();
     assert_eq!(events.said(&mut driven), [night_mode(false)]);
@@ -794,7 +799,10 @@ fn showing() -> (Driven, Phone, Events, Screen) {
     screen.frame(&mut driven, &[IDR]);
     assert_eq!(driven.reported().len(), 2);
     driven.pass(Duration::from_secs(2));
-    assert_eq!(driven.wakes_in(), None);
+    assert_eq!(
+        driven.wakes_in(),
+        Some(QUIET_LIMIT - Duration::from_secs(2))
+    );
     (driven, phone, events, screen)
 }
 
@@ -1106,14 +1114,72 @@ fn a_phone_that_never_opens_the_screen_stream_is_given_up() {
 #[test]
 fn once_the_screen_stream_was_opened_the_phone_may_close_it_and_stay() {
     let (mut driven, mut phone, _events, screen) = showing();
-    assert_eq!(driven.wakes_in(), None, "画面流已经打开：不再计时");
+    assert_eq!(
+        driven.wakes_in(),
+        Some(QUIET_LIMIT - Duration::from_secs(2)),
+        "画面流已经打开：不再按等待画面流的时限计时"
+    );
 
-    // 手机关闭画面流而保留呼叫：不重新计时。
+    // 手机关闭画面流而保留呼叫，此后仍按时有字节到达：等待画面流的时限不重新计时。
     assert_eq!(phone.tear_down(&mut driven, Some(&[110])).status, 200);
     assert_eq!(driven.asked(), [close(screen.conn)]);
-    assert_eq!(driven.wakes_in(), None);
-    driven.pass(SCREEN_LIMIT);
+    assert_eq!(driven.wakes_in(), Some(QUIET_LIMIT));
+    for _ in 0..=SCREEN_LIMIT.as_secs() / 2 {
+        driven.pass(Duration::from_secs(2));
+        let reply = phone.ask(&mut driven, "POST", "/feedback", b"");
+        assert_eq!(reply.status, 200);
+    }
     assert_eq!(driven.reported(), []);
+}
+
+#[test]
+fn a_phone_that_goes_quiet_after_opening_the_screen_stream_is_given_up() {
+    let (mut driven, phone, events, screen) = showing();
+    let since = Duration::from_secs(2);
+
+    driven.pass(QUIET_LIMIT - since - Duration::from_millis(1));
+    assert_eq!(driven.reported(), []);
+    assert_eq!(driven.asked(), []);
+
+    driven.pass(Duration::from_millis(1));
+    assert_eq!(driven.reported(), [SourceNotice::Ended(EndReason::Timeout)]);
+    assert_eq!(
+        driven.asked(),
+        [close(phone.conn), close(events.conn), close(screen.conn)]
+    );
+    assert_eq!(driven.wakes_in(), None);
+    assert_eq!(QUIET_LIMIT, Duration::from_secs(15));
+}
+
+#[test]
+fn bytes_on_any_connection_of_the_call_put_off_giving_the_phone_up() {
+    for arriving in 0..3 {
+        let (mut driven, mut phone, mut events, mut screen) = showing();
+        driven.pass(Duration::from_secs(10));
+        match arriving {
+            0 => {
+                let reply = phone.ask(&mut driven, "POST", "/feedback", b"");
+                assert_eq!(reply.status, 200);
+            }
+            1 => {
+                let asking = written("POST", "/command", Some(9), b"", Version::Rtsp);
+                let asking = events.sealed.seal(&asking);
+                driven.send(events.conn, &asking);
+            }
+            _ => screen.frame(&mut driven, &[SLICE]),
+        }
+        driven.reported();
+        assert_eq!(driven.wakes_in(), Some(QUIET_LIMIT), "第 {arriving} 种");
+
+        driven.pass(QUIET_LIMIT - Duration::from_millis(1));
+        assert_eq!(driven.reported(), [], "第 {arriving} 种");
+        driven.pass(Duration::from_millis(1));
+        assert_eq!(
+            driven.reported(),
+            [SourceNotice::Ended(EndReason::Timeout)],
+            "第 {arriving} 种"
+        );
+    }
 }
 
 #[test]
@@ -2313,7 +2379,11 @@ fn a_keyframe_the_car_needs_is_asked_of_the_phone_and_asked_again_until_it_comes
     );
 
     screen.frame(&mut driven, &[IDR]);
-    assert_eq!(driven.wakes_in(), None, "到达之后不再请求");
+    assert_eq!(
+        driven.wakes_in(),
+        Some(QUIET_LIMIT),
+        "到达之后不再请求：只余等待手机的字节到达的一项"
+    );
 
     // 关键帧刚到达又有请求：满一秒时才发送。
     driven.command(keyframe_needed());
@@ -2352,6 +2422,7 @@ fn a_picture_that_cannot_be_used_makes_the_machine_ask_the_phone_for_a_keyframe(
     assert_eq!(events.said(&mut driven), [force_keyframe()]);
     screen.frame(&mut driven, &[SLICE]);
     assert_eq!(events.said(&mut driven), [], "同一个关键帧只请求一次");
+    let heard = driven.now;
 
     // 关键帧始终未到达：每秒再请求一次，连同第一次共八次，此后不再请求。
     for again in 1..MOST_REQUESTS {
@@ -2360,7 +2431,7 @@ fn a_picture_that_cannot_be_used_makes_the_machine_ask_the_phone_for_a_keyframe(
     }
     driven.pass(RETRY);
     assert_eq!(events.said(&mut driven), []);
-    assert_eq!(driven.wakes_in(), None);
+    assert_eq!(driven.wakes_in(), driven.quiet_in(heard));
     screen.frame(&mut driven, &[SLICE]);
     assert_eq!(
         events.said(&mut driven),
@@ -2384,6 +2455,7 @@ fn a_screen_connection_that_brings_no_picture_is_asked_for_a_keyframe_twice() {
     let (mut driven, phone, mut events, screen) = projection();
     assert_eq!(events.said(&mut driven), [night_mode(false)]);
     let [first, second] = FIRST_PICTURE_CHECKS;
+    let heard = driven.now;
 
     assert_eq!(driven.wakes_in(), Some(first));
     driven.pass(first);
@@ -2391,14 +2463,14 @@ fn a_screen_connection_that_brings_no_picture_is_asked_for_a_keyframe_twice() {
     assert_eq!(driven.wakes_in(), Some(second));
     driven.pass(second);
     assert_eq!(events.said(&mut driven), [force_keyframe()]);
-    assert_eq!(driven.wakes_in(), None);
+    assert_eq!(driven.wakes_in(), driven.quiet_in(heard));
 
     // 更换画面连接：重新等待它的第一幅画面。画面连接断开之后不再等待。
     let newer = phone.screen(&mut driven, 77);
     assert_eq!(driven.asked(), [close(screen.conn)]);
     assert_eq!(driven.wakes_in(), Some(first));
     driven.hang_up(newer.conn);
-    assert_eq!(driven.wakes_in(), None);
+    assert_eq!(driven.wakes_in(), driven.quiet_in(heard));
     assert_eq!(driven.reported(), []);
 }
 
@@ -2444,7 +2516,7 @@ fn each_record_of_the_screen_stream_has_its_own_time_to_complete() {
     driven.pass(Duration::from_secs(3));
     driven.send(screen.conn, &first[40..]);
     assert_eq!(driven.reported().len(), 1);
-    assert_eq!(driven.wakes_in(), None);
+    assert_eq!(driven.wakes_in(), Some(QUIET_LIMIT));
 
     // 第二条记录的开头到达，3 秒之后余下的部分与第三条记录的开头同时到达：
     // 第三条记录自此刻起计时，不沿用第二条的起始时刻。
@@ -2457,7 +2529,7 @@ fn each_record_of_the_screen_stream_has_its_own_time_to_complete() {
 
     // 画面连接关闭之后不再计时。
     driven.hang_up(screen.conn);
-    assert_eq!(driven.wakes_in(), None);
+    assert_eq!(driven.wakes_in(), Some(QUIET_LIMIT));
     driven.pass(RECORD_LIMIT);
     assert_eq!(driven.reported(), []);
 }
@@ -2470,7 +2542,7 @@ fn tearing_the_screen_down_stops_the_asking_for_keyframes() {
 
     phone.tear_down(&mut driven, Some(&[110]));
 
-    assert_eq!(driven.wakes_in(), None);
+    assert_eq!(driven.wakes_in(), Some(QUIET_LIMIT));
     driven.pass(RETRY);
     assert_eq!(events.said(&mut driven), [force_keyframe()], "只有第一次");
 }
