@@ -8,6 +8,7 @@
 
 use std::io::{self, ErrorKind, Read, Write};
 use std::num::NonZeroU32;
+use std::os::fd::{AsFd, BorrowedFd};
 use std::os::unix::net::UnixStream as Connected;
 use std::path::Path;
 
@@ -240,6 +241,13 @@ impl Dbus {
     /// 写入套接字。无法全部写入（总线不再读取）时出错。
     fn write(&mut self, bytes: &[u8]) -> io::Result<()> {
         self.socket.write_all(bytes)
+    }
+}
+
+/// 这条连接的套接字，供使用方登记到对套接字的等待中。
+impl AsFd for Dbus {
+    fn as_fd(&self) -> BorrowedFd<'_> {
+        self.socket.as_fd()
     }
 }
 

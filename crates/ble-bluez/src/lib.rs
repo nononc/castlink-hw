@@ -3,4 +3,5 @@
 //! D-Bus 的消息编解码与认证握手取自 zbus（`core` 特性，不带连接、不带异步运行时），套接字的读写由本 crate 进行，
 //! 因此这条连接可以和其余套接字一样放进反应器的等待里。真实的蓝牙经本机的 `bluetoothd` 进行。
 
+pub mod central;
 pub mod dbus;

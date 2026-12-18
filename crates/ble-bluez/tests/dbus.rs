@@ -1,95 +1,35 @@
 //! D-Bus 连接的场景。总线一端由测试扮演：经一对相连的套接字逐步读出客户端所发的字节，并给出总线的应答。
 //! 两端在同一个线程中交替进行，没有等待。
 
+mod support;
+
 use std::io::{self, ErrorKind, Read, Write};
+use std::os::fd::AsFd;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
-use std::time::Duration;
 
 use ble_bluez::dbus::{Dbus, LIMIT, LINE};
-use zbus::message::{Message, PrimaryHeader, Type};
+use support::{bus, Bus, GUID};
+use zbus::message::{Message, Type};
 use zbus::wire::Endian;
 
-/// 总线在认证通过时给出的标识。
-const GUID: &str = "0123456789abcdef0123456789abcdef";
-
-/// 总线一端。
-struct Bus(UnixStream);
-
-impl Bus {
-    /// 客户端接下来发出的字节正是 `expected`。
-    fn hears(&mut self, expected: &[u8]) {
-        let mut heard = vec![0; expected.len()];
-        self.0
-            .read_exact(&mut heard)
-            .expect("客户端应当已经发出这些字节");
-        assert_eq!(
-            String::from_utf8_lossy(&heard),
-            String::from_utf8_lossy(expected)
-        );
-    }
-
-    /// 客户端此刻没有发出字节。
-    fn hears_nothing(&mut self) {
-        self.0.set_nonblocking(true).expect("可以改为不阻塞");
-        let outcome = self.0.read(&mut [0; 1]);
-        self.0.set_nonblocking(false).expect("可以改回阻塞");
-        match outcome {
-            Err(error) => assert_eq!(error.kind(), ErrorKind::WouldBlock),
-            Ok(len) => panic!("客户端不应发出字节，却读到 {len} 个"),
+/// 向客户端发出超过套接字容量的字节：套接字已满时由客户端读走已写入的部分，其间它没有整条的消息可交。
+fn feed(bus: &mut Bus, dbus: &mut Dbus, mut bytes: &[u8]) {
+    bus.0.set_nonblocking(true).expect("可以改为不阻塞");
+    while !bytes.is_empty() {
+        match bus.0.write(bytes) {
+            Ok(written) => bytes = &bytes[written..],
+            Err(error) if error.kind() == ErrorKind::WouldBlock => nothing(dbus),
+            Err(error) => panic!("写入出错：{error}"),
         }
     }
-
-    /// 客户端接下来发出的一条消息。
-    fn receives(&mut self) -> Message {
-        let mut bytes = vec![0; 16];
-        self.0
-            .read_exact(&mut bytes)
-            .expect("客户端应当已经发出一条消息");
-        let (_, len) = PrimaryHeader::parse_with_len(&bytes).expect("消息的开头合乎格式");
-        bytes.resize(len, 0);
-        self.0
-            .read_exact(&mut bytes[16..])
-            .expect("消息应当已经发全");
-        Message::from_parts(bytes, &mut Vec::new()).expect("消息合乎格式")
-    }
-
-    /// 向客户端发出这些字节。
-    fn says(&mut self, bytes: &[u8]) {
-        self.0.write_all(bytes).expect("可以写入");
-    }
-
-    /// 向客户端发出一条消息。
-    fn sends(&mut self, message: &Message) {
-        self.says(message.data().bytes());
-    }
-
-    /// 向客户端发出超过套接字容量的字节：套接字已满时由客户端读走已写入的部分，其间它没有整条的消息可交。
-    fn feeds(&mut self, dbus: &mut Dbus, mut bytes: &[u8]) {
-        self.0.set_nonblocking(true).expect("可以改为不阻塞");
-        while !bytes.is_empty() {
-            match self.0.write(bytes) {
-                Ok(written) => bytes = &bytes[written..],
-                Err(error) if error.kind() == ErrorKind::WouldBlock => nothing(dbus),
-                Err(error) => panic!("写入出错：{error}"),
-            }
-        }
-        self.0.set_nonblocking(false).expect("可以改回阻塞");
-    }
+    bus.0.set_nonblocking(false).expect("可以改回阻塞");
 }
 
 /// 一条刚开始认证的连接，以及总线一端。
 fn connecting() -> (Dbus, Bus) {
     let (ours, theirs) = UnixStream::pair().expect("可以建立一对相连的套接字");
     (Dbus::over(ours).expect("可以开始认证"), bus(theirs))
-}
-
-/// 以 `socket` 为总线一端。客户端没有发出预期的字节时，读取在时限之后失败，而不是一直等待。
-fn bus(socket: UnixStream) -> Bus {
-    socket
-        .set_read_timeout(Some(Duration::from_secs(5)))
-        .expect("可以设置时限");
-    Bus(socket)
 }
 
 /// 一条已经认证并报到的连接，以及总线一端。报到的调用序号为 1。
@@ -521,7 +461,7 @@ fn a_message_as_long_as_the_limit_is_read_and_a_longer_one_is_an_error() {
     assert_eq!(longest.data().bytes().len(), LIMIT);
 
     let (mut dbus, mut bus) = connected();
-    bus.feeds(&mut dbus, longest.data().bytes());
+    feed(&mut bus, &mut dbus, longest.data().bytes());
     let received = takes(&mut dbus);
     assert_eq!(received.body().len(), longest.body().len());
     nothing(&mut dbus);
@@ -638,4 +578,16 @@ fn connecting_where_no_bus_listens_is_an_error() {
     let error = Dbus::connect(&stale).err().expect("无人监听时连接应当出错");
     assert_eq!(error.kind(), ErrorKind::ConnectionRefused);
     std::fs::remove_file(&stale).expect("可以删除");
+}
+
+#[test]
+fn the_socket_given_for_waiting_is_the_one_of_the_connection() {
+    let (dbus, mut bus) = connected();
+    let socket = dbus.as_fd().try_clone_to_owned().expect("可以复制描述符");
+    let mut socket = UnixStream::from(socket);
+    // 总线发来的字节可以自该套接字读到。
+    bus.says(b"x");
+    let mut byte = [0];
+    assert_eq!(socket.read(&mut byte).expect("字节已到达"), 1);
+    assert_eq!(&byte, b"x");
 }

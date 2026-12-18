@@ -161,10 +161,10 @@ impl<B: Backend> Port<attribute::Central> for Central<B> {
     }
 
     fn poll(&mut self) -> Option<Notice> {
-        if self.notices.is_empty() {
-            while let Some(event) = self.backend.poll() {
-                self.observe(event);
-            }
+        // 向后端取事件，至得出一项报告为止：后端的事件多于上层所取时，余下的留在后端，不在本端口中积压。
+        while self.notices.is_empty() {
+            let event = self.backend.poll()?;
+            self.observe(event);
         }
         self.notices.pop_front()
     }
@@ -422,6 +422,29 @@ mod tests {
         let mut central = connected_central();
         // 没有未回执的写入时，写入回执忽略。
         assert_eq!(after(&mut central, Event::Written), None);
+    }
+
+    #[test]
+    fn events_are_taken_from_the_backend_one_report_at_a_time() {
+        let mut central = connected_central();
+        let pushed = |byte: u8| BytesMut::from(&[byte][..]);
+        let notified = |byte: u8| Notice::Notified {
+            characteristic: CHAR,
+            value: pushed(byte),
+        };
+        // 一件不作报告的事件（没有进行中的写入时的回执），其后是两次通知。
+        central.backend.will(Event::Written);
+        for byte in [1, 2] {
+            central.backend.will(Event::Notified {
+                characteristic: CHAR,
+                value: pushed(byte),
+            });
+        }
+        assert_eq!(central.poll(), Some(notified(1)));
+        // 第二次通知仍在后端，没有被取入端口。
+        assert_eq!(central.backend.events.len(), 1);
+        assert_eq!(central.poll(), Some(notified(2)));
+        assert_eq!(central.poll(), None);
     }
 
     #[test]
