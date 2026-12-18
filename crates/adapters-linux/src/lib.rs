@@ -6,6 +6,8 @@
 //!
 //! [`Arp`] 提供邻居的边界：每次被询问时读取邻居表，即内核给出的 `/proc/net/arp` 或格式相同的文件。
 //!
+//! [`Wireless`] 提供无线网络客户端的边界：经 wpa_supplicant 的控制接口加入热点，网关取自内核的路由表。
+//!
 //! [`storage`] 以一个目录中的文件提供存放处所需的文件系统原语。[`entropy`] 给出操作系统的随机字节。
 
 use std::fs::File;
@@ -16,11 +18,13 @@ mod reactor;
 pub mod storage;
 mod tcp;
 mod udp;
+mod wireless;
 
 pub use arp::Arp;
 pub use reactor::Reactor;
 pub use tcp::{Census, Tcp, MOST_LINGERING};
 pub use udp::Udp;
+pub use wireless::Wireless;
 
 /// 取自操作系统的 `N` 个随机字节，可用作密钥与种子。
 pub fn entropy<const N: usize>() -> io::Result<[u8; N]> {

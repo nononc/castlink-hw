@@ -1,6 +1,7 @@
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::io;
 use std::net::Ipv4Addr;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::{Instant as Monotonic, SystemTime};
 
@@ -9,9 +10,24 @@ use mio::{Events, Poll};
 
 use crate::tcp::Tcp;
 use crate::udp::{Sockets, Udp};
+use crate::wireless::Wireless;
 
 /// 一次等待中至多取回的事件数。事件只用于唤醒，其内容不被读取。
 const EVENTS: usize = 64;
+
+/// 端口对下一次等待的时限：没有套接字可等的端口据此要求等待按时结束。
+///
+/// 要求只对下一次等待有效，仍然需要的端口在每次被询问时重新提出；驱动在每次等待之前询问全部端口。
+#[derive(Clone, Default)]
+pub(crate) struct Recall(Rc<Cell<Option<Monotonic>>>);
+
+impl Recall {
+    /// 要求下一次等待至迟在 `at` 结束。已有更早的要求时不变。
+    pub(crate) fn by(&self, at: Monotonic) {
+        let earliest = self.0.get().map_or(at, |held| held.min(at));
+        self.0.set(Some(earliest));
+    }
+}
 
 /// 操作系统的单调时钟，以及对套接字的等待。全部端口须取自同一个反应器，等待才能被它们的套接字唤醒。
 pub struct Reactor {
@@ -23,6 +39,8 @@ pub struct Reactor {
     started: SystemTime,
     /// 各个数据报端口共用的套接字。
     sockets: Rc<RefCell<Sockets>>,
+    /// 端口对下一次等待的时限。
+    recall: Recall,
 }
 
 impl Reactor {
@@ -35,6 +53,7 @@ impl Reactor {
             origin: Monotonic::now(),
             started: SystemTime::now(),
             sockets: Rc::new(RefCell::new(sockets)),
+            recall: Recall::default(),
         })
     }
 
@@ -62,6 +81,21 @@ impl Reactor {
     pub fn datagrams(&self) -> Udp {
         Udp::new(&self.sockets)
     }
+
+    /// 一个提供无线网络客户端一侧的端口：经 `control` 处的 wpa_supplicant 控制套接字加入热点，
+    /// 自 `routes` 处的路由表读取接口 `interface` 的路由。控制接口发来事件时唤醒该反应器的等待；
+    /// 等待取得地址期间，该反应器的等待每隔一段时间结束一次。
+    ///
+    /// 控制套接字无法连接，或控制接口不同意发送事件时出错。
+    pub fn wireless(
+        &self,
+        control: &Path,
+        routes: PathBuf,
+        interface: String,
+    ) -> io::Result<Wireless> {
+        let recall = self.recall.clone();
+        Wireless::new(self.poll.registry(), recall, control, routes, interface)
+    }
 }
 
 impl box_ports::Reactor for Reactor {
@@ -71,7 +105,13 @@ impl box_ports::Reactor for Reactor {
 
     fn wait(&mut self, deadline: Option<Instant>) {
         let now = self.now();
-        let timeout = deadline.map(|deadline| deadline.saturating_duration_since(now));
+        let asked = deadline.map(|deadline| deadline.saturating_duration_since(now));
+        let recalled = self.recall.0.take();
+        let recalled = recalled.map(|at| at.saturating_duration_since(Monotonic::now()));
+        let timeout = match (asked, recalled) {
+            (Some(asked), Some(recalled)) => Some(asked.min(recalled)),
+            (asked, recalled) => asked.or(recalled),
+        };
         match self.poll.poll(&mut self.events, timeout) {
             Ok(()) => {}
             // 被信号打断等同于提前返回。
