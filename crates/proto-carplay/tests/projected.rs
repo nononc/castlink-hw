@@ -22,7 +22,7 @@ use proto_carplay::modes::{self, Entity};
 use proto_carplay::pairing::Phones;
 use proto_carplay::phone::{Command, Event, Manner, Phone, Sound};
 use proto_carplay::plist::Value;
-use proto_carplay::receiver::Receiver;
+use proto_carplay::receiver::{Receiver, ALIVE};
 use proto_carplay::streams::Kind;
 use proto_carplay::timing::Stamp;
 use support::{
@@ -213,7 +213,7 @@ fn a_phone_with_the_wrong_pin_is_turned_away_and_nothing_is_kept() {
 }
 
 #[test]
-fn a_second_phone_takes_the_projection_over_and_the_first_is_let_go() {
+fn a_second_phone_takes_the_projection_over_only_once_the_first_has_gone_quiet() {
     let mut scene = linked(Sim::new(1), &plan());
     let riding = Manner {
         identity: passenger(),
@@ -223,18 +223,29 @@ fn a_second_phone_takes_the_projection_over_and_the_first_is_let_go() {
     let address = scene.sim.address(scene.boxed.id());
     let other = Strict::new(Phone::new(address, riding));
     let other = scene.sim.add_node("passenger", other);
+    let met = |scene: &mut Scene| -> Vec<Event> {
+        let events = scene.sim.take_events(other);
+        let plain = |event: &Event| !matches!(event, Event::Commanded(_));
+        events.into_iter().filter(plain).collect()
+    };
 
+    // 车主的手机刚有字节到达：乘客的手机通过验证之后被关闭，投屏不受影响。
+    scene.sim.command(scene.phone, Command::AskFeedback);
+    scene.sim.command(other, Command::Dial);
+    scene.sim.run_for(ALIVE - Duration::from_secs(1));
+    assert_eq!(met(&mut scene), [Event::Ended]);
+    assert_eq!(seen(&mut scene).0, [Event::Heard(None)]);
+    assert_eq!(scene.sim.take_events(scene.boxed), []);
+    assert_eq!(scene.sim.census().links, 3);
+
+    // 车主的手机超过 `ALIVE` 没有字节到达：乘客的手机取代它。
+    scene.sim.run_for(Duration::from_secs(1));
     scene.sim.command(other, Command::Dial);
     scene.sim.run_for(SETTLE);
 
     assert_eq!(seen(&mut scene).0, [Event::Ended]);
-    let joined: Vec<Event> = scene.sim.take_events(other);
-    let joined: Vec<Event> = joined
-        .into_iter()
-        .filter(|event| !matches!(event, Event::Commanded(_)))
-        .collect();
     assert_eq!(
-        joined,
+        met(&mut scene),
         [Event::Informed(capabilities(&plan())), Event::Linked]
     );
     assert_eq!(

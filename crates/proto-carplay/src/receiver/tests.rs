@@ -14,6 +14,7 @@ use crate::audio;
 use crate::control::Control;
 use crate::hid::CONTACTS;
 use crate::keyframes::Chaser;
+use crate::pairing::Shared;
 
 const CALL: ConnId = ConnId(1);
 const EVENT: ConnId = ConnId(2);
@@ -77,7 +78,11 @@ fn link(id: ConnId) -> Link {
 fn calling() -> Receiver {
     let mut receiver = idle();
     assert_eq!(admit(&mut receiver, CONTROL, CALL), None);
-    receiver.promote(Instant::ORIGIN, CALL, Shared::of([7; 32]));
+    let verified = Verified {
+        shared: Shared::of([7; 32]),
+        phone: Vec::from(*b"phone"),
+    };
+    receiver.promote(Instant::ORIGIN, CALL, verified);
     receiver.outputs.clear();
     receiver
 }

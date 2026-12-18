@@ -8,7 +8,10 @@
 //! 1. 控制端口（[`CONTROL`]）：承载配对与验证，此后的请求均加密（见 [`crate::control`]）。一条控制连接通过验证
 //!    即构成一次呼叫；手机再建立一条控制连接并通过验证时，新的呼叫取代当前呼叫：被取代的呼叫名下的连接
 //!    全部关闭，不向上层报告结束。早于当前呼叫的控制连接建立的连接已被手机放弃，即使随后通过验证也不能
-//!    取代当前呼叫，予以关闭。未通过验证的连接至多保留 [`MOST_UNVERIFIED`] 条，超出时关闭其中最早的一条。
+//!    取代当前呼叫，予以关闭。另一部手机的控制连接通过验证时，当前呼叫的手机在 [`ALIVE`] 之内有字节到达的，
+//!    同样不能取代当前呼叫，予以关闭：两部手机在连接被关闭之后都会重新接入，任由后到的一部取代时，二者
+//!    相互取代，投屏无法持续；当前呼叫的手机超过该时间没有字节到达时，另一部手机可以取代它。
+//!    未通过验证的连接至多保留 [`MOST_UNVERIFIED`] 条，超出时关闭其中最早的一条。
 //!    配对与验证中的公钥运算交给运行环境执行（[`Task`]）。已配对的手机有变化时，把整份记录交给下层保存。
 //! 2. 事件端口（[`EVENTS`]）：呼叫建立会话（不带流的 `SETUP`）时，配件在应答中给出该端口；手机随后建立连接，
 //!    配件在该连接上发送命令（见 [`crate::events`]）。
@@ -130,7 +133,8 @@ use crate::control::{Asked, Event, Keys};
 use crate::entropy::Entropy;
 use crate::info::{self, Profile};
 use crate::modes::{self, Entity};
-use crate::pairing::{Identity, Phones, Shared, Work, Worked};
+use crate::pairing::verify::Verified;
+use crate::pairing::{Identity, Phones, Work, Worked};
 use crate::plist::Value;
 use crate::streams::{self, Kind};
 use crate::timing::Stamp;
@@ -170,6 +174,9 @@ pub const RETURN_LIMIT: Duration = Duration::from_secs(15);
 pub const RECORD_LIMIT: Duration = Duration::from_secs(5);
 /// 呼叫与计划齐备之后，等待手机打开画面流的最长时间。手机通常在一两秒之内打开。
 pub const SCREEN_LIMIT: Duration = Duration::from_secs(20);
+/// 当前呼叫名下的连接在这段时间之内有字节到达时，另一部手机不能取代该呼叫。以一部真实的手机联调时，
+/// 投屏期间控制连接上每 2 秒有一条请求到达，画面连接上至少每秒有一条记录到达。
+pub const ALIVE: Duration = Duration::from_secs(6);
 
 /// 配对记录边界：已配对的手机有变化时，上层把整份记录交给下层保存。没有报告，没有通道。
 pub enum Records {}
@@ -529,6 +536,9 @@ impl Receiver {
 
     /// 某条连接上收到手机发来的字节。
     fn data(&mut self, now: Instant, conn: ConnId, bytes: BytesMut) {
+        if let Some(call) = self.desk.call.as_mut().filter(|call| call.owns(conn)) {
+            call.heard = now;
+        }
         if let Some(link) = self.desk.link_mut(conn) {
             link.control.push(bytes);
             return self.serve(now, conn);
@@ -579,7 +589,7 @@ impl Receiver {
                 }
                 Event::Verified(verified) => {
                     self.record(|phones| phones.seen(&verified.phone));
-                    self.promote(now, conn, verified.shared);
+                    self.promote(now, conn, verified);
                 }
                 Event::Attest(challenge) => self.attest(now, conn, &challenge),
                 Event::Asked(asked) => self.asked(now, conn, asked),
@@ -667,11 +677,17 @@ impl Receiver {
 
     /// 该控制连接通过验证，构成当前呼叫。先前的呼叫被取代，其名下的连接全部关闭；
     /// 先前没有呼叫、也不在等待手机重新接入时，向上层报告能力。
-    /// 该连接早于当前呼叫的控制连接建立时，不能取代当前呼叫，予以关闭。
-    fn promote(&mut self, now: Instant, conn: ConnId, shared: Shared) {
+    /// 该连接早于当前呼叫的控制连接建立时，不能取代当前呼叫，予以关闭；该连接属于另一部手机，
+    /// 而当前呼叫的手机在 [`ALIVE`] 之内有字节到达时，同样予以关闭。
+    fn promote(&mut self, now: Instant, conn: ConnId, verified: Verified) {
         let arrival = |conn| self.desk.links.iter().position(|link| link.id == conn);
-        let current = self.desk.call.as_ref().map(|call| call.control);
+        let call = self.desk.call.as_ref();
+        let current = call.map(|call| call.control);
         if current.is_some_and(|current| arrival(conn) < arrival(current)) {
+            return self.dismiss(conn);
+        }
+        let another = call.filter(|call| !call.belongs_to(&verified.phone));
+        if another.is_some_and(|call| now < call.heard + ALIVE) {
             return self.dismiss(conn);
         }
         let Some(phone) = self.desk.link_mut(conn).map(|link| link.from) else {
@@ -679,7 +695,8 @@ impl Receiver {
         };
         let expected = current.is_some() || self.returning.take().is_some();
         self.hang_up();
-        self.desk.call = Some(Call::new(conn, phone, shared, self.settings.epoch));
+        let call = Call::new(conn, phone, verified, now, self.settings.epoch);
+        self.desk.call = Some(call);
         self.expecting = self.profile.is_some().then_some(now);
         if !expected {
             self.offer();

@@ -30,8 +30,8 @@ use proto_carplay::modes::{self, Entity};
 use proto_carplay::pairing::{phone, Identity, Phones};
 use proto_carplay::plist::{self, Value};
 use proto_carplay::receiver::{
-    sound_ports, Receiver, Task, CONTROL, EVENTS, MOST_ATTESTING, MOST_UNSENT, MOST_UNVERIFIED,
-    RECORD_LIMIT, RETURN_LIMIT, SCREEN, SCREEN_LIMIT, TIMING,
+    sound_ports, Receiver, Task, ALIVE, CONTROL, EVENTS, MOST_ATTESTING, MOST_UNSENT,
+    MOST_UNVERIFIED, RECORD_LIMIT, RETURN_LIMIT, SCREEN, SCREEN_LIMIT, TIMING,
 };
 use proto_carplay::rtsp::{self, Response, Version};
 use proto_carplay::screen::{self, Writer};
@@ -545,6 +545,17 @@ impl Phone {
         true
     }
 
+    /// 完成验证，不等待最后一步的应答：用于通过验证之后随即被关闭的连接。
+    fn verify_unanswered(&mut self, driven: &mut Driven) {
+        let verifying =
+            phone::Verify::new(self.identity.clone(), accessory().public(), counting(0x40));
+        let second = self.ask(driven, "POST", "/pair-verify", &verifying.first());
+        let (third, _) = verifying
+            .third(&second.body)
+            .expect("第 2 步的应答可以解析");
+        self.send(driven, "POST", "/pair-verify", &third);
+    }
+
     /// 建立会话：不带流的 `SETUP`，列出手机提议的功能，不给出时间同步端口。给出配件的应答。
     fn open_session(&mut self, driven: &mut Driven, proposed: &[&str]) -> Value {
         let proposed = proposed.iter().map(|name| Value::string(name)).collect();
@@ -808,6 +819,8 @@ fn the_offer_is_reported_when_a_phone_becomes_a_call() {
     assert_eq!(driven.reported(), [offer()]);
 
     // 又一次呼叫取代当前呼叫：会话已知该端点的能力，不再报告。
+    // 先前的手机满 `ALIVE` 没有字节到达：另一部手机可以取代它。
+    driven.pass(ALIVE);
     let mut newer = Phone::connect(&mut driven, passenger());
     assert!(newer.verify(&mut driven));
     assert_eq!(driven.reported(), []);
@@ -1225,6 +1238,8 @@ fn a_phone_seen_again_moves_to_the_end_of_the_record() {
     assert!(first.verify(&mut driven));
     assert_eq!(driven.kept, [knowing(&[passenger(), owner()])]);
 
+    // 先前的手机满 `ALIVE` 没有字节到达：另一部手机可以取代它。
+    driven.pass(ALIVE);
     let mut second = Phone::connect(&mut driven, passenger());
     assert!(second.verify(&mut driven));
     assert_eq!(driven.kept.len(), 2);
@@ -1703,10 +1718,10 @@ fn bytes_against_the_rules_on_an_unverified_connection_close_only_that_connectio
 
 #[test]
 fn a_newer_call_takes_over_from_the_older_one_without_an_end() {
-    let (mut driven, mut older) = Driven::started(knowing(&[owner(), passenger()]), plan());
+    let (mut driven, mut older) = Driven::started(knowing(&[owner()]), plan());
     let (events, mut screen) = projecting(&mut driven, &mut older);
     let now = driven.now;
-    let mut newer = Phone::connect(&mut driven, passenger());
+    let mut newer = Phone::connect(&mut driven, owner());
 
     assert!(newer.verify(&mut driven));
 
@@ -1744,12 +1759,7 @@ fn a_connection_that_arrived_before_the_call_s_cannot_take_over_from_it() {
     driven.reported();
 
     // 已被手机放弃的连接，此时才完成验证。
-    let verifying = phone::Verify::new(owner(), accessory().public(), counting(0x40));
-    let second = given_up.ask(&mut driven, "POST", "/pair-verify", &verifying.first());
-    let (third, _) = verifying
-        .third(&second.body)
-        .expect("第 2 步的应答可以解析");
-    given_up.send(&mut driven, "POST", "/pair-verify", &third);
+    given_up.verify_unanswered(&mut driven);
 
     assert_eq!(driven.asked(), [close(given_up.conn)]);
     assert_eq!(driven.reported(), []);
@@ -1761,6 +1771,97 @@ fn a_connection_that_arrived_before_the_call_s_cannot_take_over_from_it() {
     assert_eq!(
         driven.asked(),
         [close(phone.conn), close(events.conn), close(screen.conn)]
+    );
+}
+
+/// 乘客的手机接入并通过验证，其连接随即被关闭，不向上层报告。
+fn turned_away(driven: &mut Driven) {
+    let mut other = Phone::connect(driven, passenger());
+    other.verify_unanswered(driven);
+    assert_eq!(driven.asked(), [close(other.conn)]);
+    assert_eq!(driven.reported(), []);
+}
+
+#[test]
+fn another_phone_cannot_take_over_from_a_phone_that_is_still_heard_from() {
+    let (mut driven, mut older) = Driven::started(knowing(&[owner(), passenger()]), plan());
+    let (events, screen) = projecting(&mut driven, &mut older);
+    driven.reported();
+
+    turned_away(&mut driven);
+    assert_eq!(
+        older.ask(&mut driven, "RECORD", "rtsp://box/1", b"").status,
+        200,
+        "当前呼叫不受影响"
+    );
+
+    // 自当前呼叫的手机最近一次有字节到达起不足 `ALIVE`：仍被关闭。
+    driven.pass(ALIVE - Duration::from_millis(1));
+    turned_away(&mut driven);
+
+    // 满 `ALIVE`：另一部手机取代当前呼叫。乘客的手机先前发来的字节不计入其中。
+    driven.pass(Duration::from_millis(1));
+    let mut newer = Phone::connect(&mut driven, passenger());
+    assert!(newer.verify(&mut driven));
+    assert_eq!(
+        driven.asked(),
+        [close(older.conn), close(events.conn), close(screen.conn)]
+    );
+    assert_eq!(driven.reported(), []);
+    assert_eq!(ALIVE, Duration::from_secs(6));
+}
+
+#[test]
+fn a_call_that_has_just_been_made_is_not_taken_over_by_another_phone() {
+    let (mut driven, _older) = Driven::started(knowing(&[owner(), passenger()]), plan());
+    driven.reported();
+
+    // 呼叫建立之后尚无字节到达：自建立的时刻起计。
+    driven.pass(ALIVE - Duration::from_millis(1));
+    turned_away(&mut driven);
+}
+
+#[test]
+fn bytes_on_any_connection_of_the_call_count_as_hearing_from_its_phone() {
+    for arriving in 0..3 {
+        let (mut driven, mut older) = Driven::started(knowing(&[owner(), passenger()]), plan());
+        let (mut events, mut screen) = projecting(&mut driven, &mut older);
+        driven.pass(ALIVE - Duration::from_millis(1));
+        events.said(&mut driven);
+
+        match arriving {
+            0 => {
+                let reply = older.ask(&mut driven, "POST", "/feedback", b"");
+                assert_eq!(reply.status, 200);
+            }
+            1 => {
+                let asking = written("POST", "/command", Some(9), b"", Version::Rtsp);
+                let asking = events.sealed.seal(&asking);
+                driven.send(events.conn, &asking);
+            }
+            _ => screen.frame(&mut driven, &[SLICE]),
+        }
+        driven.pass(Duration::from_millis(1));
+        driven.reported();
+
+        turned_away(&mut driven);
+    }
+}
+
+#[test]
+fn the_same_phone_takes_over_from_its_own_call_at_any_time() {
+    let (mut driven, mut older) = Driven::started(knowing(&[owner(), passenger()]), plan());
+    let (events, screen) = projecting(&mut driven, &mut older);
+    assert_eq!(
+        older.ask(&mut driven, "RECORD", "rtsp://box/1", b"").status,
+        200
+    );
+
+    let mut again = Phone::connect(&mut driven, owner());
+    assert!(again.verify(&mut driven));
+    assert_eq!(
+        driven.asked(),
+        [close(older.conn), close(events.conn), close(screen.conn)]
     );
 }
 
@@ -2967,12 +3068,11 @@ fn a_call_that_goes_away_stops_the_lanes_it_was_sounding_on() {
     );
 
     // 被新的呼叫取代：只报告各路停止。
-    let (mut driven, mut older) =
-        Driven::started(knowing(&[owner(), passenger()]), sounding_plan());
+    let (mut driven, mut older) = Driven::started(knowing(&[owner()]), sounding_plan());
     let mut music = older.open_sound(&mut driven, Kind::Main, "media", STEREO_BIT, 9);
     music.play(&mut driven, WIRE, 2);
     driven.reported();
-    let mut newer = Phone::connect(&mut driven, passenger());
+    let mut newer = Phone::connect(&mut driven, owner());
     assert!(newer.verify(&mut driven));
     assert_eq!(driven.reported(), [sound_stopped(Lane::Media)]);
 
@@ -3286,12 +3386,11 @@ fn the_microphone_is_given_up_when_the_phone_stops_asking_or_changes_the_format(
 
 #[test]
 fn a_newer_call_closes_the_microphone_of_the_older_one() {
-    let (mut driven, mut older) =
-        Driven::started(knowing(&[owner(), passenger()]), sounding_plan());
+    let (mut driven, mut older) = Driven::started(knowing(&[owner()]), sounding_plan());
     older.open_microphone(&mut driven, "telephony", SPEECH_BIT, 9, PHONE_VOICE);
     driven.reported();
 
-    let mut newer = Phone::connect(&mut driven, passenger());
+    let mut newer = Phone::connect(&mut driven, owner());
     assert!(newer.verify(&mut driven));
 
     assert_eq!(driven.reported(), [microphone_closed()]);
@@ -3462,15 +3561,14 @@ fn the_phone_saying_the_main_audio_is_its_own_before_agreeing_does_not_end_the_h
 
 #[test]
 fn a_newer_call_is_told_to_give_up_the_main_audio_and_has_to_agree_again() {
-    let (mut driven, mut older) =
-        Driven::started(knowing(&[owner(), passenger()]), sounding_plan());
+    let (mut driven, mut older) = Driven::started(knowing(&[owner()]), sounding_plan());
     older.open_session(&mut driven, &[]);
     let mut events = older.events(&mut driven);
     driven.command(media_output(false));
     events.said(&mut driven);
     older.say_main_audio(&mut driven, Entity::Accessory, Entity::Accessory);
 
-    let mut newer = Phone::connect(&mut driven, passenger());
+    let mut newer = Phone::connect(&mut driven, owner());
     assert!(newer.verify(&mut driven));
     // 新的呼叫开头声明主声音归手机：它尚未收到「接管」，不视为收回。
     newer.say_main_audio(&mut driven, Entity::Phone, Entity::Phone);

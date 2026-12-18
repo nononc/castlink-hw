@@ -22,6 +22,7 @@ use crate::events::{self, Events};
 use crate::hid::{self, CONTACTS};
 use crate::info::Profile;
 use crate::keyframes::Chaser;
+use crate::pairing::verify::Verified;
 use crate::pairing::Shared;
 use crate::plist::Value;
 use crate::streams::{self, Closing, Heard, Kind, Setup, Stream};
@@ -52,7 +53,11 @@ pub(super) struct Call {
     pub(super) control: ConnId,
     /// 手机的地址，即控制连接的对端地址。
     phone: SocketAddr,
+    /// 手机的标识，验证时由手机给出。
+    owner: Vec<u8>,
     shared: Shared,
+    /// 该呼叫名下的连接上最近一次有字节到达的时刻；尚无字节到达时为呼叫建立的时刻。
+    pub(super) heard: Instant,
     pub(super) events: Option<Channel>,
     pub(super) screen: Option<Picture>,
     /// 须按计划应答、而计划尚未下达的请求。
@@ -128,11 +133,20 @@ struct Probing {
 
 impl Call {
     /// `phone` 是控制连接对端的地址，`epoch` 是单调时刻的起点对应的时刻。
-    pub(super) fn new(control: ConnId, phone: SocketAddr, shared: Shared, epoch: Stamp) -> Self {
+    /// `from` 为控制连接的对端地址，`now` 为呼叫建立的时刻，`epoch` 为时钟的起点。
+    pub(super) fn new(
+        control: ConnId,
+        from: SocketAddr,
+        verified: Verified,
+        now: Instant,
+        epoch: Stamp,
+    ) -> Self {
         Call {
             control,
-            phone,
-            shared,
+            phone: from,
+            owner: verified.phone,
+            shared: verified.shared,
+            heard: now,
             events: None,
             screen: None,
             held: None,
@@ -148,6 +162,16 @@ impl Call {
             listening: None,
             took: false,
         }
+    }
+
+    /// 该呼叫是否属于标识为 `phone` 的手机。
+    pub(super) fn belongs_to(&self, phone: &[u8]) -> bool {
+        self.owner == phone
+    }
+
+    /// `conn` 是否为该呼叫名下的连接。
+    pub(super) fn owns(&self, conn: ConnId) -> bool {
+        self.control == conn || self.streams().any(|id| id == conn)
     }
 
     /// 手机请求打开一路声音：关闭同种流先前打开的一路，记录新的一路，给出应答。手机指定的格式无法识别时不打开。
