@@ -17,7 +17,8 @@ const DEVICE_ID: &str = "02:00:5E:10:00:01";
 const WIDTH_MM: u16 = 300;
 
 /// 等待手机接入、邀请车机并转换，持续 `options.duration`；其间得知的每一件事交给 `report`。
-/// `options.announce` 给出了地址时，以该地址在网络上公布服务。
+/// `options.announce` 给出了地址时，以该地址在网络上公布服务；`options.browser` 给出了端口时，
+/// 在该端口上提供浏览器接收端。
 ///
 /// 监听的端口无法绑定时 panic；反应器或端口无法创建、配件的身份无法读回或保存时返回错误。
 pub fn convert(options: Convert, report: impl FnMut(Seen)) -> io::Result<()> {
@@ -35,6 +36,7 @@ pub fn convert(options: Convert, report: impl FnMut(Seen)) -> io::Result<()> {
         announce: options.announce,
         multicast: None,
         page: None,
+        browser: options.browser,
     };
     serve(&config, Some(options.duration), report)
 }

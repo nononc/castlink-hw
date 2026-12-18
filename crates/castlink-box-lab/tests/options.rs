@@ -4,7 +4,7 @@ use std::net::{IpAddr, Ipv4Addr};
 use std::path::PathBuf;
 use std::time::Duration;
 
-use castlink_box_lab::{role, run, Convert, Phone, Play, Role, PACKAGE, PIN, USAGE};
+use castlink_box_lab::{role, run, Convert, Phone, Play, Role, BROWSER, PACKAGE, PIN, USAGE};
 
 /// 一段可以回放的码流：参数集与一个关键帧。
 const STREAM: &[u8] = &[
@@ -128,8 +128,10 @@ fn a_complete_command_line_for_converting_gives_the_options_with_defaults_for_pa
     assert_eq!(given.data, PathBuf::from("/var/lib/box"));
     assert_eq!(given.duration, Duration::from_secs(20));
     assert_eq!((given.package.as_str(), given.pin.as_str()), (PACKAGE, PIN));
-    // 未要求时不在网络上公布服务。
+    // 未要求时不在网络上公布服务；浏览器接收端默认提供。
     assert_eq!(given.announce, None);
+    assert_eq!(given.browser, Some(BROWSER));
+    assert_eq!(BROWSER, 8080);
 
     let named = convert(parsed(&[
         "convert",
@@ -152,6 +154,35 @@ fn a_complete_command_line_for_converting_gives_the_options_with_defaults_for_pa
     );
     assert_eq!(named.data, PathBuf::from("kept"));
     assert_eq!(named.announce, Some(Ipv4Addr::new(192, 0, 2, 1)));
+}
+
+#[test]
+fn the_browser_receiver_can_be_moved_to_another_port_or_turned_off() {
+    let with_browser = |value: &'static str| {
+        let words = [
+            "convert",
+            "--car",
+            "192.0.2.7",
+            "--data",
+            "kept",
+            "--seconds",
+            "5",
+            "--browser",
+            value,
+        ];
+        parsed(&words)
+    };
+
+    assert_eq!(convert(with_browser("9000")).browser, Some(9000));
+    assert_eq!(convert(with_browser("65535")).browser, Some(65_535));
+    assert_eq!(convert(with_browser("off")).browser, None);
+    for value in ["0", "65536", "on", "", "-1"] {
+        assert_eq!(
+            reason(with_browser(value)),
+            "浏览器接收端的端口应当是 1 至 65535 的整数，或 off",
+            "{value}"
+        );
+    }
 }
 
 #[test]

@@ -7,6 +7,7 @@ publish.workspace = true
 [dependencies]
 box-types.workspace = true
 bytes.workspace = true
+sha1.workspace = true
 
 [dev-dependencies]
 box-sim.workspace = true

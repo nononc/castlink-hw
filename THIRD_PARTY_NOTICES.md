@@ -151,7 +151,24 @@ tools/toolchain.sh cargo run --package xtask -- notices --table
 
 - `crates/proto-carplay/src/attest.rs` 参照 CastLink（<https://github.com/nononc/castlink>，AGPL-3.0）的
   `Sources/Experimental/CarPlaySameDevice/CarPlayAuthSetupResponder.swift` 写成，其中的对照值取自 CastLink 的
-  `Tests/CarPlaySameDeviceTests/AuthSetupReferenceBytesTests.swift`。这两个文件没有改写自其他项目的声明。
+  `Tests/CarPlaySameDeviceTests/AuthSetupReferenceBytesTests.swift`。前一个文件的开头没有声明；CastLink 的
+  `THIRD_PARTY_NOTICES.md` 记载其中请求的核对、两把密钥与摘要的派生、应答的布局改写自
+  CarWithin（<https://github.com/xmz28/CarWithin>）的 `Sources/TDSCarKitCore/MFiSAP.swift`，后者的文件头原文如下：
+
+  ```text
+  // SPDX-License-Identifier: GPL-3.0-or-later
+  // Native Swift adaptation of the MFiSAP message construction described by
+  // PlayPort / DiPlay / xcertplay's MfiSapAuthSetup.kt. See THIRD_PARTY_NOTICES.txt.
+  ```
+
+- `crates/link-http/src/websocket.rs` 参照 CastLink（<https://github.com/nononc/castlink>，AGPL-3.0）的
+  `Sources/Protocols/WebSocketCodec/WebSocketFrame.swift` 与 `WebSocketHandshake.swift` 写成。
+  `crates/browser-receiver/src/` 之下的 `wire.rs`、`fmp4.rs`、`sink.rs` 分别参照 CastLink 的
+  `Sources/Sinks/BrowserReceiver/` 之下的 `BrowserWire.swift`、`Fmp4Muxer.swift`，以及 `BrowserReceiverSession.swift`
+  与 `BrowserHTTPListener.swift` 写成；`page.html` 改写自同一目录的 `BrowserReceiverPage.swift` 中的页面：
+  脚本沿用原文，除去了其中的说明，显示的文字改为针对转接盒。`crates/browser-receiver/tests/fmp4.rs` 与
+  `tests/sink.rs` 中的参数集与配置记录取自 CastLink 的 `Tests/BrowserReceiverTests/H264Fixtures.swift`。
+  这些文件没有改写自其他项目的声明，CastLink 的 `THIRD_PARTY_NOTICES.md` 中也没有相应的记载。
 
 - `crates/proto-carplay/src/events.rs` 参照 CastLink（<https://github.com/nononc/castlink>，AGPL-3.0）的
   `Sources/MediaSources/CarPlayLoopback/EventBox.swift` 写成。该文件没有改写自其他项目的声明。

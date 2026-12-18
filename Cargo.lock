@@ -159,6 +159,7 @@ dependencies = [
  "box-sim",
  "box-supervisor",
  "box-types",
+ "browser-receiver",
  "bytes",
  "link-http",
  "link-iap2",
@@ -206,6 +207,19 @@ dependencies = [
  "box-budget",
  "box-sim",
  "bytes",
+]
+
+[[package]]
+name = "browser-receiver"
+version = "0.1.0"
+dependencies = [
+ "box-model",
+ "box-sim",
+ "box-types",
+ "bytes",
+ "link-http",
+ "serde_json",
+ "video-framing",
 ]
 
 [[package]]
@@ -635,6 +649,7 @@ dependencies = [
  "box-sim",
  "box-types",
  "bytes",
+ "sha1",
 ]
 
 [[package]]

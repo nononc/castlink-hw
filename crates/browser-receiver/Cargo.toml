@@ -1,0 +1,19 @@
+[package]
+name = "browser-receiver"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+box-model.workspace = true
+box-types.workspace = true
+bytes.workspace = true
+link-http.workspace = true
+serde_json.workspace = true
+video-framing.workspace = true
+
+[dev-dependencies]
+box-sim.workspace = true
+
+[lints]
+workspace = true

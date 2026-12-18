@@ -16,6 +16,7 @@ use proto_carplay::pairing::Phones;
 use proto_carplay::receiver::{self, Receiver};
 use proto_easyconn::sink::{self, Sink};
 
+use crate::browser::{self, shared, Shared};
 use crate::carplay;
 use crate::easyconn::{invited, negotiated, sought, Invited, Negotiated, Negotiation, Sought};
 use crate::hotspot::Hotspot;
@@ -68,6 +69,39 @@ pub fn seeking(
     package: &str,
 ) -> Seeking {
     assemble(Receiver::new(carplay, phones), sought(package, easyconn))
+}
+
+/// 同 [`Inviting`]，朝车机的一侧之外另设浏览器接收端。
+pub type InvitingShared = Assembled<Receiver, Shared<Invited>>;
+
+/// 同 [`inviting`]，另设浏览器接收端（见 [`crate::browser`]）：车机与浏览器之中先有对端的一方接收投屏。
+/// 下方在朝车机的各处边界之后多出浏览器接收端的字节流。
+pub fn inviting_shared(
+    carplay: receiver::Settings,
+    phones: Phones,
+    easyconn: sink::Settings,
+    car: IpAddr,
+    package: &str,
+    browser: browser::Settings,
+) -> InvitingShared {
+    let car = invited(car, package, easyconn);
+    assemble(Receiver::new(carplay, phones), shared(car, browser))
+}
+
+/// 同 [`Seeking`]，朝车机的一侧之外另设浏览器接收端。
+pub type SeekingShared = Assembled<Receiver, Shared<Sought>>;
+
+/// 同 [`seeking`]，另设浏览器接收端（见 [`crate::browser`]）：车机与浏览器之中先有对端的一方接收投屏。
+/// 下方在朝车机的各处边界之后多出浏览器接收端的字节流。
+pub fn seeking_shared(
+    carplay: receiver::Settings,
+    phones: Phones,
+    easyconn: sink::Settings,
+    package: &str,
+    browser: browser::Settings,
+) -> SeekingShared {
+    let car = sought(package, easyconn);
+    assemble(Receiver::new(carplay, phones), shared(car, browser))
 }
 
 /// 两侧均经转接盒自身的热点接入的转接盒。

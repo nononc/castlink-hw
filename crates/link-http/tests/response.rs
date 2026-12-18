@@ -77,6 +77,7 @@ fn a_bare_answer_says_its_status_in_plain_text() {
         (Status::MethodNotAllowed, 405, "Method Not Allowed"),
         (Status::TooLarge, 413, "Content Too Large"),
         (Status::NotImplemented, 501, "Not Implemented"),
+        (Status::Unavailable, 503, "Service Unavailable"),
     ];
     for (status, code, reason) in statuses {
         assert_eq!((status.code(), status.reason()), (code, reason));

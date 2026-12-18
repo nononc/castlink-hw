@@ -5,6 +5,7 @@
 //! - [`response`]：应答的写出。
 //! - [`server`]：服务一侧的状态机。下方是字节流，上方是问答的边界：到达的请求交给上层，上层给出应答。
 //! - [`visitor`]：一个虚拟的浏览器，用于仿真与联调。
+//! - [`websocket`]：升级为 WebSocket 的握手，以及帧的读写。
 //!
 //! 一条连接上只处理一个请求，应答之后关闭连接。
 //!
@@ -31,3 +32,4 @@ pub mod request;
 pub mod response;
 pub mod server;
 pub mod visitor;
+pub mod websocket;

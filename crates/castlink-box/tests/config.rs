@@ -52,6 +52,7 @@ fn the_items_that_must_be_given_are_enough_and_the_rest_have_defaults() {
             announce: None,
             multicast: None,
             page: None,
+            browser: None,
         }
     );
     assert_eq!((PACKAGE, HOST), ("org.castlink.box", "castlink"));
@@ -64,6 +65,7 @@ fn every_item_can_be_given_in_any_order_among_comments_and_blank_lines() {
         announce = 192.168.50.1
         multicast = 192.168.50.1
         page = 80
+        browser = 8080
         host=box
 
           right-hand-drive = yes
@@ -96,6 +98,7 @@ fn every_item_can_be_given_in_any_order_among_comments_and_blank_lines() {
             announce: Some(Ipv4Addr::new(192, 168, 50, 1)),
             multicast: Some(Ipv4Addr::new(192, 168, 50, 1)),
             page: Some(80),
+            browser: Some(8080),
         }
     );
     let explicit = with("right-hand-drive = no").expect("可以采用");
@@ -171,12 +174,28 @@ fn a_value_of_the_wrong_form_is_refused_with_what_it_should_be() {
         ("page = 65536", "page 应当是 1 至 65535 的整数"),
         ("page = http", "page 应当是 1 至 65535 的整数"),
         ("page =", "page 应当是 1 至 65535 的整数"),
+        ("browser = 0", "browser 应当是 1 至 65535 的整数"),
+        ("browser = 65536", "browser 应当是 1 至 65535 的整数"),
+        ("browser = on", "browser 应当是 1 至 65535 的整数"),
+        (
+            "page = 8080\nbrowser = 8080",
+            "page 与 browser 不能是同一个端口",
+        ),
     ];
     assert_eq!(
         with("page = 65535").map(|config| config.page),
         Ok(Some(65535))
     );
     assert_eq!(with("page = 1").map(|config| config.page), Ok(Some(1)));
+    assert_eq!(
+        with("browser = 65535").map(|config| config.browser),
+        Ok(Some(65535))
+    );
+    // 两项均没有给出时不视为同一个端口；给出不同的端口时各自采用。
+    assert_eq!(
+        with("page = 80\nbrowser = 81").map(|config| (config.page, config.browser)),
+        Ok((Some(80), Some(81)))
+    );
     for (line, said) in optional {
         assert_eq!(with(line).expect_err("应当无法采用"), said, "{line}");
     }

@@ -22,6 +22,8 @@ pub enum Status {
     MethodNotAllowed,
     TooLarge,
     NotImplemented,
+    /// 此刻无法办理，稍后可以再试。
+    Unavailable,
 }
 
 impl Status {
@@ -36,6 +38,7 @@ impl Status {
             Status::MethodNotAllowed => 405,
             Status::TooLarge => 413,
             Status::NotImplemented => 501,
+            Status::Unavailable => 503,
         }
     }
 
@@ -50,6 +53,7 @@ impl Status {
             Status::MethodNotAllowed => "Method Not Allowed",
             Status::TooLarge => "Content Too Large",
             Status::NotImplemented => "Not Implemented",
+            Status::Unavailable => "Service Unavailable",
         }
     }
 }

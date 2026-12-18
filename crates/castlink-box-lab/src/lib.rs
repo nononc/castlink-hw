@@ -4,7 +4,8 @@
 //!
 //! - `play`：回放接入、亿连接出。把一段事先编码的码流投到亿连车机上。
 //! - `convert`：CarPlay 接入、亿连接出。等待手机接入，邀请亿连车机，把手机的内容转给车机；
-//!   配件的身份与已配对的手机保存在给定的目录中；给出 `--announce` 时在网络上公布服务，手机据此找到转接盒。
+//!   配件的身份与已配对的手机保存在给定的目录中；给出 `--announce` 时在网络上公布服务，手机据此找到转接盒；
+//!   另在一个端口上提供浏览器接收端（`--browser`，默认提供），以浏览器打开即可观看投屏。
 //! - `phone`：一部虚拟 iPhone。接入转接盒，放映一段码流与一段声音。
 //! - `car`：一台虚拟亿连车机。等待邀请，反向连接转接盒，接收画面与声音；给出 `--announce` 时在网络上
 //!   公布车机的服务，转接盒据此找到它。
@@ -26,7 +27,7 @@ use box_runtime::session::Event;
 
 pub use car::{car, service, HOST, INSTANCE};
 pub use convert::convert;
-pub use options::{role, Car, Convert, Phone, Play, Role, PACKAGE, PIN, USAGE};
+pub use options::{role, Car, Convert, Phone, Play, Role, BROWSER, PACKAGE, PIN, USAGE};
 pub use phone::phone;
 pub use play::play;
 

@@ -194,6 +194,8 @@ fn a_clip_and_a_tone_from_a_phone_reach_the_car_through_the_box_and_a_touch_come
             "在网络上公布：_airplay._tcp，地址 127.0.0.1，端口 7000",
         ]
     );
+    // 联调时默认提供浏览器接收端；没有浏览器打开页面，投屏由车机接收。
+    assert_eq!(told[3], "浏览器接收端：端口 8080");
     // 解析程序得到的应答：沿用它的编号，指向以转接盒的名称命名的实例，附带实例所在的主机与端口、
     // CarPlay 的各项附加说明与主机的地址。
     let instance = service()
@@ -323,6 +325,7 @@ fn a_clip_and_a_tone_from_a_phone_reach_the_car_through_the_box_and_a_touch_come
         [
             "配件的身份：沿用已保存的一份",
             "已配对的手机：1 部",
+            "浏览器接收端：端口 8080",
             "状态：等待车机与手机",
             "状态：等待车机",
         ]
@@ -358,7 +361,8 @@ fn a_clip_and_a_tone_from_a_phone_reach_the_car_through_the_box_and_a_touch_come
 
     // 保存的内容被改动之后：已配对的手机按没有处理，配件的身份无法读回时不运行。
     std::fs::write(data.join("carplay-phones"), b"damaged").expect("可以写入");
-    let (code, told, err) = converting("1");
+    // 不提供浏览器接收端时没有相应的一行。
+    let (code, told, err) = running("1", &["--browser", "off"]);
     assert_eq!((code, err.as_str()), (1, ""));
     assert_eq!(
         told,

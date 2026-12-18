@@ -106,6 +106,11 @@ pub const RULES: &[Rule] = &[
     parser("link-*", &["box-types"]),
     // 配置页是 HTTP 之上的应用：使用它的请求与应答，不依赖其他链路，也不依赖任何协议。
     parser("box-console", &["box-types", "link-http"]),
+    // 浏览器接收端同样是 HTTP 之上的应用：使用它的请求与 WebSocket 的帧，另使用中间模型与视频的分帧。
+    parser(
+        "browser-receiver",
+        &["box-types", "box-model", "video-framing", "link-http"],
+    ),
     neutral("box-session", &["box-types", "box-model"]),
     neutral("box-supervisor", &["box-types", "box-model", "box-session"]),
     outside("box-ports", &["box-types", "box-model"]),
@@ -118,6 +123,7 @@ pub const RULES: &[Rule] = &[
             "box-session",
             "box-supervisor",
             "box-console",
+            "browser-receiver",
             "video-framing",
             "proto-*",
             "link-*",

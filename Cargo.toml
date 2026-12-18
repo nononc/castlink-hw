@@ -16,6 +16,7 @@ members = [
     "crates/proto-easyconn",
     "crates/link-iap2",
     "crates/box-console",
+    "crates/browser-receiver",
     "crates/link-http",
     "crates/link-mdns",
     "crates/link-usbmux",
@@ -45,6 +46,7 @@ box-session = { path = "crates/box-session" }
 box-sim = { path = "crates/box-sim" }
 box-supervisor = { path = "crates/box-supervisor" }
 box-types = { path = "crates/box-types" }
+browser-receiver = { path = "crates/browser-receiver" }
 aes = { version = "0.9", default-features = false }
 bytes = { version = "1", default-features = false }
 castlink-box = { path = "crates/castlink-box" }

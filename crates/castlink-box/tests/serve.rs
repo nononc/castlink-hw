@@ -1,6 +1,6 @@
 //! 经操作系统的套接字与文件运行：没有手机与车机时，转接盒读回或生成须保留的内容，然后等待两侧；
 //! 配置给出了端口时，浏览器可以打开配置页，其上的运行日志与写出的各行相同，
-//! 在其上提出的更改保存之后转接盒重新组装；
+//! 在其上提出的更改保存之后转接盒重新组装；配置给出了浏览器接收端的端口时，浏览器可以取得接收页面；
 //! 参数、配置或环境不可用时说明原因。
 //!
 //! 各个端口由协议规定，同一台机器上同一时刻只能有一处使用，因此本文件只有一条用例。
@@ -36,22 +36,30 @@ fn config(data: &Path) -> Config {
         announce: None,
         multicast: None,
         page: None,
+        browser: None,
     }
 }
 
 /// 配置页监听的端口。
 const PAGE: u16 = 18473;
+/// 浏览器接收端监听的端口。
+const VIEW: u16 = 18474;
 
 /// 在另一个线程上充当浏览器：以 GET 打开本机配置页上的 `path`，返回应答的全部字节。
-/// 转接盒开始运行之前无法连接，因此每隔一段时间重试；在转接盒运行的一秒之内始终无法连接时没有应答。
 fn browse(path: &'static str) -> thread::JoinHandle<Option<String>> {
+    browse_on(PAGE, path)
+}
+
+/// 在另一个线程上充当浏览器：以 GET 打开本机端口 `port` 上的 `path`，返回应答的全部字节。
+/// 转接盒开始运行之前无法连接，因此每隔一段时间重试；在转接盒运行的一秒之内始终无法连接时没有应答。
+fn browse_on(port: u16, path: &'static str) -> thread::JoinHandle<Option<String>> {
     thread::spawn(move || {
         for _ in 0..40 {
-            let Ok(mut stream) = TcpStream::connect((Ipv4Addr::LOCALHOST, PAGE)) else {
+            let Ok(mut stream) = TcpStream::connect((Ipv4Addr::LOCALHOST, port)) else {
                 thread::sleep(Duration::from_millis(20));
                 continue;
             };
-            let request = format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{PAGE}\r\n\r\n");
+            let request = format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n");
             stream.write_all(request.as_bytes()).expect("可以发出");
             let mut answer = String::new();
             stream.read_to_string(&mut answer).expect("可以读取");
@@ -288,6 +296,46 @@ fn with_nobody_there_the_box_restores_what_it_keeps_and_waits_for_both_sides() {
     );
     assert_eq!(state, "状态：等待车机与手机");
 
+    // 配置给出了浏览器接收端的端口：运行期间浏览器可以取得接收页面。没有浏览器观看，投屏不因此开始。
+    let watched = Config {
+        browser: Some(VIEW),
+        ..config(&data)
+    };
+    let receiving = browse_on(VIEW, "/");
+    let sixth = told(&watched).expect("可以运行");
+    assert_eq!(sixth[..2], second[..2]);
+    assert_eq!(
+        sixth[2..],
+        ["浏览器接收端：端口 18474", "状态：等待车机与手机"]
+    );
+    let receiving = joined(receiving).expect("可以取得接收页面");
+    assert!(
+        receiving.starts_with("HTTP/1.1 200 OK\r\nContent-Type: text/html"),
+        "{}",
+        &receiving[..80]
+    );
+    assert!(receiving.contains("<canvas id=\"v\">"));
+    // 没有给出端口时不提供浏览器接收端。
+    let nobody = browse_on(VIEW, "/");
+    told(&config(&data)).expect("可以运行");
+    assert_eq!(joined(nobody), None);
+    // 端口已被占用：只是没有浏览器接收端，转接盒正常运行并说明原因。
+    let clashing = Config {
+        browser: Some(7000),
+        ..config(&data)
+    };
+    let seventh = told(&clashing).expect("可以运行");
+    let [told_port, refused, state] = &seventh[2..] else {
+        panic!("此后应当是端口、端口的故障与状态：{seventh:?}");
+    };
+    assert_eq!(told_port, "浏览器接收端：端口 7000");
+    assert!(
+        refused.starts_with("浏览器接收端无法监听端口 7000：")
+            && refused.ends_with("；不提供浏览器接收端"),
+        "{refused}"
+    );
+    assert_eq!(state, "状态：等待车机与手机");
+
     // 已配对的手机未能保存时逐次说明；配置页的端口正常时没有相应的说明。
     let reactor = adapters_linux::Reactor::new().expect("可以创建反应器");
     let mut page = reactor.streams().expect("可以创建端口").optional();
@@ -322,6 +370,14 @@ fn with_nobody_there_the_box_restores_what_it_keeps_and_waits_for_both_sides() {
     let opening = format!("配置页无法监听端口 {port}：");
     assert!(said.len() == 1 && said[0].starts_with(&opening), "{said:?}");
     assert!(troubles.news(&records, &page).is_empty());
+    // 浏览器接收端的端口未能监听同样只说明一次；端口正常时没有说明。
+    let mut viewers = reactor.streams().expect("可以创建端口").optional();
+    assert!(troubles.unwatched(&viewers).is_empty());
+    viewers.request(box_types::stream::Request::Listen { port });
+    let said = troubles.unwatched(&viewers);
+    let opening = format!("浏览器接收端无法监听端口 {port}：");
+    assert!(said.len() == 1 && said[0].starts_with(&opening), "{said:?}");
+    assert!(troubles.unwatched(&viewers).is_empty());
     std::fs::remove_dir_all(&missing).expect("可以删除目录");
     records.request(Phones::new());
     let said = troubles.news(&records, &page);

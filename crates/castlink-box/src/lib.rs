@@ -2,7 +2,8 @@
 //!
 //! 现有的组合：手机经网络接入；车机经邀请接入，它位于配置给出的地址，配置没有给出时由转接盒在所处的网络上
 //! 查找（车机自行连接转接盒的热点之后公布它的服务）；何时投屏由监督器决定；
-//! 配置给出了公布所用的地址时，在网络上公布 CarPlay 的服务；配置给出了配置页的端口时，在该端口上提供配置页。
+//! 配置给出了公布所用的地址时，在网络上公布 CarPlay 的服务；配置给出了配置页的端口时，在该端口上提供配置页；
+//! 配置给出了浏览器接收端的端口时，在该端口上提供接收页面，车机与浏览器之中先有对端的一方接收投屏。
 //! 配件的身份与已配对的手机保存在配置给出的目录中：
 //! 身份尚未保存过时生成并保存，此后每次运行沿用；已配对的手机有变化时当即保存。
 //!
@@ -28,10 +29,11 @@ use adapters_linux::storage::Folder;
 use adapters_linux::{entropy, Arp, Reactor, Tcp, Udp};
 use box_ports::storage::Keeper;
 use box_ports::{Absent, Port, Unidentified};
+use box_runtime::browser;
 use box_runtime::carplay::{
     self, amend, epoch, restore, service, Identity, Preferences, Records, PHONES,
 };
-use box_runtime::carplay_easyconn::{inviting, seeking};
+use box_runtime::carplay_easyconn::{inviting_shared, seeking_shared};
 use box_runtime::console::{consoled, Change, Managed, Shown};
 use box_runtime::discovery::{discoverable, Command, Event, Host};
 use box_runtime::driver::Driver;
@@ -84,6 +86,9 @@ pub fn settings(
 type TowardPhone = ((Tcp, Udp), (Keeper<Records, Folder>, Unidentified));
 /// 配置页的各个端口：配置页所用的字节流；提供配对的一层的端口，设备不具备相应的硬件，该处没有边界。
 type Console = (Tcp, Absent);
+/// 转接盒的全部端口：朝手机的各个端口、朝车机的各个端口 `Q` 与浏览器接收端的字节流、配置页的各个端口，
+/// 以及公布服务所用的数据报。
+type Ports<Q> = (((TowardPhone, (Q, Tcp)), Console), Udp);
 
 /// 设备不具备配对所用的硬件：以缺席的一层代替。
 fn bonding() -> Missing<Bonding> {
@@ -97,6 +102,8 @@ pub struct Troubles {
     unsaved: u64,
     /// 配置页未能监听的端口数。
     unheard: usize,
+    /// 浏览器接收端未能监听的端口数。
+    unwatched: usize,
 }
 
 impl Troubles {
@@ -120,16 +127,27 @@ impl Troubles {
         self.unheard = page.refused().len();
         news
     }
+
+    /// 上一次调用以来新出现的故障：浏览器接收端的端口未能监听。转接盒继续运行，只是没有浏览器接收端。
+    pub fn unwatched(&mut self, viewers: &Tcp) -> Vec<String> {
+        let refused = viewers.refused();
+        let news = refused.iter().skip(self.unwatched).map(|(port, error)| {
+            format!("浏览器接收端无法监听端口 {port}：{error}；不提供浏览器接收端")
+        });
+        let news = news.collect();
+        self.unwatched = refused.len();
+        news
+    }
 }
 
-/// 驱动组装好的转接盒 `machine`：`ports` 自左至右是朝手机的各个端口、朝车机的各个端口、配置页的各个端口
-/// 与公布服务所用的数据报。
+/// 驱动组装好的转接盒 `machine`：`ports` 自左至右是朝手机的各个端口、朝车机的各个端口、
+/// 浏览器接收端的字节流、配置页的各个端口与公布服务所用的数据报。
 /// 给出 `publish` 时先下达该命令；`preface` 是组装期间已经交给 `report` 的各行，记入运行日志；
 /// 运行到 `limit`，没有时一直运行；其间得知的每一件事交给 `report`。
 /// 使用者在配置页上提出更改时不再运行，返回该项更改。
 fn attend<M, Q>(
     machine: M,
-    ports: (((TowardPhone, Q), Console), Udp),
+    ports: Ports<Q>,
     reactor: Reactor,
     publish: Option<Command>,
     limit: Option<Duration>,
@@ -138,7 +156,7 @@ fn attend<M, Q>(
 ) -> Option<Change>
 where
     M: Watched<Up = Both<Managed, Control<Command, Event>>>,
-    (((TowardPhone, Q), Console), Udp): Port<M::Down>,
+    Ports<Q>: Port<M::Down>,
 {
     let mut driver = Driver::new(machine, ports, reactor);
     if let Some(publish) = publish {
@@ -149,9 +167,11 @@ where
     }
     let until = limit.map(|limit| driver.now() + limit);
     let mut troubles = Troubles::default();
-    let inspect = |ports: &(((TowardPhone, Q), Console), Udp)| {
-        let ((((_, (records, _)), _), (page, _)), _) = ports;
-        troubles.news(records, page)
+    let inspect = |ports: &Ports<Q>| {
+        let ((((_, (records, _)), (_, viewers)), (page, _)), _) = ports;
+        let mut news = troubles.news(records, page);
+        news.append(&mut troubles.unwatched(viewers));
+        news
     };
     watch_with(&mut driver, until, inspect, &mut *report)
 }
@@ -235,6 +255,12 @@ fn assemble(
     let port = config.page;
     // 配置页是选配的功能：它的端口无法监听时只是没有配置页，投屏不受影响。
     let console: Console = (reactor.streams()?.optional(), Absent);
+    // 浏览器接收端同样是选配的功能。没有浏览器打开页面时它只占用监听的端口。
+    if let Some(port) = config.browser {
+        say(&[format!("浏览器接收端：端口 {port}")]);
+    }
+    let watched = browser::Settings::on(config.browser, &config.name);
+    let viewers = reactor.streams()?.optional();
     let toward_car = easyconn::Settings::default();
     let seed = u64::from_le_bytes(entropy()?);
     let records: Keeper<Records, Folder> = Keeper::new(folder, PHONES);
@@ -245,10 +271,11 @@ fn assemble(
     let (sink, invites, found) = (reactor.streams()?, reactor.streams()?, reactor.datagrams());
     match config.car {
         Some(car) => {
-            let converting = inviting(settings, phones, toward_car, car, &config.package);
+            let package = &config.package;
+            let converting = inviting_shared(settings, phones, toward_car, car, package, watched);
             let supervised = supervise(converting, Policy::default());
             let machine = discoverable(consoled(supervised, shown, port, bonding()), seed);
-            let ports = (((phone, (sink, invites)), console), found);
+            let ports = (((phone, ((sink, invites), viewers)), console), found);
             let told = attend(
                 machine,
                 ports,
@@ -265,7 +292,7 @@ fn assemble(
             if let Some(table) = &config.neighbours {
                 say(&[format!("{PROBING}{}", table.display())]);
             }
-            let converting = seeking(settings, phones, toward_car, &config.package);
+            let converting = seeking_shared(settings, phones, toward_car, &config.package, watched);
             let supervised = supervise(converting, Policy::default());
             let machine = discoverable(consoled(supervised, shown, port, bonding()), seed);
             // 查找车机所用的各个端口：多播 DNS 所用的数据报、试探邻居所用的字节流、邻居表。
@@ -273,7 +300,7 @@ fn assemble(
             let finding = (reactor.datagrams(), (reactor.streams()?, neighbours));
             // 设备不具备低功耗蓝牙与无线网络的客户端一侧：相应的两处没有端口。
             let car = (sink, (Absent, (Absent, (invites, finding))));
-            let ports = (((phone, car), console), found);
+            let ports = (((phone, (car, viewers)), console), found);
             let told = attend(
                 machine,
                 ports,

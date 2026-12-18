@@ -13,7 +13,7 @@ pub const USAGE: &str = "用法：
   castlink-box-lab play    --car <地址> --clip <文件> --size <宽>x<高> --fps <帧率> --seconds <秒数> \
                      [--package <包名>]
   castlink-box-lab convert --car <地址> --data <目录> --seconds <秒数> [--package <包名>] [--pin <口令>] \
-                     [--announce <本机的地址>]
+                     [--announce <本机的地址>] [--browser <端口>|off]
   castlink-box-lab phone   --box <地址> --clip <文件> --size <宽>x<高> --fps <帧率> --seconds <秒数> \
                      [--pin <口令>]
   castlink-box-lab car     --box <地址> --seconds <秒数> [--announce <本机的地址>]";
@@ -21,6 +21,8 @@ pub const USAGE: &str = "用法：
 pub const PACKAGE: &str = "org.castlink.box";
 /// 未指定时的配对口令。
 pub const PIN: &str = "3939";
+/// 未指定时浏览器接收端监听的端口：联调时默认提供浏览器接收端。
+pub const BROWSER: u16 = 8080;
 
 /// 回放接入、亿连接出：把一段码流投到亿连车机上。
 pub struct Play {
@@ -46,6 +48,8 @@ pub struct Convert {
     pub pin: String,
     /// 给出时，在网络上公布服务，手机据此找到转接盒；取值是转接盒在手机所处网络上的地址。
     pub announce: Option<Ipv4Addr>,
+    /// 浏览器接收端监听的端口；`--browser off` 时不提供。
+    pub browser: Option<u16>,
     /// 运行的时长。
     pub duration: Duration,
 }
@@ -121,6 +125,18 @@ impl Given {
         Ok(self.optional("announce").map(address).transpose()?)
     }
 
+    /// `--browser` 给出的端口：没有该项时为 [`BROWSER`]，取值为 `off` 时没有。
+    fn browser(&mut self) -> Result<Option<u16>, String> {
+        match self.optional("browser").as_deref() {
+            None => Ok(Some(BROWSER)),
+            Some("off") => Ok(None),
+            Some(port) => match port.parse::<u16>() {
+                Ok(port) if port != 0 => Ok(Some(port)),
+                _ => Err("浏览器接收端的端口应当是 1 至 65535 的整数，或 off".to_string()),
+            },
+        }
+    }
+
     fn duration(&mut self) -> Result<Duration, String> {
         let seconds = number(&self.needed("seconds")?, "秒数")?;
         Ok(Duration::from_secs(seconds.into()))
@@ -172,6 +188,7 @@ fn convert(given: &mut Given) -> Result<Role, String> {
         data: given.needed("data")?.into(),
         pin: given.optional("pin").unwrap_or(PIN.to_string()),
         announce: given.announce()?,
+        browser: given.browser()?,
         duration: given.duration()?,
     }))
 }

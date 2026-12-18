@@ -17,6 +17,7 @@
 //! | `announce` | 转接盒在手机所处网络上的地址；给出时在该网络上公布服务 | 不公布 |
 //! | `multicast` | 公布服务与查找车机所用的多播经该本机地址所在的接口收发，通常与 `announce` 相同 | 由操作系统按路由选取接口 |
 //! | `page` | 配置页监听的端口；给出时可以用浏览器打开转接盒的地址，查看它的状态并更改设定 | 不提供配置页 |
+//! | `browser` | 浏览器接收端监听的端口；给出时可以用浏览器打开转接盒的地址加该端口，观看投屏并以触摸或鼠标操作 | 不提供浏览器接收端 |
 
 use std::net::{IpAddr, Ipv4Addr};
 use std::path::PathBuf;
@@ -57,10 +58,12 @@ pub struct Config {
     pub multicast: Option<Ipv4Addr>,
     /// 给出时，在该端口上提供配置页。
     pub page: Option<u16>,
+    /// 给出时，在该端口上提供浏览器接收端。
+    pub browser: Option<u16>,
 }
 
 /// 各项的名称，按说明中的次序。
-const NAMES: [&str; 13] = [
+const NAMES: [&str; 14] = [
     "name",
     "device-id",
     "pin",
@@ -74,6 +77,7 @@ const NAMES: [&str; 13] = [
     "announce",
     "multicast",
     "page",
+    "browser",
 ];
 
 /// 文件中给出的各项取值，次序同 [`NAMES`]。
@@ -163,11 +167,15 @@ impl Config {
             ),
             None => None,
         };
-        let page = match given.take("page").map(|port| port.parse::<u16>()) {
-            Some(Ok(port)) if port != 0 => Some(port),
-            Some(_) => return Err("page 应当是 1 至 65535 的整数".to_string()),
-            None => None,
+        let mut port = |name: &str| match given.take(name).map(|port| port.parse::<u16>()) {
+            Some(Ok(port)) if port != 0 => Ok(Some(port)),
+            Some(_) => Err(format!("{name} 应当是 1 至 65535 的整数")),
+            None => Ok(None),
         };
+        let (page, browser) = (port("page")?, port("browser")?);
+        if page.is_some() && page == browser {
+            return Err("page 与 browser 不能是同一个端口".to_string());
+        }
         Ok(Config {
             name: given.needed("name")?,
             device_id,
@@ -182,6 +190,7 @@ impl Config {
             announce,
             multicast,
             page,
+            browser,
         })
     }
 }

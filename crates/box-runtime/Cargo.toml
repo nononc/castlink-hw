@@ -11,6 +11,7 @@ box-ports.workspace = true
 box-session.workspace = true
 box-supervisor.workspace = true
 box-types.workspace = true
+browser-receiver.workspace = true
 bytes.workspace = true
 link-http.workspace = true
 link-iap2.workspace = true
