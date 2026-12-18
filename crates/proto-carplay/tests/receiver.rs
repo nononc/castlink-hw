@@ -31,7 +31,7 @@ use proto_carplay::pairing::{phone, Identity, Phones};
 use proto_carplay::plist::{self, Value};
 use proto_carplay::receiver::{
     sound_ports, Receiver, Task, CONTROL, EVENTS, MOST_ATTESTING, MOST_UNSENT, MOST_UNVERIFIED,
-    RECORD_LIMIT, RETURN_LIMIT, SCREEN, TIMING,
+    RECORD_LIMIT, RETURN_LIMIT, SCREEN, SCREEN_LIMIT, TIMING,
 };
 use proto_carplay::rtsp::{self, Response, Version};
 use proto_carplay::screen::{self, Writer};
@@ -981,12 +981,16 @@ fn a_changed_plan_hangs_up_on_the_call_and_waits_for_the_phone_to_return() {
     assert_eq!(driven.reported(), []);
     let mut again = Phone::calling(&mut driven);
     assert_eq!(driven.reported(), []);
-    assert_eq!(driven.wakes_in(), None);
+    assert_eq!(
+        driven.wakes_in(),
+        Some(SCREEN_LIMIT),
+        "此后等待的是它打开画面流"
+    );
     let told = plist_of(&again.ask(&mut driven, "GET", "/info", b""));
     assert_eq!(told, capabilities(&plan_of(Codec::H264, SMALLER)));
 
     driven.pass(RETURN_LIMIT);
-    assert_eq!(driven.reported(), [], "手机重新接入之后不再计时");
+    assert_eq!(driven.reported(), [], "手机重新接入之后不再按该时限计时");
     assert_eq!(driven.asked(), []);
     assert_eq!(RETURN_LIMIT, Duration::from_secs(15));
 }
@@ -1018,6 +1022,99 @@ fn a_phone_that_does_not_return_after_a_changed_plan_is_given_up() {
     assert_eq!(driven.reported(), [offer()]);
     back.send(&mut driven, "GET", "/info", b"");
     assert_eq!(back.replies(&mut driven).len(), 0);
+}
+
+#[test]
+fn a_phone_that_never_opens_the_screen_stream_is_given_up() {
+    let (mut driven, mut phone) = Driven::ready();
+    assert_eq!(driven.wakes_in(), Some(SCREEN_LIMIT));
+
+    // 手机建立会话、取得能力表、应答各项请求，只是不打开画面流：时限不因此推迟。
+    phone.open_session(&mut driven, &["viewAreas"]);
+    let events = phone.events(&mut driven);
+    phone.ask(&mut driven, "GET", "/info", b"");
+    assert_eq!(phone.feedback(&mut driven).status, 200);
+    driven.asked();
+    driven.pass(SCREEN_LIMIT - Duration::from_millis(1));
+    assert_eq!(driven.reported(), []);
+
+    driven.pass(Duration::from_millis(1));
+
+    assert_eq!(driven.reported(), [SourceNotice::Ended(EndReason::Timeout)]);
+    assert_eq!(driven.asked(), [close(phone.conn), close(events.conn)]);
+    assert_eq!(driven.wakes_in(), None);
+    assert_eq!(SCREEN_LIMIT, Duration::from_secs(20));
+}
+
+#[test]
+fn once_the_screen_stream_was_opened_the_phone_may_close_it_and_stay() {
+    let (mut driven, mut phone, _events, screen) = showing();
+    assert_eq!(driven.wakes_in(), None, "画面流已经打开：不再计时");
+
+    // 手机关闭画面流而保留呼叫：不重新计时。
+    assert_eq!(phone.tear_down(&mut driven, Some(&[110])).status, 200);
+    assert_eq!(driven.asked(), [close(screen.conn)]);
+    assert_eq!(driven.wakes_in(), None);
+    driven.pass(SCREEN_LIMIT);
+    assert_eq!(driven.reported(), []);
+}
+
+#[test]
+fn the_wait_for_the_screen_stream_runs_from_the_later_of_the_call_and_the_plan() {
+    // 呼叫先于计划：计划下达之前不计时，自计划下达起计时。
+    let mut driven = Driven::new(knowing(&[owner()]));
+    let _phone = Phone::calling(&mut driven);
+    assert_eq!(driven.wakes_in(), None);
+    driven.pass(SCREEN_LIMIT);
+    assert_eq!(driven.reported(), [offer()]);
+    driven.command(SourceRequest::Start(plan()));
+    assert_eq!(driven.wakes_in(), Some(SCREEN_LIMIT));
+
+    // 同一份计划再次下达：不重新计时。
+    driven.pass(Duration::from_secs(5));
+    driven.command(SourceRequest::Start(plan()));
+    assert_eq!(
+        driven.wakes_in(),
+        Some(SCREEN_LIMIT - Duration::from_secs(5))
+    );
+
+    // 手机重新建立呼叫，取代先前的呼叫：自新的呼叫建立起重新计时。
+    let _newer = Phone::calling(&mut driven);
+    assert_eq!(driven.wakes_in(), Some(SCREEN_LIMIT));
+    assert_eq!(driven.reported(), []);
+}
+
+#[test]
+fn the_wait_for_the_screen_stream_ends_with_the_call() {
+    let (mut driven, phone) = Driven::ready();
+
+    driven.hang_up(phone.conn);
+    assert_eq!(
+        driven.reported(),
+        [SourceNotice::Ended(EndReason::PeerClosed)]
+    );
+    assert_eq!(driven.wakes_in(), None);
+
+    // 会话要求停止时同样不再计时。
+    let (mut driven, _phone) = Driven::ready();
+    driven.command(SourceRequest::Stop(EndReason::Requested));
+    assert_eq!(driven.wakes_in(), None);
+    driven.pass(SCREEN_LIMIT);
+    assert_eq!(driven.reported(), []);
+}
+
+#[test]
+fn of_the_waits_for_the_screen_stream_and_the_next_time_question_the_earlier_wakes_the_machine() {
+    let (mut driven, mut phone) = Driven::ready();
+    phone.open_session_timed(&mut driven, PHONE_TIMING);
+    assert_eq!(driven.wakes_in(), Some(timing::INTERVAL));
+
+    // 距时限不足一次询问的间隔时，先到的是时限。
+    driven.pass(SCREEN_LIMIT - Duration::from_millis(400));
+    assert_eq!(driven.wakes_in(), Some(Duration::from_millis(400)));
+    assert_eq!(driven.reported(), []);
+    driven.pass(Duration::from_millis(400));
+    assert_eq!(driven.reported(), [SourceNotice::Ended(EndReason::Timeout)]);
 }
 
 #[test]
@@ -2289,7 +2386,11 @@ fn a_keyframe_request_that_finds_no_room_ends_the_projection() {
 fn the_phone_s_timing_port_is_asked_the_time_at_once_and_then_every_second() {
     let (mut driven, mut phone) = Driven::ready();
     let mut clock = Clock::new(EPOCH, Instant::ORIGIN);
-    assert_eq!(driven.wakes_in(), None);
+    assert_eq!(
+        driven.wakes_in(),
+        Some(SCREEN_LIMIT),
+        "给出时间同步端口之前不询问"
+    );
 
     let reply = phone.open_session_timed(&mut driven, PHONE_TIMING);
     assert_eq!(
@@ -2353,7 +2454,11 @@ fn the_phone_s_answer_sets_the_clock_of_this_call_only() {
 
     // 下一次呼叫的时钟从起点重新计时。
     let mut newer = Phone::calling(&mut driven);
-    assert_eq!(driven.wakes_in(), None, "给出时间同步端口之前不询问");
+    assert_eq!(
+        driven.wakes_in(),
+        Some(SCREEN_LIMIT),
+        "给出时间同步端口之前不询问"
+    );
     newer.open_session_timed(&mut driven, PHONE_TIMING);
     let fresh = Clock::new(EPOCH, Instant::ORIGIN).ask(driven.now);
     assert_eq!(driven.datagrams(), [timed(PHONE_TIMING, &fresh)]);
@@ -2416,9 +2521,12 @@ fn opening_the_session_again_moves_or_stops_the_asking() {
     );
     assert_eq!(driven.wakes_in(), Some(timing::INTERVAL));
 
-    // 不再给出端口：不再询问。
+    // 不再给出端口：不再询问，余下的只有等待画面流的时限。
     phone.open_session(&mut driven, &[]);
-    assert_eq!(driven.wakes_in(), None);
+    assert_eq!(
+        driven.wakes_in(),
+        Some(SCREEN_LIMIT - Duration::from_millis(300))
+    );
     driven.pass(timing::INTERVAL);
     assert_eq!(driven.datagrams(), []);
 }

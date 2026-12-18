@@ -77,7 +77,7 @@ fn link(id: ConnId) -> Link {
 fn calling() -> Receiver {
     let mut receiver = idle();
     assert_eq!(admit(&mut receiver, CONTROL, CALL), None);
-    receiver.promote(CALL, Shared::of([7; 32]));
+    receiver.promote(Instant::ORIGIN, CALL, Shared::of([7; 32]));
     receiver.outputs.clear();
     receiver
 }
@@ -92,6 +92,7 @@ fn projecting() -> Receiver {
         codec: Codec::H264,
         viewing: None,
     });
+    receiver.expecting = None;
     assert_eq!(admit(&mut receiver, EVENTS, EVENT), None);
     assert_eq!(admit(&mut receiver, SCREEN, VIEW), None);
     receiver
@@ -188,6 +189,23 @@ fn a_plan_or_a_wait_that_nothing_accounts_for_does_not_pass() {
             Err(String::from("有呼叫，却仍在等待手机重新接入"))
         );
     }
+}
+
+#[test]
+fn a_wait_for_the_screen_stream_that_nothing_accounts_for_does_not_pass() {
+    let unready = Err(String::from("呼叫与计划并未齐备，却在等待手机打开画面流"));
+    let expect = |receiver: &mut Receiver| receiver.expecting = Some(Instant::ORIGIN);
+
+    assert_eq!(broken(idle(), expect), unready);
+    assert_eq!(broken(calling(), expect), unready);
+    assert_eq!(
+        broken(projecting(), expect),
+        Err(String::from("画面流已经打开，却仍在等待手机打开画面流"))
+    );
+    let mut planned = calling();
+    planned.start(Instant::ORIGIN, &plan(1280));
+    assert_eq!(planned.expecting, Some(Instant::ORIGIN));
+    assert_eq!(planned.check(), Ok(()));
 }
 
 #[test]

@@ -27,6 +27,11 @@
 //! 投屏期间计划变更时，当前呼叫所依据的能力表已经失效：关闭其名下的连接，等待手机重新接入并构成新的呼叫，
 //! 其间不向上层报告；超过 [`RETURN_LIMIT`] 仍未接入时，以对端不再应答结束（[`EndReason::Timeout`]）。
 //!
+//! 呼叫与计划齐备之后，手机应当随即打开画面流。以一部真实的手机联调时见到过另一种情形：手机保持连接、
+//! 应答各项请求，却始终不打开画面流，也不会自行离开；其原因尚未查明。因此自二者齐备起超过 [`SCREEN_LIMIT`]
+//! 画面流仍未打开时，同样以对端不再应答结束，使上层得以重新开始。画面流打开过之后不再计时：
+//! 手机此后可以关闭画面流而保留呼叫。
+//!
 //! 画面：参数集齐备时以及此后每次变化时，向上层报告一次配置。画面自关键帧起向上层交付；参数集单独更换
 //! （未随一帧画面一同到达）之后，同样等待下一个关键帧。等待关键帧期间收到无法解码的画面时，向手机请求关键帧。
 //!
@@ -163,6 +168,8 @@ pub const MOST_ATTESTING: usize = 4;
 pub const RETURN_LIMIT: Duration = Duration::from_secs(15);
 /// 画面流中的一条记录自开始到达至到齐的最长时间。手机的一条记录是一次写入，应当随即到齐。
 pub const RECORD_LIMIT: Duration = Duration::from_secs(5);
+/// 呼叫与计划齐备之后，等待手机打开画面流的最长时间。手机通常在一两秒之内打开。
+pub const SCREEN_LIMIT: Duration = Duration::from_secs(20);
 
 /// 配对记录边界：已配对的手机有变化时，上层把整份记录交给下层保存。没有报告，没有通道。
 pub enum Records {}
@@ -267,6 +274,8 @@ pub struct Receiver {
     profile: Option<Profile>,
     /// 计划变更、当前呼叫被关闭的时刻：自该时刻起等待手机重新接入。
     returning: Option<Instant>,
+    /// 当前呼叫与计划齐备的时刻：自该时刻起等待手机打开画面流。该呼叫已经打开过画面流时没有。
+    expecting: Option<Instant>,
     /// 车机的界面当前处于夜间模式。
     night: bool,
     hold: Hold,
@@ -293,6 +302,7 @@ impl Receiver {
             outputs: VecDeque::new(),
             profile: None,
             returning: None,
+            expecting: None,
             night: false,
             hold: Hold::Not,
             desk: Desk::default(),
@@ -371,6 +381,7 @@ impl Receiver {
     fn hang_up(&mut self) {
         let left = self.desk.leave();
         self.hold = self.hold.hung_up();
+        self.expecting = None;
         self.settle(left);
     }
 
@@ -415,6 +426,8 @@ impl Receiver {
             self.returning.get_or_insert(now);
             return;
         }
+        // 第一份计划：此刻不在等待手机重新接入，因而有呼叫。
+        self.expecting = Some(now);
         let call = self.desk.call.as_mut();
         let held = call.and_then(|call| Some((call.control, call.held.take()?)));
         if let Some((conn, asked)) = held {
@@ -423,12 +436,12 @@ impl Receiver {
         }
     }
 
-    /// 到达唤醒时刻的处理：等待手机重新接入超过时限时，以对端不再应答结束；需要再次向手机请求关键帧时，发出请求。
+    /// 到达唤醒时刻的处理：等待手机重新接入、或等待手机打开画面流超过时限时，以对端不再应答结束；
+    /// 需要再次向手机请求关键帧时，发出请求。
     fn advance(&mut self, now: Instant) {
-        if self
-            .returning
-            .is_some_and(|since| now >= since + RETURN_LIMIT)
-        {
+        let returning = self.returning.map(|since| since + RETURN_LIMIT);
+        let expecting = self.expecting.map(|since| since + SCREEN_LIMIT);
+        if returning.or(expecting).is_some_and(|by| now >= by) {
             return self.end(EndReason::Timeout);
         }
         let call = self.desk.call.as_mut();
@@ -566,7 +579,7 @@ impl Receiver {
                 }
                 Event::Verified(verified) => {
                     self.record(|phones| phones.seen(&verified.phone));
-                    self.promote(conn, verified.shared);
+                    self.promote(now, conn, verified.shared);
                 }
                 Event::Attest(challenge) => self.attest(now, conn, &challenge),
                 Event::Asked(asked) => self.asked(now, conn, asked),
@@ -655,7 +668,7 @@ impl Receiver {
     /// 该控制连接通过验证，构成当前呼叫。先前的呼叫被取代，其名下的连接全部关闭；
     /// 先前没有呼叫、也不在等待手机重新接入时，向上层报告能力。
     /// 该连接早于当前呼叫的控制连接建立时，不能取代当前呼叫，予以关闭。
-    fn promote(&mut self, conn: ConnId, shared: Shared) {
+    fn promote(&mut self, now: Instant, conn: ConnId, shared: Shared) {
         let arrival = |conn| self.desk.links.iter().position(|link| link.id == conn);
         let current = self.desk.call.as_ref().map(|call| call.control);
         if current.is_some_and(|current| arrival(conn) < arrival(current)) {
@@ -667,6 +680,7 @@ impl Receiver {
         let expected = current.is_some() || self.returning.take().is_some();
         self.hang_up();
         self.desk.call = Some(Call::new(conn, phone, shared, self.settings.epoch));
+        self.expecting = self.profile.is_some().then_some(now);
         if !expected {
             self.offer();
         }
@@ -714,6 +728,9 @@ impl Receiver {
             }
             _ => None,
         };
+        if call.screen.is_some() {
+            self.expecting = None;
+        }
         call.tell_microphone(&mut aftermath);
         self.settle(aftermath);
         answer
@@ -796,8 +813,9 @@ impl Machine for Receiver {
 
     fn next_wake(&self) -> Option<Instant> {
         let returning = self.returning.map(|since| since + RETURN_LIMIT);
-        let call = self.desk.call.as_ref();
-        returning.or_else(|| call?.next_wake())
+        let expecting = self.expecting.map(|since| since + SCREEN_LIMIT);
+        let call = self.desk.call.as_ref().and_then(Call::next_wake);
+        [returning, expecting, call].into_iter().flatten().min()
     }
 
     fn check(&self) -> Result<(), String> {
@@ -818,6 +836,12 @@ impl Machine for Receiver {
             }
             (Some(call), Some(_), _) if call.held.is_some() => "计划已经下达，却仍有请求在等待计划",
             (Some(call), None, _) if call.screen.is_some() => "没有计划，却打开了画面流",
+            (None, _, _) | (_, None, _) if self.expecting.is_some() => {
+                "呼叫与计划并未齐备，却在等待手机打开画面流"
+            }
+            (Some(call), _, _) if call.screen.is_some() && self.expecting.is_some() => {
+                "画面流已经打开，却仍在等待手机打开画面流"
+            }
             (Some(call), _, _)
                 if call.events.is_some() && (call.lifted.is_some() || call.keyframe_owed) =>
             {
