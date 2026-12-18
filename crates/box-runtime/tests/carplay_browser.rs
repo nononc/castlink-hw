@@ -7,13 +7,14 @@ use std::net::{IpAddr, SocketAddr};
 use std::time::Duration;
 
 use box_conformance::model::peer::{CarCommand, PhoneEvent};
+use box_conformance::model::status::EndReason;
 use box_conformance::model::video::Size;
 use box_conformance::suite;
 use box_runtime::browser::Settings;
 use box_runtime::carplay_easyconn::{inviting_shared, InvitingShared};
 use box_runtime::presenter::Presenter;
 use box_runtime::replay::Clip;
-use box_runtime::session::{Command, Event};
+use box_runtime::session::{Command, Event, Origin, Side};
 use box_sim::{Full, Node, Shelf, Signer, Sim};
 use box_types::stream::Streams;
 use box_types::{Beside, Both, Passthrough, Stack};
@@ -300,12 +301,17 @@ fn when_the_browser_leaves_the_projection_ends_and_starts_again_when_it_returns(
     scene.sim.run_for(Duration::from_secs(3));
     assert_eq!(started(&scene.session()), 1);
 
-    // 页面关闭：经过一段时间，投屏以接收端的对端离开而结束；此后不占用任何连接。
+    // 页面关闭：经过一段时间，投屏以接收端的对端要求停止而结束，监督器不把它计为失败；此后不占用任何连接。
     scene.sim.command(viewer, viewer::Command::Close);
     scene.sim.run_for(Duration::from_secs(7));
     let events = scene.session();
     let ended = |event: &&Event| matches!(event, Event::Ended { .. });
-    assert_eq!(events.iter().filter(ended).count(), 1, "{events:?}");
+    let ended: Vec<&Event> = events.iter().filter(ended).collect();
+    let by_the_viewer = Event::Ended {
+        reason: EndReason::Requested,
+        origin: Origin::Side(Side::Sink),
+    };
+    assert_eq!(ended, [&by_the_viewer], "{events:?}");
     assert_eq!(scene.connections(), 0);
 
     // 再次打开：手机重新接入之后投屏重新开始，画面自关键帧起。

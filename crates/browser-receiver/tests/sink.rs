@@ -1040,6 +1040,50 @@ fn a_viewer_that_cannot_keep_up_is_skipped_until_it_has_caught_up() {
 }
 
 #[test]
+fn a_viewer_that_does_not_read_gets_no_answers_so_what_is_queued_for_it_stays_bounded() {
+    let (mut driven, mut slow) = showing("webcodecs");
+    driven.frame(true);
+    let large = Bytes::from([DELTA, &vec![0x55; MOST_UNSENT]].concat());
+    driven.content(Content::Video(VideoFrame {
+        data: large,
+        keyframe: false,
+        received: driven.now,
+    }));
+
+    // 它不取走数据，却不断探询：均不应答。
+    for _ in 0..50 {
+        slow.say(&mut driven, &json!({"type": "ping", "t0": 1}));
+        driven.send(slow.conn, &masked(Opcode::Ping, b"abc", [9; 4]));
+    }
+    assert_eq!(slow.media(&mut driven).len(), 2, "只有此前的两帧画面");
+    assert_eq!(driven.asked(), [], "它没有因此被关闭");
+
+    // 积压的数据取走之后，探询重新得到应答。
+    slow.say(&mut driven, &json!({"type": "ping", "t0": 2}));
+    driven.send(slow.conn, &masked(Opcode::Ping, b"abc", [9; 4]));
+    assert_eq!(slow.messages(&mut driven).len(), 2);
+}
+
+#[test]
+fn a_viewer_told_to_go_gets_no_answers() {
+    let (mut driven, mut watcher) = showing("webcodecs");
+    driven.command(SinkRequest::Stop(EndReason::PeerClosed));
+
+    watcher.say(&mut driven, &json!({"type": "ping", "t0": 1}));
+    driven.send(watcher.conn, &masked(Opcode::Ping, b"abc", [9; 4]));
+
+    // 告知结束与关闭之后再无内容。
+    let end = json!({"type": "end", "code": "not-started"}).to_string();
+    let expected = [
+        &websocket::header(Opcode::Text, end.len())[..],
+        end.as_bytes(),
+        &[0x88, 0x00],
+    ]
+    .concat();
+    assert_eq!(driven.sent(watcher.conn), expected);
+}
+
+#[test]
 fn data_exactly_at_the_limit_is_not_yet_too_much() {
     let (mut driven, mut watcher) = showing("webcodecs");
     driven.frame(true);
@@ -1449,10 +1493,7 @@ fn the_end_is_reported_some_time_after_the_last_viewer_left() {
     assert_eq!(driven.reported(), []);
     driven.pass(Duration::from_millis(1));
 
-    assert_eq!(
-        driven.reported(),
-        [SinkNotice::Ended(EndReason::PeerClosed)]
-    );
+    assert_eq!(driven.reported(), [SinkNotice::Ended(EndReason::Requested)]);
     assert_eq!(driven.wakes_in(), None);
     assert_eq!(LINGER, Duration::from_secs(5));
 
@@ -1509,10 +1550,7 @@ fn an_unready_viewer_leaving_during_the_wait_does_not_prolong_it() {
 
     assert_eq!(driven.wakes_in(), Some(LINGER - Duration::from_secs(3)));
     driven.pass(LINGER - Duration::from_secs(3));
-    assert_eq!(
-        driven.reported(),
-        [SinkNotice::Ended(EndReason::PeerClosed)]
-    );
+    assert_eq!(driven.reported(), [SinkNotice::Ended(EndReason::Requested)]);
 }
 
 #[test]

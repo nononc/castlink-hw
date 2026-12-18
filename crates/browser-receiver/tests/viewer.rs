@@ -291,7 +291,7 @@ fn a_viewer_that_closes_is_gone_and_the_box_reports_the_end_after_a_while() {
     assert_eq!(scene.sim.take_events(scene.viewer), [Event::Gone]);
     assert_eq!(
         scene.sim.take_events(scene.boxed),
-        [SinkNotice::Ended(EndReason::PeerClosed)]
+        [SinkNotice::Ended(EndReason::Requested)]
     );
     assert_eq!(scene.sim.machine(scene.boxed).connections(), 0);
 }

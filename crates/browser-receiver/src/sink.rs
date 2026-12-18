@@ -28,10 +28,13 @@
 //! - 声音逐段发给各个观众。接收端没有麦克风。
 //! - 观众的触控按画面内的比例交给上层；各个观众的触点合用一组编号。观众离开时，它尚未抬起的触点被取消。
 //!
-//! 观众的页面每秒发来一条消息；超过 [`SILENCE`] 没有任何消息的观众被关闭。
+//! 观众的页面每秒发来一条消息；超过 [`SILENCE`] 没有任何消息的观众被关闭。观众的探询（页面的 `ping`
+//! 与协议中的 Ping）只在它待发送的数据没有超过 [`MOST_UNSENT`]、且没有被告知结束时应答：探询由对端发起，
+//! 不取走数据的对端因此无法使待发送的数据不断增长。
 //!
-//! 最后一个观众离开之后经过 [`LINGER`] 仍没有观众时，向上层报告结束（[`EndReason::PeerClosed`]）：
-//! 页面重新载入、网络短暂中断时观众随即返回，不必为此结束投屏。会话要求停止时，告知各个观众本次投屏
+//! 最后一个观众离开之后经过 [`LINGER`] 仍没有观众时，向上层报告结束：页面重新载入、网络短暂中断时观众
+//! 随即返回，不必为此结束投屏。结束的原因是对端要求停止（[`EndReason::Requested`]）：关闭页面是使用者的
+//! 意愿，上层不把它计为失败，观众再来时投屏随即开始。会话要求停止时，告知各个观众本次投屏
 //! 已经结束并关闭它们的连接，不报告结束；页面随后自行重新连接，届时再次报告能力。
 //!
 //! 参照 CastLink 的 `Sources/Sinks/BrowserReceiver` 写成，见仓库根目录的 `THIRD_PARTY_NOTICES.md`。
@@ -278,6 +281,11 @@ impl Conn {
     /// 待发送的数据过多：不再向它追加画面与声音。
     fn behind(&self) -> bool {
         self.unsent.bytes() > MOST_UNSENT
+    }
+
+    /// 可以应答该观众的探询：待发送的数据没有过多，它也没有被告知结束。
+    fn answerable(&self) -> bool {
+        !self.behind() && self.viewer().is_some_and(|viewer| !viewer.closing)
     }
 
     /// 追加一条文本消息。
@@ -577,7 +585,8 @@ impl Browser {
         match wire::inbound(text) {
             Some(Inbound::Ready { decoder, view }) => self.ready(conn, decoder, view),
             Some(Inbound::Ping { asked }) => {
-                if let Some(visit) = self.conns.get_mut(&conn) {
+                let visit = self.conns.get_mut(&conn);
+                if let Some(visit) = visit.filter(|visit| visit.answerable()) {
                     visit.say(wire::pong(asked, micros(now)));
                 }
             }
@@ -607,12 +616,13 @@ impl Browser {
                     visit.until = now + SILENCE;
                     match message {
                         Message::Text(text) => self.told(now, conn, &text),
-                        Message::Ping(body) => {
+                        Message::Ping(body) if visit.answerable() => {
                             visit
                                 .unsent
                                 .push(websocket::header(Opcode::Pong, body.len()));
                             visit.unsent.push(body);
                         }
+                        Message::Ping(_) => {}
                         Message::Pong(_) => {}
                         Message::Binary(_) | Message::Close => return self.drop_conn(now, conn),
                     }
@@ -857,7 +867,7 @@ impl Browser {
             self.leaving_at = None;
             self.offered = false;
             self.forget();
-            self.report(SinkNotice::Ended(EndReason::PeerClosed));
+            self.report(SinkNotice::Ended(EndReason::Requested));
         }
     }
 }
