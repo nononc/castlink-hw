@@ -259,6 +259,10 @@
 其间邀请的状态机仍认为对端在场，不发出邀请；对端在此期间自行接入时不受影响。朝车机的一侧把该时长设定为
 `box_runtime::easyconn::STAY_AWAY`；重新上电之后不再保留。
 
+手机接入又随即离开时，立即再次邀请会使同样的过程周而复始。配件通道上配件一侧的状态机因此在手机离开之后
+经过一段时间才再次邀请（`link_iap2::session::INVITE_AFTER_LEAVING`）：手机每次接入不足
+`link_iap2::session::STAYED` 即离开的，等待的时间逐次加长；接入满该时长之后离开的，从最短的一档算起。
+
 两侧各自组装，再经 `box_session::assemble` 接在一起。朝车机的一侧见 `box_runtime::easyconn`，朝手机的一侧见
 `box_runtime::carplay`。无线 CarPlay 的一侧由 `box_runtime::carplay::invited` 组装：CarPlay 扮演车机的状态机与
 配件通道上配件一侧的状态机并排，其上是 `Usher`；下方在朝手机的字节流、数据报与配对记录的存放处之后，

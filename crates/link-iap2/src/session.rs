@@ -9,7 +9,8 @@
 //! 3. 手机请求证书并给出挑战；证书与签名经配件身份边界取得。手机宣布认证通过。
 //! 4. 手机要求配件提供识别信息；配件发送识别报文；手机接受。
 //! 5. 手机告知无线 CarPlay 可用。此时若已得到邀请的内容（[`Command::Invite`]），即请求手机发起；
-//!    手机接入之前，每隔 [`INVITE_AGAIN`] 重新请求。
+//!    手机接入之前，每隔 [`INVITE_AGAIN`] 重新请求。手机接入之后又离开时，隔 [`INVITE_AFTER_LEAVING`] 才再次请求：
+//!    手机接连几次接入之后随即离开时，这段间隔逐次加长，请求因此不会接连不断。
 //!
 //! 任何一步不符合协议时，该连接到此结束（[`Event::Ended`]）并被关闭；状态机继续等待下一条连接。
 
@@ -41,6 +42,18 @@ pub const INVITE_AGAIN: [Duration; 3] = [
     Duration::from_secs(6),
     Duration::from_secs(9),
 ];
+/// 手机接入之后又离开时，到再次请求它发起的间隔。接连几次停留不足 [`STAYED`] 时依次取其后的一项，
+/// 直至最后一项。
+pub const INVITE_AFTER_LEAVING: [Duration; 6] = [
+    Duration::from_secs(1),
+    Duration::from_secs(2),
+    Duration::from_secs(4),
+    Duration::from_secs(8),
+    Duration::from_secs(16),
+    Duration::from_secs(30),
+];
+/// 手机接入之后的停留不短于该时长时，其后离开的间隔重新自第一项取起。
+pub const STAYED: Duration = Duration::from_secs(10);
 /// 配件一侧的序号的起始值。
 pub const FIRST_SEQUENCE: u8 = 0x10;
 /// 手机的 SYN 中，它指定的控制会话号在载荷中的位置。
@@ -224,6 +237,10 @@ pub struct Accessory {
     invitation: Option<Invitation>,
     /// 手机已接入。
     joined: bool,
+    /// 手机此次接入的时刻。
+    joined_at: Option<Instant>,
+    /// 手机接连接入而停留不足的次数。
+    brief: usize,
     /// 下一次重新请求的时刻。
     again: VecDeque<Instant>,
 }
@@ -241,6 +258,8 @@ impl Accessory {
             awaiting: VecDeque::new(),
             invitation: None,
             joined: false,
+            joined_at: None,
+            brief: 0,
             again: VecDeque::new(),
         }
     }
@@ -300,6 +319,25 @@ impl Accessory {
             if fresh {
                 self.again = INVITE_AGAIN.iter().map(|delay| now + *delay).collect();
             }
+        }
+    }
+
+    /// 手机已离开：隔一段时间再次请求它发起，此后仍未接入时同样每隔 [`INVITE_AGAIN`] 重新请求。
+    /// 这段时间随接连的短暂停留逐次加长。
+    fn left(&mut self, now: Instant) {
+        self.joined = false;
+        let joined = self.joined_at.take();
+        if joined.is_some_and(|since| now >= since + STAYED) {
+            self.brief = 0;
+        }
+        let waits = INVITE_AFTER_LEAVING;
+        let wait = waits.get(self.brief).or(waits.last()).copied();
+        self.brief = self.brief.saturating_add(1);
+        let ready = self.link.as_ref().is_some_and(|link| link.available);
+        if let (Some(wait), true) = (wait, ready && self.invitation.is_some()) {
+            let first = now + wait;
+            let later = INVITE_AGAIN.iter().map(|delay| first + *delay);
+            self.again = core::iter::once(first).chain(later).collect();
         }
     }
 
@@ -459,12 +497,10 @@ impl Machine for Accessory {
             }
             Input::Above(Command::Joined) => {
                 self.joined = true;
+                self.joined_at = Some(now);
                 self.again.clear();
             }
-            Input::Above(Command::Left) => {
-                self.joined = false;
-                self.invite(now, true);
-            }
+            Input::Above(Command::Left) => self.left(now),
             Input::Tick => self.tick(now),
         }
     }

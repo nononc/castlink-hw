@@ -8,7 +8,10 @@ use box_types::stream::Streams;
 use box_types::{Beside, Passthrough, Stack};
 use link_iap2::accessory::Wifi;
 use link_iap2::phone::{self, Invited, Manner, Phone};
-use link_iap2::session::{Accessory, Command, Event, Invitation, Reason, Settings, INVITE_AGAIN};
+use link_iap2::session::{
+    Accessory, Command, Event, Invitation, Reason, Settings, INVITE_AFTER_LEAVING, INVITE_AGAIN,
+    STAYED,
+};
 
 const PORT: u16 = 3000;
 const SETTLE: Duration = Duration::from_millis(900);
@@ -162,11 +165,132 @@ fn once_the_phone_has_joined_it_is_not_invited_again_until_it_leaves() {
         [Event::Invited, Event::Available]
     );
 
+    // 停留了一段时间之后离开：隔第一项间隔再次请求，此后按原有的间隔重新请求。
     scene.sim.command(scene.accessory, Command::Left);
-    scene.sim.run_for(SETTLE);
-
+    let left = scene.sim.now();
+    let first = INVITE_AFTER_LEAVING[0];
+    scene
+        .sim
+        .run_until(left + (first - Duration::from_millis(1)));
+    assert_eq!(scene.sim.take_events(scene.accessory), []);
+    scene.sim.run_until(left + first);
     assert_eq!(scene.sim.take_events(scene.accessory), [Event::Invited]);
-    assert_eq!(scene.sim.census().armed_wakes, 1);
+    for delay in INVITE_AGAIN {
+        scene
+            .sim
+            .run_until(left + first + (delay - Duration::from_millis(1)));
+        assert_eq!(scene.sim.take_events(scene.accessory), []);
+        scene.sim.run_until(left + first + delay);
+        assert_eq!(scene.sim.take_events(scene.accessory), [Event::Invited]);
+    }
+    scene.sim.run_for(Duration::from_secs(60));
+    assert_eq!(scene.sim.take_events(scene.accessory), []);
+    assert_eq!(scene.sim.census().armed_wakes, 0);
+}
+
+/// 手机接入之后停留 `stay` 即离开；给出自离开到下一次请求的时长。
+fn invited_again_after(scene: &mut Scene, stay: Duration) -> Duration {
+    scene.sim.command(scene.accessory, Command::Joined);
+    scene.sim.run_for(stay);
+    scene.sim.take_events(scene.accessory);
+    scene.sim.command(scene.accessory, Command::Left);
+    let left = scene.sim.now();
+    for _ in 0..40_000 {
+        scene.sim.run_for(Duration::from_millis(1));
+        if scene.sim.take_events(scene.accessory) == [Event::Invited] {
+            return scene.sim.now().saturating_duration_since(left);
+        }
+    }
+    panic!("手机离开之后应当再次请求");
+}
+
+#[test]
+fn a_phone_that_keeps_joining_and_leaving_at_once_is_invited_at_longer_and_longer_intervals() {
+    let mut scene = available(Sim::new(1));
+    scene
+        .sim
+        .command(scene.accessory, Command::Invite(invitation()));
+    scene.sim.run_for(SETTLE);
+    scene.sim.take_events(scene.accessory);
+
+    let brief = Duration::from_millis(20);
+    for wait in INVITE_AFTER_LEAVING {
+        assert_eq!(invited_again_after(&mut scene, brief), wait);
+    }
+    // 到最后一项为止，不再加长。
+    let longest = INVITE_AFTER_LEAVING[INVITE_AFTER_LEAVING.len() - 1];
+    assert_eq!(invited_again_after(&mut scene, brief), longest);
+
+    // 停留得够久之后离开：从头取起；差一毫秒时不视为停留。
+    assert_eq!(
+        invited_again_after(&mut scene, STAYED),
+        INVITE_AFTER_LEAVING[0]
+    );
+    assert_eq!(
+        invited_again_after(&mut scene, brief),
+        INVITE_AFTER_LEAVING[1]
+    );
+    let almost = STAYED - Duration::from_millis(1);
+    assert_eq!(
+        invited_again_after(&mut scene, almost),
+        INVITE_AFTER_LEAVING[2]
+    );
+    let seconds = [1, 2, 4, 8, 16, 30].map(Duration::from_secs);
+    assert_eq!(INVITE_AFTER_LEAVING, seconds);
+    assert_eq!(STAYED, Duration::from_secs(10));
+}
+
+#[test]
+fn a_stay_counts_once_however_often_the_phone_is_said_to_have_left() {
+    let mut scene = available(Sim::new(1));
+    scene
+        .sim
+        .command(scene.accessory, Command::Invite(invitation()));
+    scene.sim.run_for(SETTLE);
+    scene.sim.take_events(scene.accessory);
+    assert_eq!(
+        invited_again_after(&mut scene, STAYED),
+        INVITE_AFTER_LEAVING[0]
+    );
+
+    // 没有再次接入就又被告知离开：此前的停留不再计入，间隔继续加长。
+    scene.sim.command(scene.accessory, Command::Left);
+    let left = scene.sim.now();
+    let second = INVITE_AFTER_LEAVING[1];
+    scene
+        .sim
+        .run_until(left + (second - Duration::from_millis(1)));
+    assert_eq!(scene.sim.take_events(scene.accessory), []);
+    scene.sim.run_until(left + second);
+    assert_eq!(scene.sim.take_events(scene.accessory), [Event::Invited]);
+}
+
+#[test]
+fn a_phone_that_leaves_while_the_link_is_down_is_invited_when_it_is_ready_again() {
+    let mut scene = available(Sim::new(1));
+    scene
+        .sim
+        .command(scene.accessory, Command::Invite(invitation()));
+    scene.sim.command(scene.accessory, Command::Joined);
+    scene.sim.run_for(SETTLE);
+    scene.sim.take_events(scene.accessory);
+
+    // 没有邀请的内容、或手机尚未告知可用时离开：不安排再次请求。
+    let mut bare = available(Sim::new(1));
+    bare.sim.command(bare.accessory, Command::Joined);
+    bare.sim.command(bare.accessory, Command::Left);
+    bare.sim.run_for(Duration::from_millis(1));
+    assert_eq!(bare.sim.census().armed_wakes, 0);
+    bare.sim.run_for(Duration::from_secs(60));
+    assert_eq!(bare.sim.take_events(bare.accessory), []);
+    assert_eq!(bare.sim.census().armed_wakes, 0);
+
+    // 离开之后、再次请求之前又接入：不再请求。
+    scene.sim.command(scene.accessory, Command::Left);
+    scene.sim.command(scene.accessory, Command::Joined);
+    scene.sim.run_for(Duration::from_secs(60));
+    assert_eq!(scene.sim.take_events(scene.accessory), []);
+    assert_eq!(scene.sim.census().armed_wakes, 0);
 }
 
 #[test]
