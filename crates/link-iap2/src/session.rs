@@ -13,6 +13,8 @@
 //!    手机接连几次接入之后随即离开时，这段间隔逐次加长，请求因此不会接连不断。
 //!
 //! 任何一步不符合协议时，该连接到此结束（[`Event::Ended`]）并被关闭；状态机继续等待下一条连接。
+//! 连接建立之后 [`SETUP_LIMIT`] 之内认证与识别没有完成时同样如此：手机保持连接而不再应答时，
+//! 配件不会一直等待这条连接。此后的各步没有时限：手机在用户同意之前可以不告知无线 CarPlay 可用。
 
 use alloc::collections::VecDeque;
 use alloc::string::String;
@@ -36,6 +38,8 @@ use crate::packet::{encode, Decoder, Event as Decoded, Header, ACK, EAK, PRESENC
 
 /// 发出在线标记之后间隔该时长发出 SYN。
 pub const SYN_DELAY: Duration = Duration::from_millis(100);
+/// 连接建立之后，建链、认证与识别在该时长之内没有完成时，该连接到此结束。手机通常在一两秒之内完成。
+pub const SETUP_LIMIT: Duration = Duration::from_secs(30);
 /// 请求手机发起之后，手机迟迟未接入时，每隔该时长重新请求一次。
 pub const INVITE_AGAIN: [Duration; 3] = [
     Duration::from_secs(3),
@@ -125,6 +129,8 @@ pub enum Reason {
     OutOfOrder,
     /// 无法取得证书或签名，或其长度超出一个包所能容纳的范围。
     IdentityUnavailable,
+    /// 手机在时限之内没有完成建链、认证与识别。
+    Stalled,
 }
 
 /// 在配件身份的边界上提出、尚未得到答复的要求。
@@ -152,12 +158,21 @@ struct Link {
     available: bool,
     /// 到达该时刻时发出 SYN。
     syn_due: Option<Instant>,
+    /// 到达该时刻时认证与识别仍未完成的，该连接到此结束。二者均已完成之后没有。
+    setup_due: Option<Instant>,
     /// 最近发出的一次邀请所在的包的序号。手机确认收到之后没有。
     invited: Option<u8>,
     outbox: Segments,
 }
 
 impl Link {
+    /// 认证与识别均已完成时，不再计时。
+    fn progressed(&mut self) {
+        if self.authenticated && self.identified {
+            self.setup_due = None;
+        }
+    }
+
     fn new(conn: ConnId, now: Instant) -> Self {
         let mut outbox = Segments::new();
         outbox.push(Bytes::from_static(&PRESENCE));
@@ -173,6 +188,7 @@ impl Link {
             identified: false,
             available: false,
             syn_due: Some(now + SYN_DELAY),
+            setup_due: Some(now + SETUP_LIMIT),
             invited: None,
             outbox,
         }
@@ -430,6 +446,7 @@ impl Accessory {
             AUTHENTICATION_FAILED => self.end(Reason::AuthenticationRejected),
             AUTHENTICATION_SUCCEEDED => {
                 link.authenticated = true;
+                link.progressed();
                 self.report(Event::Authenticated);
             }
             START_IDENTIFICATION => match identification(&self.settings.name, self.settings.id) {
@@ -438,6 +455,7 @@ impl Accessory {
             },
             IDENTIFICATION_ACCEPTED => {
                 link.identified = true;
+                link.progressed();
                 self.report(Event::Identified);
             }
             IDENTIFICATION_REJECTED => self.end(Reason::IdentificationRejected),
@@ -472,6 +490,10 @@ impl Accessory {
     }
 
     fn tick(&mut self, now: Instant) {
+        let setup = self.link.as_ref().and_then(|link| link.setup_due);
+        if setup.is_some_and(|due| now >= due) {
+            return self.end(Reason::Stalled);
+        }
         if let Some(link) = &mut self.link {
             if link.syn_due.is_some_and(|due| now >= due) {
                 link.syn_due = None;
@@ -543,11 +565,9 @@ impl Machine for Accessory {
 
     fn next_wake(&self) -> Option<Instant> {
         let syn = self.link.as_ref().and_then(|link| link.syn_due);
+        let setup = self.link.as_ref().and_then(|link| link.setup_due);
         let again = self.again.front().copied();
-        match (syn, again) {
-            (Some(syn), Some(again)) => Some(syn.min(again)),
-            (syn, again) => syn.or(again),
-        }
+        [syn, setup, again].into_iter().flatten().min()
     }
 
     /// 没有连接时不会安排重新请求的时刻；一条连接上，认证、识别、可用各步都发生在链路建立之后，
@@ -567,6 +587,9 @@ impl Machine for Accessory {
             return Err(String::from(
                 "认证与识别尚未完成，却记录了无线 CarPlay 可用",
             ));
+        }
+        if link.setup_due.is_none() != (link.authenticated && link.identified) {
+            return Err(String::from("认证与识别的时限与二者是否均已完成不相符"));
         }
         Ok(())
     }
@@ -602,6 +625,7 @@ mod tests {
             link.session = Some(4);
             link.authenticated = true;
             link.identified = true;
+            link.progressed();
             link.available = true;
         });
 
@@ -651,6 +675,23 @@ mod tests {
             assert_eq!(
                 with_link(change).check(),
                 Err(String::from("链路尚未建立，却已进行到其后的步骤"))
+            );
+        }
+    }
+
+    #[test]
+    fn a_limit_that_does_not_match_the_steps_completed_does_not_pass() {
+        let unlimited = with_link(|link| link.setup_due = None);
+        let still_limited = with_link(|link| {
+            link.session = Some(4);
+            link.authenticated = true;
+            link.identified = true;
+        });
+
+        for broken in [unlimited, still_limited] {
+            assert_eq!(
+                broken.check(),
+                Err(String::from("认证与识别的时限与二者是否均已完成不相符"))
             );
         }
     }

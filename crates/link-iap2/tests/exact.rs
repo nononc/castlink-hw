@@ -18,7 +18,9 @@ use link_iap2::accessory::{
 };
 use link_iap2::control::{Message, Param};
 use link_iap2::packet::{encode, Header, ACK, SYN};
-use link_iap2::session::{Accessory, Command, Event, Invitation, Reason, Settings, SYN_DELAY};
+use link_iap2::session::{
+    Accessory, Command, Event, Invitation, Reason, Settings, SETUP_LIMIT, SYN_DELAY,
+};
 
 const PORT: u16 = 3000;
 const CONN: ConnId = ConnId(5);
@@ -197,7 +199,11 @@ fn the_first_bytes_on_a_new_connection_are_the_reference_bytes() {
         driven.sent(),
         hex("ff5a001780100000000105080007d000fa030301000119")
     );
-    assert_eq!(driven.accessory.next_wake(), None);
+    assert_eq!(
+        driven.accessory.next_wake(),
+        Some(Instant::ORIGIN + SETUP_LIMIT),
+        "此后等待的是认证与识别完成"
+    );
 
     // 手机的 SYN：配件的确认中序号仍为 0x10，确认号是它的序号，会话 0，没有载荷。
     assert_eq!(driven.receive(&phone_syn()), [event(Event::Linked)]);
@@ -700,4 +706,85 @@ fn whatever_a_phone_does_in_whatever_order_the_accessory_holds_together() {
             }
         }
     }
+}
+
+/// 手机接入，配件发出了 SYN，手机尚未应答。
+fn syn_sent() -> Driven {
+    let mut driven = Driven::new();
+    driven.feed(Input::Below(Either::Left(accepted(PORT, CONN))));
+    driven.now = driven.now + SYN_DELAY;
+    driven.feed(Input::Tick);
+    driven.sent();
+    driven
+}
+
+/// 链路已建立，手机只发来 `id` 一条消息。
+fn linked_then(id: u16) -> Driven {
+    let mut driven = Driven::linked();
+    driven.receive(&from_phone(0x2B, &message(id, vec![])));
+    driven
+}
+
+#[test]
+fn a_phone_that_stalls_before_authentication_and_identification_are_done_is_let_go() {
+    let stalled: [fn() -> Driven; 4] = [
+        syn_sent,
+        Driven::linked,
+        || linked_then(AUTHENTICATION_SUCCEEDED),
+        || linked_then(IDENTIFICATION_ACCEPTED),
+    ];
+    for (step, stalled) in stalled.into_iter().enumerate() {
+        let mut driven = stalled();
+        let due = Instant::ORIGIN + SETUP_LIMIT;
+        assert_eq!(driven.accessory.next_wake(), Some(due), "第 {step} 种");
+
+        driven.now = Instant::ORIGIN + (SETUP_LIMIT - Duration::from_millis(1));
+        assert!(driven.feed(Input::Tick).is_empty(), "第 {step} 种");
+
+        driven.now = due;
+        assert_eq!(
+            driven.feed(Input::Tick),
+            ended(Reason::Stalled),
+            "第 {step} 种"
+        );
+        assert_eq!(driven.accessory.next_wake(), None, "第 {step} 种");
+    }
+    assert_eq!(SETUP_LIMIT, Duration::from_secs(30));
+}
+
+#[test]
+fn once_authenticated_and_identified_a_connection_is_no_longer_timed() {
+    let in_order = Driven::identified();
+    // 识别先于认证完成时同样如此。
+    let mut reversed = linked_then(IDENTIFICATION_ACCEPTED);
+    reversed.receive(&from_phone(
+        0x2C,
+        &message(AUTHENTICATION_SUCCEEDED, vec![]),
+    ));
+
+    for mut driven in [in_order, reversed] {
+        assert_eq!(driven.accessory.next_wake(), None);
+        driven.now = driven.now + SETUP_LIMIT;
+        assert!(driven.feed(Input::Tick).is_empty());
+    }
+}
+
+#[test]
+fn the_limit_is_counted_anew_for_each_connection() {
+    let mut driven = Driven::linked();
+    let later = Instant::ORIGIN + Duration::from_secs(20);
+    driven.now = later;
+
+    let another = accepted(PORT, ConnId(6));
+    assert_eq!(
+        driven.feed(Input::Below(Either::Left(another))),
+        ended(Reason::Replaced)
+    );
+    driven.now = later + SYN_DELAY;
+    driven.feed(Input::Tick);
+    assert_eq!(driven.accessory.next_wake(), Some(later + SETUP_LIMIT));
+
+    // 先前的连接的时限到达时，新的连接不受影响。
+    driven.now = Instant::ORIGIN + SETUP_LIMIT;
+    assert!(driven.feed(Input::Tick).is_empty());
 }
