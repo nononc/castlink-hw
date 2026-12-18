@@ -18,8 +18,10 @@ tools/toolchain.sh cargo run --package xtask -- notices --table
 | `aead` | 0.6.1 | MIT OR Apache-2.0 |
 | `autocfg` | 1.5.2 | Apache-2.0 OR MIT |
 | `base16ct` | 0.2.0 | Apache-2.0 OR MIT |
+| `bitflags` | 2.13.2 | MIT OR Apache-2.0 |
 | `block-buffer` | 0.10.4 | MIT OR Apache-2.0 |
 | `block-buffer` | 0.12.2 | MIT OR Apache-2.0 |
+| `bumpalo` | 3.20.4 | MIT OR Apache-2.0 |
 | `bytes` | 1.12.2 | MIT |
 | `cfg-if` | 1.0.5 | MIT OR Apache-2.0 |
 | `chacha20` | 0.10.2 | MIT OR Apache-2.0 |
@@ -44,22 +46,29 @@ tools/toolchain.sh cargo run --package xtask -- notices --table
 | `ed25519` | 3.0.0 | Apache-2.0 OR MIT |
 | `ed25519-dalek` | 3.0.0 | BSD-3-Clause |
 | `elliptic-curve` | 0.13.8 | Apache-2.0 OR MIT |
+| `endi` | 1.1.1 | MIT |
 | `ff` | 0.13.1 | MIT/Apache-2.0 |
 | `fiat-crypto` | 0.3.0 | MIT OR Apache-2.0 OR BSD-1-Clause |
+| `futures-core` | 0.3.34 | MIT OR Apache-2.0 |
+| `futures-task` | 0.3.34 | MIT OR Apache-2.0 |
+| `futures-util` | 0.3.34 | MIT OR Apache-2.0 |
 | `generic-array` | 0.14.9 | MIT |
 | `group` | 0.13.0 | MIT/Apache-2.0 |
+| `hex` | 0.4.3 | MIT OR Apache-2.0 |
 | `hkdf` | 0.13.0 | MIT OR Apache-2.0 |
 | `hmac` | 0.12.1 | MIT OR Apache-2.0 |
 | `hmac` | 0.13.0 | MIT OR Apache-2.0 |
 | `hybrid-array` | 0.4.16 | MIT OR Apache-2.0 |
 | `inout` | 0.2.6 | MIT OR Apache-2.0 |
 | `itoa` | 1.0.19 | MIT OR Apache-2.0 |
+| `js-sys` | 0.3.107 | MIT OR Apache-2.0 |
 | `libc` | 0.2.191 | MIT OR Apache-2.0 |
 | `log` | 0.4.35 | MIT OR Apache-2.0 |
 | `memchr` | 2.8.4 | Unlicense OR MIT |
 | `mio` | 1.2.6 | MIT |
 | `num-traits` | 0.2.19 | MIT OR Apache-2.0 |
 | `p256` | 0.13.2 | Apache-2.0 OR MIT |
+| `pin-project-lite` | 0.2.19 | Apache-2.0 OR MIT |
 | `poly1305` | 0.9.1 | Apache-2.0 OR MIT |
 | `primeorder` | 0.13.6 | Apache-2.0 OR MIT |
 | `proc-macro2` | 1.0.107 | MIT OR Apache-2.0 |
@@ -68,16 +77,19 @@ tools/toolchain.sh cargo run --package xtask -- notices --table
 | `rand_core` | 0.6.4 | MIT OR Apache-2.0 |
 | `rfc6979` | 0.4.0 | Apache-2.0 OR MIT |
 | `rustc_version` | 0.4.1 | MIT OR Apache-2.0 |
+| `rustversion` | 1.0.23 | MIT OR Apache-2.0 |
 | `sec1` | 0.7.3 | Apache-2.0 OR MIT |
 | `semver` | 1.0.28 | MIT OR Apache-2.0 |
 | `serde` | 1.0.230 | MIT OR Apache-2.0 |
 | `serde_core` | 1.0.230 | MIT OR Apache-2.0 |
 | `serde_derive` | 1.0.230 | MIT OR Apache-2.0 |
 | `serde_json` | 1.0.157 | MIT OR Apache-2.0 |
+| `serde_repr` | 0.1.21 | MIT OR Apache-2.0 |
 | `sha2` | 0.10.9 | MIT OR Apache-2.0 |
 | `sha2` | 0.11.3 | MIT OR Apache-2.0 |
 | `signature` | 2.2.0 | Apache-2.0 OR MIT |
 | `signature` | 3.0.0 | Apache-2.0 OR MIT |
+| `slab` | 0.4.12 | MIT |
 | `socket2` | 0.6.7 | MIT OR Apache-2.0 |
 | `subtle` | 2.6.1 | BSD-3-Clause |
 | `syn` | 2.0.119 | MIT OR Apache-2.0 |
@@ -85,11 +97,21 @@ tools/toolchain.sh cargo run --package xtask -- notices --table
 | `typenum` | 1.20.1 | MIT OR Apache-2.0 |
 | `unicode-ident` | 1.0.27 | (MIT OR Apache-2.0) AND Unicode-3.0 |
 | `universal-hash` | 0.6.1 | MIT OR Apache-2.0 |
+| `uuid` | 1.29.3 | Apache-2.0 OR MIT |
 | `version_check` | 0.9.5 | MIT/Apache-2.0 |
 | `wasi` | 0.11.1+wasi-snapshot-preview1 | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT |
+| `wasm-bindgen` | 0.2.130 | MIT OR Apache-2.0 |
+| `wasm-bindgen-macro` | 0.2.130 | MIT OR Apache-2.0 |
+| `wasm-bindgen-macro-support` | 0.2.130 | MIT OR Apache-2.0 |
+| `wasm-bindgen-shared` | 0.2.130 | MIT OR Apache-2.0 |
 | `windows-link` | 0.2.1 | MIT OR Apache-2.0 |
 | `windows-sys` | 0.61.2 | MIT OR Apache-2.0 |
+| `winnow` | 1.0.5 | MIT |
 | `x25519-dalek` | 3.0.0 | BSD-3-Clause |
+| `zbus` | 6.7.0 | MIT |
+| `zbus_macros` | 6.7.0 | MIT |
+| `zbus_utils` | 6.2.0 | MIT |
+| `zcheapstr` | 1.4.0 | MIT |
 | `zeroize` | 1.9.2 | Apache-2.0 OR MIT |
 | `zmij` | 1.0.23 | MIT |
 
