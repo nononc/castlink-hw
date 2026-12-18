@@ -1,11 +1,7 @@
 # CastLink 硬件盒子
 
 让手机的无线投屏显示在车机上的转接盒，手机上无需安装应用。手机一侧与车机一侧各是一种可以更换的协议，
-现为 iPhone 的无线 CarPlay 与 EasyConn。
-
-```
-iPhone ── 无线 CarPlay ── 转接盒 ── EasyConn（无线网络或 USB）── 车机
-```
+现实现 CarPlay 与 EasyConn，其他协议可在相应一侧新增。
 
 ## 工作方式
 
