@@ -9,6 +9,7 @@ ble-central = { path = "../ble-central" }
 box-types.workspace = true
 bytes.workspace = true
 mio.workspace = true
+rustix = { version = "1", default-features = false, features = ["net", "std"] }
 serde = { version = "1", default-features = false }
 zbus = { version = "6", default-features = false, features = ["core"] }
 

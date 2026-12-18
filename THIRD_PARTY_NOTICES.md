@@ -48,6 +48,7 @@ tools/toolchain.sh cargo run --package xtask -- notices --table
 | `ed25519-dalek` | 3.0.0 | BSD-3-Clause |
 | `elliptic-curve` | 0.13.8 | Apache-2.0 OR MIT |
 | `endi` | 1.1.1 | MIT |
+| `errno` | 0.3.15 | MIT OR Apache-2.0 |
 | `ff` | 0.13.1 | MIT/Apache-2.0 |
 | `fiat-crypto` | 0.3.0 | MIT OR Apache-2.0 OR BSD-1-Clause |
 | `futures-core` | 0.3.34 | MIT OR Apache-2.0 |
@@ -64,6 +65,7 @@ tools/toolchain.sh cargo run --package xtask -- notices --table
 | `itoa` | 1.0.19 | MIT OR Apache-2.0 |
 | `js-sys` | 0.3.107 | MIT OR Apache-2.0 |
 | `libc` | 0.2.191 | MIT OR Apache-2.0 |
+| `linux-raw-sys` | 0.12.1 | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT |
 | `log` | 0.4.35 | MIT OR Apache-2.0 |
 | `memchr` | 2.8.4 | Unlicense OR MIT |
 | `mio` | 1.2.6 | MIT |
@@ -78,6 +80,7 @@ tools/toolchain.sh cargo run --package xtask -- notices --table
 | `rand_core` | 0.6.4 | MIT OR Apache-2.0 |
 | `rfc6979` | 0.4.0 | Apache-2.0 OR MIT |
 | `rustc_version` | 0.4.1 | MIT OR Apache-2.0 |
+| `rustix` | 1.1.6 | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT |
 | `rustversion` | 1.0.23 | MIT OR Apache-2.0 |
 | `sec1` | 0.7.3 | Apache-2.0 OR MIT |
 | `semver` | 1.0.28 | MIT OR Apache-2.0 |

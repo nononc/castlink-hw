@@ -1,9 +1,13 @@
 //! 各组用例共用的工具：由用例扮演的总线一端。
 #![allow(dead_code)]
 
-use std::io::{ErrorKind, Read, Write};
+use std::io::{ErrorKind, IoSlice, Read, Write};
+use std::mem::MaybeUninit;
+use std::os::fd::{AsFd, BorrowedFd};
 use std::os::unix::net::UnixStream;
 use std::time::Duration;
+
+use rustix::net::{sendmsg, SendAncillaryBuffer, SendAncillaryMessage, SendFlags};
 
 use zbus::message::{Message, PrimaryHeader};
 use zbus::DynamicType;
@@ -85,6 +89,35 @@ impl Bus {
     /// 向客户端发出一条消息。
     pub fn sends(&mut self, message: &Message) {
         self.says(message.data().bytes());
+    }
+
+    /// 向客户端发出这些字节，并随之送出这些文件描述符。
+    pub fn passes(&mut self, bytes: &[u8], fds: &[BorrowedFd<'_>]) {
+        let mut space = [MaybeUninit::<u8>::uninit(); rustix::cmsg_space!(ScmRights(16))];
+        let mut control = SendAncillaryBuffer::new(&mut space);
+        assert!(control.push(SendAncillaryMessage::ScmRights(fds)));
+        let slices = [IoSlice::new(bytes)];
+        let sent = sendmsg(&self.0, &slices, &mut control, SendFlags::empty());
+        assert_eq!(sent.expect("可以写入"), bytes.len());
+    }
+
+    /// 调用客户端在 `path` 处的对象的方法，内容为 `body`；其中的文件描述符随消息送出。给出该调用。
+    pub fn calls<B>(&mut self, path: &str, interface: &str, member: &str, body: &B) -> Message
+    where
+        B: serde::Serialize + DynamicType,
+    {
+        let call = Message::method_call(path, member)
+            .interface(interface)
+            .sender(":1.3")
+            .build(body)
+            .expect("可以构造调用");
+        let fds: Vec<BorrowedFd<'_>> = call.data().fds().iter().map(|fd| fd.as_fd()).collect();
+        if fds.is_empty() {
+            self.sends(&call);
+        } else {
+            self.passes(call.data().bytes(), &fds);
+        }
+        call
     }
 
     /// 应答 `call`，内容为 `body`。

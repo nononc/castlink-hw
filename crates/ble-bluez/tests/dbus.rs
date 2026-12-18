@@ -3,15 +3,17 @@
 
 mod support;
 
+use std::collections::HashMap;
 use std::io::{self, ErrorKind, Read, Write};
-use std::os::fd::AsFd;
+use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
 
-use ble_bluez::dbus::{Dbus, LIMIT, LINE};
+use ble_bluez::dbus::{Dbus, LIMIT, LINE, MOST_FDS};
 use support::{bus, Bus, GUID};
 use zbus::message::{Message, Type};
 use zbus::wire::Endian;
+use zbus::{Fd, ObjectPath, OwnedVariant};
 
 /// 向客户端发出超过套接字容量的字节：套接字已满时由客户端读走已写入的部分，其间它没有整条的消息可交。
 fn feed(bus: &mut Bus, dbus: &mut Dbus, mut bytes: &[u8]) {
@@ -590,4 +592,189 @@ fn the_socket_given_for_waiting_is_the_one_of_the_connection() {
     let mut byte = [0];
     assert_eq!(socket.read(&mut byte).expect("字节已到达"), 1);
     assert_eq!(&byte, b"x");
+}
+
+/// 一条要求传递文件描述符、已经认证并报到的连接，以及总线一端。
+fn passing() -> (Dbus, Bus) {
+    let (ours, theirs) = UnixStream::pair().expect("可以建立一对相连的套接字");
+    let mut dbus = Dbus::over(ours).expect("可以开始认证").accepting_fds();
+    let mut bus = bus(theirs);
+    bus.hears(b"\0AUTH EXTERNAL\r\n");
+    bus.says(format!("OK {GUID}\r\n").as_bytes());
+    nothing(&mut dbus);
+    bus.hears(b"NEGOTIATE_UNIX_FD\r\n");
+    bus.says(b"AGREE_UNIX_FD\r\n");
+    nothing(&mut dbus);
+    bus.hears(b"BEGIN\r\n");
+    let hello = bus.receives();
+    bus.sends(&reply(&hello, ":1.7"));
+    nothing(&mut dbus);
+    (dbus, bus)
+}
+
+/// 总线转来的一条带有一个文件描述符的调用的内容：对象路径、文件描述符、若干属性。
+type Handed = (
+    zbus::OwnedObjectPath,
+    zbus::OwnedFd,
+    HashMap<String, OwnedVariant>,
+);
+
+/// 一条带有 `fd` 的调用的内容。
+fn handing(fd: &UnixStream) -> (ObjectPath<'static>, Fd<'_>, HashMap<String, OwnedVariant>) {
+    let device = ObjectPath::try_from("/org/bluez/hci0/dev_X").expect("路径合乎格式");
+    (device, Fd::from(fd.as_fd()), HashMap::new())
+}
+
+#[test]
+fn a_bus_that_declines_to_pass_file_descriptors_is_still_reported_to() {
+    let (ours, theirs) = UnixStream::pair().expect("可以建立一对相连的套接字");
+    let mut dbus = Dbus::over(ours).expect("可以开始认证").accepting_fds();
+    let mut bus = bus(theirs);
+    // 认证通过之前发出的调用留到报到之后。
+    dbus.call("org.bluez", "/", "org.example", "Early", &())
+        .expect("可以发出调用");
+    bus.hears(b"\0AUTH EXTERNAL\r\n");
+    bus.says(format!("OK {GUID}\r\n").as_bytes());
+    nothing(&mut dbus);
+    bus.hears(b"NEGOTIATE_UNIX_FD\r\n");
+    // 总线答复之前发出的调用同样留到报到之后。
+    dbus.call("org.bluez", "/", "org.example", "Meanwhile", &())
+        .expect("可以发出调用");
+    bus.hears_nothing();
+
+    bus.says(b"ERROR\r\n");
+    nothing(&mut dbus);
+
+    bus.hears(b"BEGIN\r\n");
+    assert_eq!(support::target(&bus.receives()).2, "Hello");
+    assert_eq!(support::target(&bus.receives()).2, "Early");
+    assert_eq!(support::target(&bus.receives()).2, "Meanwhile");
+}
+
+#[test]
+fn an_answer_to_the_negotiation_that_is_neither_yes_nor_no_ends_the_connection() {
+    let (ours, theirs) = UnixStream::pair().expect("可以建立一对相连的套接字");
+    let mut dbus = Dbus::over(ours).expect("可以开始认证").accepting_fds();
+    let mut bus = bus(theirs);
+    bus.hears(b"\0AUTH EXTERNAL\r\n");
+    bus.says(format!("OK {GUID}\r\nDATA\r\n").as_bytes());
+
+    assert!(dbus.recv().is_err());
+}
+
+#[test]
+fn a_file_descriptor_sent_with_a_call_arrives_with_it_and_works() {
+    let (mut dbus, mut bus) = passing();
+    let (mut kept, given) = UnixStream::pair().expect("可以建立一对相连的套接字");
+
+    bus.calls(
+        "/box/accessory",
+        "org.bluez.Profile1",
+        "NewConnection",
+        &handing(&given),
+    );
+    drop(given);
+
+    let call = takes(&mut dbus);
+    assert_eq!(support::target(&call).2, "NewConnection");
+    let body = call.body();
+    let (device, fd, _): Handed = body.deserialize().expect("内容合乎签名");
+    assert_eq!(device.as_str(), "/org/bluez/hci0/dev_X");
+    // 收到的是同一条套接字的另一端：经它写入的字节到达总线留下的一端。
+    let mut ours = UnixStream::from(OwnedFd::from(fd));
+    ours.write_all(b"hello").expect("可以写入");
+    let mut heard = [0; 5];
+    kept.read_exact(&mut heard).expect("应当到达");
+    assert_eq!(&heard, b"hello");
+}
+
+#[test]
+fn a_file_descriptor_that_arrives_before_the_rest_of_its_message_stays_with_it() {
+    let (mut dbus, mut bus) = passing();
+    let (_kept, given) = UnixStream::pair().expect("可以建立一对相连的套接字");
+    let content = handing(&given);
+    let call = Message::method_call("/box/accessory", "NewConnection")
+        .interface("org.bluez.Profile1")
+        .build(&content)
+        .expect("可以构造调用");
+    let bytes = call.data().bytes();
+
+    // 文件描述符随消息的头几个字节到达，其余的字节稍后到达；其间另有一条不带文件描述符的信号在后。
+    bus.passes(&bytes[..20], &[given.as_fd()]);
+    nothing(&mut dbus);
+    bus.says(&bytes[20..]);
+    bus.emits("/", "org.example", "After", &());
+
+    let first = takes(&mut dbus);
+    assert_eq!(first.data().fds().len(), 1);
+    let second = takes(&mut dbus);
+    assert_eq!(support::target(&second).2, "After");
+    assert_eq!(second.data().fds().len(), 0);
+}
+
+#[test]
+fn a_message_that_counts_a_file_descriptor_that_never_came_ends_the_connection() {
+    let (mut dbus, mut bus) = passing();
+    let (_kept, given) = UnixStream::pair().expect("可以建立一对相连的套接字");
+    let call = Message::method_call("/box/accessory", "NewConnection")
+        .interface("org.bluez.Profile1")
+        .build(&handing(&given))
+        .expect("可以构造调用");
+
+    bus.says(call.data().bytes());
+
+    assert!(dbus.recv().is_err());
+}
+
+#[test]
+fn more_file_descriptors_than_are_ever_needed_end_the_connection() {
+    // 尚未归入消息的文件描述符多于上限。
+    let (mut dbus, mut bus) = passing();
+    let (_kept, given) = UnixStream::pair().expect("可以建立一对相连的套接字");
+    let several = vec![given.as_fd(); MOST_FDS];
+    bus.passes(b"l", &several);
+    nothing(&mut dbus);
+    bus.passes(&[1], &[given.as_fd()]);
+    assert!(dbus.recv().is_err());
+
+    // 一次送来的多于所能收下的：其余的已被丢弃。收下的个数随平台而定，可能并未超出上限。
+    let (mut dbus, mut bus) = passing();
+    let many = vec![given.as_fd(); MOST_FDS + 4];
+    bus.passes(b"l", &many);
+    assert!(dbus.recv().is_err());
+    assert_eq!(MOST_FDS, 4);
+}
+
+#[test]
+fn a_call_from_the_bus_is_answered_with_a_return_or_an_error() {
+    let (mut dbus, mut bus) = connected();
+    let asked = bus.calls("/box/accessory", "org.bluez.Profile1", "Release", &());
+    let call = takes(&mut dbus);
+
+    dbus.reply(&call, &("done", 7u32)).expect("可以应答");
+
+    let answer = bus.receives();
+    assert_eq!(answer.message_type(), Type::MethodReturn);
+    let serial = asked.primary_header().serial_num();
+    assert_eq!(answer.header().reply_serial(), Some(serial));
+    assert_eq!(
+        answer.header().destination().map(|name| name.as_str()),
+        Some(":1.3")
+    );
+    let body: (String, u32) = answer.body().deserialize().expect("内容合乎签名");
+    assert_eq!(body, ("done".to_string(), 7));
+
+    // 出错的应答带有错误的名称与说明；各条发出的消息的序号各不相同。
+    dbus.refuse(&call, "org.bluez.Error.Rejected", "不接受")
+        .expect("可以应答");
+    let refusal = bus.receives();
+    assert_eq!(refusal.message_type(), Type::Error);
+    assert_eq!(refusal.header().reply_serial(), Some(serial));
+    let name = refusal.header().error_name().map(|name| name.to_string());
+    assert_eq!(name.as_deref(), Some("org.bluez.Error.Rejected"));
+    let text: String = refusal.body().deserialize().expect("说明是文字");
+    assert_eq!(text, "不接受");
+    // 报到的调用序号为 1，其后发出的消息依次编号。
+    assert_eq!(answer.primary_header().serial_num().get(), 2);
+    assert_eq!(refusal.primary_header().serial_num().get(), 3);
 }
