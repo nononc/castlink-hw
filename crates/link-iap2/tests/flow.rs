@@ -48,6 +48,13 @@ fn invited() -> phone::Event {
     })
 }
 
+/// 配件上报的各个事件，不含手机对邀请的确认：确认随链路上的往返到达，其时刻另有用例核对。
+fn events(scene: &mut Scene) -> Vec<Event> {
+    let all = scene.sim.take_events(scene.accessory);
+    let kept = all.into_iter().filter(|event| *event != Event::Delivered);
+    kept.collect()
+}
+
 struct Scene {
     sim: Sim,
     accessory: Node<Boxed>,
@@ -71,7 +78,7 @@ fn available(sim: Sim) -> Scene {
     scene.sim.command(scene.phone, phone::Command::Dial);
     scene.sim.run_for(SETTLE);
     assert_eq!(
-        scene.sim.take_events(scene.accessory),
+        events(&mut scene),
         [
             Event::Linked,
             Event::Authenticated,
@@ -100,7 +107,7 @@ fn a_phone_that_dials_in_is_taken_through_every_step_and_then_invited() {
         .command(scene.accessory, Command::Invite(invitation()));
     scene.sim.run_for(SETTLE);
 
-    assert_eq!(scene.sim.take_events(scene.accessory), [Event::Invited]);
+    assert_eq!(events(&mut scene), [Event::Invited]);
     assert_eq!(scene.sim.take_events(scene.phone), [invited()]);
 }
 
@@ -114,7 +121,7 @@ fn an_invitation_given_beforehand_goes_out_as_soon_as_the_phone_says_it_is_ready
     scene.sim.run_for(SETTLE);
 
     assert_eq!(
-        scene.sim.take_events(scene.accessory),
+        events(&mut scene),
         [
             Event::Linked,
             Event::Authenticated,
@@ -134,19 +141,19 @@ fn a_phone_that_does_not_join_is_invited_again_three_times_and_then_left_alone()
         .command(scene.accessory, Command::Invite(invitation()));
     let sent = scene.sim.now();
     scene.sim.run_for(SETTLE);
-    scene.sim.take_events(scene.accessory);
+    events(&mut scene);
 
     for delay in INVITE_AGAIN {
         scene
             .sim
             .run_until(sent + (delay - Duration::from_millis(1)));
-        assert_eq!(scene.sim.take_events(scene.accessory), []);
+        assert_eq!(events(&mut scene), []);
         scene.sim.run_until(sent + delay);
-        assert_eq!(scene.sim.take_events(scene.accessory), [Event::Invited]);
+        assert_eq!(events(&mut scene), [Event::Invited]);
     }
     scene.sim.run_for(Duration::from_secs(60));
 
-    assert_eq!(scene.sim.take_events(scene.accessory), []);
+    assert_eq!(events(&mut scene), []);
     assert_eq!(scene.sim.census().armed_wakes, 0);
 }
 
@@ -160,10 +167,7 @@ fn once_the_phone_has_joined_it_is_not_invited_again_until_it_leaves() {
     assert_eq!(scene.sim.census().armed_wakes, 0);
     scene.sim.command(scene.phone, phone::Command::Announce);
     scene.sim.run_for(Duration::from_secs(20));
-    assert_eq!(
-        scene.sim.take_events(scene.accessory),
-        [Event::Invited, Event::Available]
-    );
+    assert_eq!(events(&mut scene), [Event::Invited, Event::Available]);
 
     // 停留了一段时间之后离开：隔第一项间隔再次请求，此后按原有的间隔重新请求。
     scene.sim.command(scene.accessory, Command::Left);
@@ -172,19 +176,19 @@ fn once_the_phone_has_joined_it_is_not_invited_again_until_it_leaves() {
     scene
         .sim
         .run_until(left + (first - Duration::from_millis(1)));
-    assert_eq!(scene.sim.take_events(scene.accessory), []);
+    assert_eq!(events(&mut scene), []);
     scene.sim.run_until(left + first);
-    assert_eq!(scene.sim.take_events(scene.accessory), [Event::Invited]);
+    assert_eq!(events(&mut scene), [Event::Invited]);
     for delay in INVITE_AGAIN {
         scene
             .sim
             .run_until(left + first + (delay - Duration::from_millis(1)));
-        assert_eq!(scene.sim.take_events(scene.accessory), []);
+        assert_eq!(events(&mut scene), []);
         scene.sim.run_until(left + first + delay);
-        assert_eq!(scene.sim.take_events(scene.accessory), [Event::Invited]);
+        assert_eq!(events(&mut scene), [Event::Invited]);
     }
     scene.sim.run_for(Duration::from_secs(60));
-    assert_eq!(scene.sim.take_events(scene.accessory), []);
+    assert_eq!(events(&mut scene), []);
     assert_eq!(scene.sim.census().armed_wakes, 0);
 }
 
@@ -192,12 +196,12 @@ fn once_the_phone_has_joined_it_is_not_invited_again_until_it_leaves() {
 fn invited_again_after(scene: &mut Scene, stay: Duration) -> Duration {
     scene.sim.command(scene.accessory, Command::Joined);
     scene.sim.run_for(stay);
-    scene.sim.take_events(scene.accessory);
+    events(scene);
     scene.sim.command(scene.accessory, Command::Left);
     let left = scene.sim.now();
     for _ in 0..40_000 {
         scene.sim.run_for(Duration::from_millis(1));
-        if scene.sim.take_events(scene.accessory) == [Event::Invited] {
+        if events(scene) == [Event::Invited] {
             return scene.sim.now().saturating_duration_since(left);
         }
     }
@@ -211,7 +215,7 @@ fn a_phone_that_keeps_joining_and_leaving_at_once_is_invited_at_longer_and_longe
         .sim
         .command(scene.accessory, Command::Invite(invitation()));
     scene.sim.run_for(SETTLE);
-    scene.sim.take_events(scene.accessory);
+    events(&mut scene);
 
     let brief = Duration::from_millis(20);
     for wait in INVITE_AFTER_LEAVING {
@@ -247,7 +251,7 @@ fn a_stay_counts_once_however_often_the_phone_is_said_to_have_left() {
         .sim
         .command(scene.accessory, Command::Invite(invitation()));
     scene.sim.run_for(SETTLE);
-    scene.sim.take_events(scene.accessory);
+    events(&mut scene);
     assert_eq!(
         invited_again_after(&mut scene, STAYED),
         INVITE_AFTER_LEAVING[0]
@@ -260,9 +264,9 @@ fn a_stay_counts_once_however_often_the_phone_is_said_to_have_left() {
     scene
         .sim
         .run_until(left + (second - Duration::from_millis(1)));
-    assert_eq!(scene.sim.take_events(scene.accessory), []);
+    assert_eq!(events(&mut scene), []);
     scene.sim.run_until(left + second);
-    assert_eq!(scene.sim.take_events(scene.accessory), [Event::Invited]);
+    assert_eq!(events(&mut scene), [Event::Invited]);
 }
 
 #[test]
@@ -273,7 +277,7 @@ fn a_phone_that_leaves_while_the_link_is_down_is_invited_when_it_is_ready_again(
         .command(scene.accessory, Command::Invite(invitation()));
     scene.sim.command(scene.accessory, Command::Joined);
     scene.sim.run_for(SETTLE);
-    scene.sim.take_events(scene.accessory);
+    events(&mut scene);
 
     // 没有邀请的内容、或手机尚未告知可用时离开：不安排再次请求。
     let mut bare = available(Sim::new(1));
@@ -289,8 +293,25 @@ fn a_phone_that_leaves_while_the_link_is_down_is_invited_when_it_is_ready_again(
     scene.sim.command(scene.accessory, Command::Left);
     scene.sim.command(scene.accessory, Command::Joined);
     scene.sim.run_for(Duration::from_secs(60));
-    assert_eq!(scene.sim.take_events(scene.accessory), []);
+    assert_eq!(events(&mut scene), []);
     assert_eq!(scene.sim.census().armed_wakes, 0);
+}
+
+#[test]
+fn each_invitation_is_reported_as_delivered_once_the_phone_has_acknowledged_it() {
+    let mut scene = available(Sim::new(1));
+    scene
+        .sim
+        .command(scene.accessory, Command::Invite(invitation()));
+    scene.sim.run_for(SETTLE);
+
+    let told = scene.sim.take_events(scene.accessory);
+    assert_eq!(told, [Event::Invited, Event::Delivered]);
+
+    // 再次邀请之后再次确认。
+    scene.sim.run_for(INVITE_AGAIN[0]);
+    let told = scene.sim.take_events(scene.accessory);
+    assert_eq!(told, [Event::Invited, Event::Delivered]);
 }
 
 #[test]
@@ -300,16 +321,13 @@ fn every_time_the_phone_says_it_is_ready_again_it_is_invited_again() {
         .sim
         .command(scene.accessory, Command::Invite(invitation()));
     scene.sim.run_for(SETTLE);
-    scene.sim.take_events(scene.accessory);
+    events(&mut scene);
     scene.sim.take_events(scene.phone);
 
     scene.sim.command(scene.phone, phone::Command::Announce);
     scene.sim.run_for(SETTLE);
 
-    assert_eq!(
-        scene.sim.take_events(scene.accessory),
-        [Event::Available, Event::Invited]
-    );
+    assert_eq!(events(&mut scene), [Event::Available, Event::Invited]);
     assert_eq!(scene.sim.take_events(scene.phone), [invited()]);
 }
 
@@ -319,10 +337,7 @@ fn outcome(signer: Signer, manner: Manner) -> (Vec<Event>, Option<phone::Event>)
     scene.sim.command(scene.phone, phone::Command::Dial);
     scene.sim.run_for(SETTLE);
     assert_eq!(scene.sim.census().links, 0);
-    (
-        scene.sim.take_events(scene.accessory),
-        scene.sim.take_events(scene.phone).pop(),
-    )
+    (events(&mut scene), scene.sim.take_events(scene.phone).pop())
 }
 
 #[test]
@@ -383,15 +398,12 @@ fn a_phone_that_resets_the_link_or_hangs_up_ends_the_connection_and_the_invitati
             .sim
             .command(scene.accessory, Command::Invite(invitation()));
         scene.sim.run_for(SETTLE);
-        scene.sim.take_events(scene.accessory);
+        events(&mut scene);
 
         scene.sim.command(scene.phone, command);
         scene.sim.run_for(Duration::from_secs(20));
 
-        assert_eq!(
-            scene.sim.take_events(scene.accessory),
-            [Event::Ended(reason)]
-        );
+        assert_eq!(events(&mut scene), [Event::Ended(reason)]);
         assert_eq!(scene.sim.census().links, 0);
         assert_eq!(scene.sim.census().armed_wakes, 0);
     }
@@ -402,13 +414,13 @@ fn after_a_connection_has_ended_the_phone_can_dial_in_again_and_start_over() {
     let mut scene = available(Sim::new(1));
     scene.sim.command(scene.phone, phone::Command::Reset);
     scene.sim.run_for(SETTLE);
-    scene.sim.take_events(scene.accessory);
+    events(&mut scene);
 
     scene.sim.command(scene.phone, phone::Command::Dial);
     scene.sim.run_for(SETTLE);
 
     assert_eq!(
-        scene.sim.take_events(scene.accessory),
+        events(&mut scene),
         [
             Event::Linked,
             Event::Authenticated,
@@ -430,7 +442,7 @@ fn a_second_connection_takes_the_place_of_the_first() {
     scene.sim.run_for(SETTLE);
 
     assert_eq!(
-        scene.sim.take_events(scene.accessory),
+        events(&mut scene),
         [
             Event::Ended(Reason::Replaced),
             Event::Linked,
@@ -456,7 +468,7 @@ fn the_whole_exchange_goes_through_whatever_the_link_and_the_clocks_are_like() {
         scene.sim.command(scene.phone, phone::Command::Dial);
         scene.sim.run_for(Duration::from_secs(2));
 
-        let events = scene.sim.take_events(scene.accessory);
+        let events = events(&mut scene);
         assert_eq!(
             events[..5],
             [
@@ -486,12 +498,12 @@ fn garbled_bytes_from_the_phone_never_bring_the_accessory_down_and_a_fresh_conne
 
         scene.sim.command(scene.phone, phone::Command::HangUp);
         scene.sim.run_for(Duration::from_secs(1));
-        scene.sim.take_events(scene.accessory);
+        events(&mut scene);
         scene.sim.command(scene.phone, phone::Command::Dial);
         scene.sim.run_for(Duration::from_secs(2));
 
         assert_eq!(
-            scene.sim.take_events(scene.accessory),
+            events(&mut scene),
             [
                 Event::Linked,
                 Event::Authenticated,

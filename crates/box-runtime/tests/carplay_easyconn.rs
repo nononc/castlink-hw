@@ -925,6 +925,55 @@ fn a_phone_that_comes_after_the_accessory_channel_ended_waits_for_the_next_invit
 }
 
 #[test]
+fn a_phone_that_returns_on_an_invitation_already_used_waits_for_the_next_one() {
+    let size = Size {
+        width: 1904,
+        height: 672,
+    };
+    let clip = Clip::new(size, 25, &stream(&[SPS, PPS, KEY, SECOND, THIRD])).expect("码流可用");
+    let mut sim = Sim::new(37);
+    let (box_at, car_at) = (Sim::nth_address(0), Sim::nth_address(1));
+    let boxed = sim.add_node("box", wireless(paired(), box_at, car_at));
+    let car = sim.add_node("car", car(box_at));
+    let target = SocketAddr::new(box_at, CHANNEL);
+    let dialing = channel::Phone::new(target, channel::Manner::default());
+    let dialing = sim.add_node("channel", dialing);
+    sim.command(dialing, channel::Command::Dial);
+    sim.run_for(Duration::from_secs(1));
+    // 不待邀请即发起连接的一部手机：第一次前来时邀请有效，被接纳，投屏开始。
+    let eager = || Stack::new(phone(box_at), Presenter::new(clip.clone(), None));
+    let phone = sim.add_node("phone", eager());
+    sim.run_for(Duration::from_secs(5));
+    assert_eq!(
+        wireless_phases(&mut sim, boxed).last(),
+        Some(&Phase::Projecting)
+    );
+    let invited = |event: &channel::Event| matches!(event, channel::Event::Invited(_));
+    let invitations = |sim: &mut Sim| sim.take_events(dialing).into_iter().filter(invited).count();
+    assert_eq!(invitations(&mut sim), 1);
+
+    // 它的连接全部中断，它随即再来：所应的邀请已经用尽，配件通道并未断开，它留在门外。
+    // 配件得知手机离开，一秒之后再次邀请；邀请发出之后再经过约定的时长，门外的手机才被接纳。
+    sim.power_cycle(phone, eager());
+    sim.run_for(Duration::from_millis(1500));
+    assert_eq!(invitations(&mut sim), 1, "配件再次邀请");
+    assert_ne!(
+        wireless_phases(&mut sim, boxed).last(),
+        Some(&Phase::Projecting),
+        "邀请刚刚发出，手机仍在门外"
+    );
+    sim.take_events(car);
+
+    sim.run_for(Duration::from_secs(6));
+    assert_eq!(invitations(&mut sim), 0, "手机既已接入，不再邀请");
+    assert_eq!(
+        wireless_phases(&mut sim, boxed).last(),
+        Some(&Phase::Projecting)
+    );
+    assert!(pictures(&sim.take_events(car)) > 50);
+}
+
+#[test]
 fn on_the_accessory_channel_the_box_goes_by_its_carplay_name_and_invites_until_the_phone_joins() {
     let mut sim = Sim::new(23);
     let (box_at, car_at) = (Sim::nth_address(0), Sim::nth_address(1));

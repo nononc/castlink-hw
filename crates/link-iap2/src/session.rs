@@ -102,6 +102,8 @@ pub enum Event {
     Available,
     /// 发出了一次邀请。
     Invited,
+    /// 手机确认收到了最近发出的一次邀请所在的包。
+    Delivered,
     /// 该连接到此结束。
     Ended(Reason),
 }
@@ -150,6 +152,8 @@ struct Link {
     available: bool,
     /// 到达该时刻时发出 SYN。
     syn_due: Option<Instant>,
+    /// 最近发出的一次邀请所在的包的序号。手机确认收到之后没有。
+    invited: Option<u8>,
     outbox: Segments,
 }
 
@@ -169,6 +173,7 @@ impl Link {
             identified: false,
             available: false,
             syn_due: Some(now + SYN_DELAY),
+            invited: None,
             outbox,
         }
     }
@@ -314,7 +319,8 @@ impl Accessory {
             return self.end(Reason::Malformed);
         };
         self.send(&message, Reason::Malformed);
-        if self.link.is_some() {
+        if let Some(link) = &mut self.link {
+            link.invited = Some(link.sequence);
             self.report(Event::Invited);
             if fresh {
                 self.again = INVITE_AGAIN.iter().map(|delay| now + *delay).collect();
@@ -365,6 +371,14 @@ impl Accessory {
         if header.control & (EAK | RST) != 0 {
             return self.end(Reason::LinkReset);
         }
+        // 手机确认收到的正是最近一次邀请所在的包：邀请已送达。
+        if header.control & ACK != 0 && link.invited == Some(header.acknowledgement) {
+            link.invited = None;
+            self.report(Event::Delivered);
+        }
+        let Some(link) = &mut self.link else {
+            return;
+        };
         if header.control & SYN != 0 {
             let Some(session) = payload
                 .get(SESSION_OFFSET)

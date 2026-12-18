@@ -10,7 +10,7 @@
 //! - 无线 CarPlay 须经配件通道请求手机发起（[`invited`]）：CarPlay 扮演车机的状态机与配件通道上配件一侧的
 //!   状态机并排，手机的去留由 `box_supervisor::Usher` 转告给后者。下方自左至右依次是：朝手机的字节流、
 //!   朝手机的数据报、配对记录的存放处、配件身份、配件通道的字节流、配件通道所用的配件身份；上方是内容源的边界。
-//!   只接纳应邀而来的手机：邀请失效之后才来的留在门外，邀请再次发出之后才报告给会话。
+//!   只接纳应邀而来的手机：邀请失效或用尽之后才来的留在门外，邀请再次发出之后才报告给会话。
 
 use std::io;
 use std::net::IpAddr;
@@ -248,13 +248,15 @@ pub fn hardware(device_id: &str) -> Option<DeviceId> {
     bytes.next().is_none().then_some([a, b, c, d, e, f])
 }
 
-/// 邀请发出之后，已在门外的手机经过该时长才被接纳。
+/// 手机确认收到邀请之后，已在门外的手机经过该时长才被接纳。
 ///
-/// 该时长使邀请先于应答送达手机。以一部真实的手机联调时，手机等待应答期间邀请才发出、应答与邀请几乎同时
-/// 到达的两次之中，一次会话建立之后没有画面；经过该时长再应答的一次有画面。样本很少，原因尚未查明。
+/// 手机须先得知邀请，其后才得到应答。以一部真实的手机联调时，应答先于邀请到达手机、或与之几乎同时到达的
+/// 几次，会话建立之后均没有画面。邀请经配件通道送达手机所需的时间并不固定，见到过两秒；手机的确认则说明
+/// 它已收到，此后再经过该时长，手机有时间处理该邀请。
 pub const SETTLE: Duration = Duration::from_secs(1);
 
 /// 配件通道上报的事件说明邀请此刻是否有效：邀请发出之后有效，发出该邀请的连接结束之后失效。
+/// 应邀而来的手机离开之后邀请同样不再有效，由 `Usher` 自行得出。
 fn standing(event: &session::Event) -> Option<bool> {
     match event {
         session::Event::Invited => Some(true),
@@ -262,8 +264,14 @@ fn standing(event: &session::Event) -> Option<bool> {
         session::Event::Linked
         | session::Event::Authenticated
         | session::Event::Identified
-        | session::Event::Available => None,
+        | session::Event::Available
+        | session::Event::Delivered => None,
     }
+}
+
+/// 配件通道上报的事件是否说明已发出的邀请送达了手机：手机确认收到了带有邀请的包。
+fn reached(event: &session::Event) -> bool {
+    matches!(event, session::Event::Delivered)
 }
 
 /// 组装朝手机的一侧，手机须经配件通道邀请才会发起连接。
@@ -271,11 +279,12 @@ fn standing(event: &session::Event) -> Option<bool> {
 /// `carplay` 是对手机扮演车机时的设定，`phones` 是已配对的手机。配件在配件通道上报告的名称与硬件地址取自
 /// `carplay`：手机凭邀请中的硬件地址认出网络上公布的服务，二者须是同一个标识。设备标识不是硬件地址的形式时没有。
 ///
-/// 只接纳应邀而来的手机：手机收到邀请之后、建立连接之前配件通道断开的，稍后仍会按已失效的邀请前来。
-/// 以一部真实的手机联调时，这样建立的会话有时始终没有画面，手机也不会自行离开，原因尚未查明；
-/// 把它的连接关闭，它立即再来。
-/// 这样的手机留在门外：它的能力在配件通道重新建立、邀请再次发出并经过 [`SETTLE`] 之后才报告给会话，
-/// 手机在此之前等待应答。
+/// 只接纳应邀而来的手机，一次邀请只接纳一部。以一部真实的手机联调时观察到：手机收到邀请之后建立的第一条连接
+/// 可以投屏；该连接约一分钟得不到应答、或在得到应答之前被关闭时，手机不待新的邀请即自行再来，这样建立的会话
+/// 始终没有画面，手机也不会自行离开，把它的连接关闭，它立即再来；收到邀请之后、建立连接之前配件通道断开的
+/// 手机稍后按已失效的邀请前来时也是如此。新的邀请送达之后，它此前自行建立的连接可以投屏。手机一侧的原因尚未查明。
+/// 不是应邀而来的手机因此留在门外：它的能力在邀请再次发出并经过 [`SETTLE`] 之后才报告给会话，
+/// 手机在此之前等待应答。没有接收端期间，手机约每分钟因等不到应答而离开一次，配件通道随即再次邀请。
 pub fn invited(carplay: Settings, phones: Phones, wireless: Wireless) -> Option<Invited> {
     let accessory = Accessory::new(session::Settings {
         port: wireless.channel,
@@ -292,7 +301,7 @@ pub fn invited(carplay: Settings, phones: Phones, wireless: Wireless) -> Option<
         session::Command::Joined,
         session::Command::Left,
     );
-    let usher = usher.admitting_the_invited(standing, SETTLE);
+    let usher = usher.admitting_the_invited(standing, reached, SETTLE);
     let receiver = Receiver::new(carplay, phones);
     Some(Stack::new(Beside::new(receiver, accessory), usher))
 }
@@ -315,10 +324,26 @@ mod tests {
             session::Event::Authenticated,
             session::Event::Identified,
             session::Event::Available,
+            session::Event::Delivered,
         ];
         for step in steps {
             assert_eq!(standing(&step), None, "{step:?}");
         }
         assert_eq!(SETTLE, Duration::from_secs(1));
+    }
+
+    #[test]
+    fn an_invitation_has_reached_the_phone_once_the_phone_acknowledges_it() {
+        assert!(reached(&session::Event::Delivered));
+
+        // 发出邀请只说明它已发出。
+        let others = [
+            session::Event::Invited,
+            session::Event::Available,
+            session::Event::Ended(Reason::PeerClosed),
+        ];
+        for other in others {
+            assert!(!reached(&other), "{other:?}");
+        }
     }
 }

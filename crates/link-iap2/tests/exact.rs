@@ -509,6 +509,62 @@ fn an_invitation_is_not_sent_before_the_phone_says_it_is_ready() {
     );
 }
 
+/// 手机发来的一个不带载荷的包：确认它收到了序号为 `acknowledgement` 的包。
+fn acknowledging(control: u8, acknowledgement: u8) -> Vec<u8> {
+    let header = Header {
+        control,
+        sequence: 0x2D,
+        acknowledgement,
+        session: 0,
+    };
+    let mut out = BytesMut::new();
+    encode(header, &[], &mut out).expect("没有载荷");
+    out.to_vec()
+}
+
+#[test]
+fn an_invitation_is_delivered_once_the_phone_acknowledges_the_packet_it_went_out_in() {
+    let mut driven = Driven::identified();
+    let invitation = Invitation {
+        address: String::from("192.168.1.23"),
+        port: 7000,
+        wifi: None,
+    };
+    driven.feed(Input::Above(Command::Invite(invitation)));
+    // 邀请位于序号 0x11 的包中；手机这个包确认的是此前的 0x10。
+    assert_eq!(
+        driven.receive(&from_phone(0x2D, &message(CARPLAY_AVAILABLE, vec![]))),
+        [event(Event::Available), event(Event::Invited)]
+    );
+    driven.sent();
+
+    // 确认的是此前的包、或包上没有确认的标志：邀请尚未送达。
+    assert_eq!(driven.receive(&acknowledging(ACK, 0x10)), []);
+    assert_eq!(driven.receive(&acknowledging(0, 0x11)), []);
+
+    // 确认的是邀请所在的包：送达，只报告一次；配件不应答不带载荷的包。
+    assert_eq!(
+        driven.receive(&acknowledging(ACK, 0x11)),
+        [event(Event::Delivered)]
+    );
+    assert_eq!(driven.receive(&acknowledging(ACK, 0x11)), []);
+    assert_eq!(driven.sent(), []);
+
+    // 再次邀请（序号 0x12）之后，对先前一次的确认不说明它已送达；带载荷的包上的确认同样有效。
+    driven.now = driven.now + Duration::from_secs(3);
+    assert_eq!(driven.feed(Input::Tick), [event(Event::Invited)]);
+    assert_eq!(driven.receive(&acknowledging(ACK, 0x11)), []);
+    let header = Header {
+        control: ACK,
+        sequence: 0x2E,
+        acknowledgement: 0x12,
+        session: SESSION,
+    };
+    let mut carrying = BytesMut::new();
+    encode(header, &message(0x4E0F, vec![]), &mut carrying).expect("载荷不超长");
+    assert_eq!(driven.receive(&carrying), [event(Event::Delivered)]);
+}
+
 /// 一步随机的输入：手机建立或关闭连接，发来合乎格式的包（各种控制位、序号、会话号，载荷是各种消息或任意字节）
 /// 或任意字节；身份一方的各种答复；上层的各种命令；时间流逝；各种上限的拉取。返回由此产生的动作。
 fn chaos_step(driven: &mut Driven, rng: &mut Rng) -> Vec<OutputOf<Accessory>> {

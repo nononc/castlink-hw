@@ -15,8 +15,10 @@
 //!   它立即再来，周而复始。设定只接纳应邀而来的对端之后（[`Usher::admitting_the_invited`]），邀请是否有效由
 //!   邀请一方上报的事件得出；邀请无效时接入的对端留在门外：它的能力暂不向上报告，也不告知邀请的一方，
 //!   邀请再次有效时才报告。它在门外期间结束、或上层要求端点停止时，不再报告。已在场的对端不受邀请失效的影响。
-//!   邀请须先送达对端：已在门外的对端在邀请有效之后经过设定的时长才报告，其间邀请再度失效时继续留在门外；
-//!   邀请有效之后才接入的对端是应邀而来，随即报告。
+//!   一次邀请只接纳一个对端：上层已得知的对端结束、或上层要求端点停止之后，它所应的邀请即告用尽，
+//!   其后接入的对端同样留在门外，直到邀请再次发出。
+//!   邀请须先送达对端：已在门外的对端在邀请一方报告邀请已送达之后经过设定的时长才报告，其间邀请再度失效时
+//!   继续留在门外；邀请有效之后才接入的对端是应邀而来，随即报告。
 
 use alloc::collections::VecDeque;
 use alloc::string::String;
@@ -87,9 +89,11 @@ type Below<E, C, V> = Both<E, Control<C, V>>;
 struct Door<E: Endpoint, V> {
     /// 由邀请一方上报的事件得出邀请此刻是否有效；该事件与此无关时为 `None`。
     standing: fn(&V) -> Option<bool>,
-    /// 邀请由无效变为有效之后，已在门外的对端经过该时长才向上报告。
+    /// 邀请一方上报的事件是否说明已发出的邀请送达了对端。
+    reached: fn(&V) -> bool,
+    /// 有效的邀请送达之后，已在门外的对端经过该时长才向上报告。
     settle: Duration,
-    /// 邀请此刻有效。
+    /// 邀请此刻有效：已发出、发出它的一方没有报告它失效，且尚未有对端应它而来又离开。
     invited: bool,
     /// 未受邀而来、留在门外的对端最近一次报告的能力。
     waiting: Option<E::Notice>,
@@ -137,15 +141,21 @@ impl<E: Endpoint, C: Clone, V> Usher<E, C, V> {
     }
 
     /// 只接纳应邀而来的对端。`standing` 由邀请一方上报的事件得出邀请此刻是否有效，该事件与此无关时给出
-    /// `None`；开始时邀请无效。邀请无效时接入的对端留在门外，邀请有效之后经过 `settle` 才向上报告：
-    /// 邀请须先送达对端。邀请有效之后才接入的对端随即报告。
+    /// `None`；开始时邀请无效。`reached` 指出邀请一方上报的事件是否说明已发出的邀请送达了对端；
+    /// 邀请的一方无从得知时，可以把发出邀请的事件同时视为送达。
+    ///
+    /// 邀请无效时接入的对端留在门外，有效的邀请送达之后经过 `settle` 才向上报告：对端须先得知邀请，
+    /// 其后才得到应答。邀请有效之后才接入的对端随即报告。一次邀请只接纳一个对端：
+    /// 它结束或被要求停止之后，邀请须再次发出才重新有效。
     pub fn admitting_the_invited(
         mut self,
         standing: fn(&V) -> Option<bool>,
+        reached: fn(&V) -> bool,
         settle: Duration,
     ) -> Self {
         self.door = Some(Door {
             standing,
+            reached,
             settle,
             invited: false,
             waiting: None,
@@ -180,7 +190,8 @@ impl<E: Endpoint, C: Clone, V> Usher<E, C, V> {
         None
     }
 
-    /// 邀请一方上报了一件事：邀请由此有效时，约定把门外的对端的能力交给上层的时刻；由此失效时取消约定。
+    /// 邀请一方上报了一件事：有效的邀请由此送达时，约定把门外的对端的能力交给上层的时刻；
+    /// 邀请由此失效时取消约定。
     fn heard(&mut self, now: Instant, event: &V) {
         let Some(door) = self.door.as_mut() else {
             return;
@@ -188,7 +199,7 @@ impl<E: Endpoint, C: Clone, V> Usher<E, C, V> {
         door.invited = (door.standing)(event).unwrap_or(door.invited);
         if !door.invited {
             door.admit_at = None;
-        } else if door.waiting.is_some() {
+        } else if door.waiting.is_some() && (door.reached)(event) {
             door.admit_at.get_or_insert(now + door.settle);
         }
     }
@@ -210,6 +221,9 @@ impl<E: Endpoint, C: Clone, V> Usher<E, C, V> {
     fn pass(&mut self, now: Instant, notice: E::Notice) {
         let (offers, ended) = (E::offers(&notice), E::ended(&notice));
         let dismissed = E::dismissed(&notice);
+        if ended {
+            self.spend();
+        }
         self.admitted = (self.admitted || offers) && !ended;
         self.outputs.push_back(Output::Above(notice));
         if offers {
@@ -220,6 +234,13 @@ impl<E: Endpoint, C: Clone, V> Usher<E, C, V> {
             self.leaving_at.get_or_insert(now + self.away);
         } else if ended {
             self.depart();
+        }
+    }
+
+    /// 上层已得知的对端结束或被要求停止：它所应的邀请到此用尽，此后接入的对端须待下一次邀请。
+    fn spend(&mut self) {
+        if let Some(door) = self.door.as_mut().filter(|_| self.admitted) {
+            door.invited = false;
         }
     }
 
@@ -258,6 +279,9 @@ impl<E: Endpoint, C: Clone, V> Machine for Usher<E, C, V> {
             Input::Tick => {}
             Input::Above(request) => {
                 let stops = E::stops(&request);
+                if stops {
+                    self.spend();
+                }
                 self.admitted &= !stops;
                 if let Some(door) = self.door.as_mut().filter(|_| stops) {
                     door.waiting = None;
@@ -304,10 +328,8 @@ impl<E: Endpoint, C: Clone, V> Machine for Usher<E, C, V> {
             .door
             .as_ref()
             .is_some_and(|door| door.admit_at.is_some());
-        if appointed != (waiting && invited) {
-            return Err(String::from(
-                "是否约定了接纳的时刻，与门外有对端且邀请有效不符",
-            ));
+        if appointed && !(waiting && invited) {
+            return Err(String::from("约定了接纳的时刻，门外却没有对端，或邀请无效"));
         }
         Ok(())
     }
@@ -671,18 +693,23 @@ mod tests {
     }
 
     /// 邀请一方上报的事件说明的邀请是否有效。
+    /// 邀请的发出有两种事件：`invited` 同时说明邀请已送达，`sent` 之后另有 `delivered`。
     fn standing(event: &&'static str) -> Option<bool> {
         match *event {
-            "invited" => Some(true),
+            "invited" | "sent" => Some(true),
             "link ended" => Some(false),
             _ => None,
         }
     }
 
+    fn reached(event: &&'static str) -> bool {
+        matches!(*event, "invited" | "delivered")
+    }
+
     /// 只接纳应邀而来的对端。
     fn guarded() -> Sinking {
         let usher = Usher::new(Vec::new(), Ask::Joined, Ask::Left);
-        let mut usher = Strict::new(usher.admitting_the_invited(standing, Duration::ZERO));
+        let mut usher = Strict::new(usher.admitting_the_invited(standing, reached, Duration::ZERO));
         drain(&mut usher);
         usher
     }
@@ -831,6 +858,48 @@ mod tests {
         assert_eq!(feed(&mut usher, offer()), NOTHING);
     }
 
+    #[test]
+    fn an_invitation_admits_one_peer_and_the_next_one_waits_for_another() {
+        // 邀请仍然有效时应邀而来的对端结束：该邀请到此用尽。
+        let mut usher = guarded();
+        feed(&mut usher, said("invited"));
+        feed(&mut usher, offer());
+        assert_eq!(
+            feed(&mut usher, ended()),
+            ["Above(Ended(PeerClosed))", "Below(Right(Left))"]
+        );
+        assert_eq!(feed(&mut usher, offer()), NOTHING, "它不是应邀而来");
+        assert_eq!(feed(&mut usher, said("invited")), admitted());
+
+        // 被上层要求停止的同样如此。
+        let mut usher = guarded();
+        feed(&mut usher, said("invited"));
+        feed(&mut usher, offer());
+        feed(&mut usher, stop());
+        assert_eq!(feed(&mut usher, offer()), NOTHING);
+        assert_eq!(feed(&mut usher, said("invited")), admitted());
+
+        // 对端在场期间重复发出的邀请同样随它的离开而用尽。
+        let mut usher = guarded();
+        feed(&mut usher, said("invited"));
+        feed(&mut usher, offer());
+        assert_eq!(feed(&mut usher, said("invited")), NOTHING);
+        feed(&mut usher, ended());
+        assert_eq!(feed(&mut usher, offer()), NOTHING);
+    }
+
+    #[test]
+    fn an_invitation_nobody_came_on_is_not_used_up_by_a_stop_or_an_end() {
+        let mut usher = guarded();
+        feed(&mut usher, said("invited"));
+
+        // 上层要求停止、端点报告结束时并没有应邀而来的对端。
+        assert_eq!(feed(&mut usher, stop()), ["Below(Left(Stop(Requested)))"]);
+        assert_eq!(feed(&mut usher, ended()), ["Above(Ended(PeerClosed))"]);
+
+        assert_eq!(feed(&mut usher, offer()), admitted());
+    }
+
     /// 不要求停止的一项要求。
     fn start() -> InputOf<Sinking> {
         Input::Above(SinkRequest::Start(Plan {
@@ -885,7 +954,8 @@ mod tests {
     #[test]
     fn a_peer_that_returns_uninvited_while_the_usher_stays_away_waits_outside() {
         let usher = Usher::new(Vec::new(), Ask::Joined, Ask::Left).staying_away(AWAY);
-        let mut usher: Sinking = Strict::new(usher.admitting_the_invited(standing, Duration::ZERO));
+        let mut usher: Sinking =
+            Strict::new(usher.admitting_the_invited(standing, reached, Duration::ZERO));
         drain(&mut usher);
         feed(&mut usher, said("invited"));
         feed(&mut usher, offer());
@@ -913,7 +983,7 @@ mod tests {
     /// 只接纳应邀而来的对端，已在门外的对端在邀请有效之后经过 [`SETTLE`] 才被接纳；对端此刻在门外。
     fn waiting_outside() -> Sinking {
         let usher = Usher::new(Vec::new(), Ask::Joined, Ask::Left);
-        let mut usher = Strict::new(usher.admitting_the_invited(standing, SETTLE));
+        let mut usher = Strict::new(usher.admitting_the_invited(standing, reached, SETTLE));
         drain(&mut usher);
         assert_eq!(feed_at(&mut usher, at(5), offer()), NOTHING);
         usher
@@ -940,9 +1010,50 @@ mod tests {
     }
 
     #[test]
+    fn a_peer_waiting_outside_is_admitted_only_once_the_invitation_has_reached_it() {
+        let mut usher = waiting_outside();
+
+        // 邀请已发出而尚未送达：不约定时刻。
+        assert_eq!(feed_at(&mut usher, at(10), said("sent")), NOTHING);
+        assert_eq!(usher.next_wake(), None);
+        assert_eq!(feed_at(&mut usher, at(10) + SETTLE, Input::Tick), NOTHING);
+
+        // 自送达起计时。
+        assert_eq!(feed_at(&mut usher, at(20), said("delivered")), NOTHING);
+        assert_eq!(usher.next_wake(), Some(at(20) + SETTLE));
+        assert_eq!(
+            feed_at(&mut usher, at(20) + SETTLE, Input::Tick),
+            admitted()
+        );
+    }
+
+    #[test]
+    fn word_that_an_invitation_arrived_admits_nobody_once_that_invitation_no_longer_stands() {
+        // 邀请已失效：迟到的送达不约定时刻。
+        let mut usher = waiting_outside();
+        feed_at(&mut usher, at(10), said("sent"));
+        feed_at(&mut usher, at(11), said("link ended"));
+        assert_eq!(feed_at(&mut usher, at(12), said("delivered")), NOTHING);
+        assert_eq!(usher.next_wake(), None);
+
+        // 邀请已被先来的对端用尽：它的送达迟到时，其后来的对端仍留在门外。
+        let usher = Usher::new(Vec::new(), Ask::Joined, Ask::Left);
+        let mut usher: Sinking =
+            Strict::new(usher.admitting_the_invited(standing, reached, SETTLE));
+        drain(&mut usher);
+        feed_at(&mut usher, at(10), said("sent"));
+        assert_eq!(feed_at(&mut usher, at(11), offer()), admitted());
+        feed_at(&mut usher, at(12), ended());
+        assert_eq!(feed_at(&mut usher, at(13), offer()), NOTHING);
+        assert_eq!(feed_at(&mut usher, at(14), said("delivered")), NOTHING);
+        assert_eq!(usher.next_wake(), None);
+    }
+
+    #[test]
     fn a_peer_that_comes_once_the_invitation_stands_does_not_wait_for_it_to_settle() {
         let usher = Usher::new(Vec::new(), Ask::Joined, Ask::Left);
-        let mut usher: Sinking = Strict::new(usher.admitting_the_invited(standing, SETTLE));
+        let mut usher: Sinking =
+            Strict::new(usher.admitting_the_invited(standing, reached, SETTLE));
         drain(&mut usher);
         feed_at(&mut usher, at(10), said("invited"));
         assert_eq!(usher.next_wake(), None, "门外没有对端");
@@ -1009,7 +1120,8 @@ mod tests {
     /// 对端主动要求停止之后经过 `away` 才告知邀请的一方。
     fn back_outside_while_staying_away(away: Duration) -> Sinking {
         let usher = Usher::new(Vec::new(), Ask::Joined, Ask::Left).staying_away(away);
-        let mut usher: Sinking = Strict::new(usher.admitting_the_invited(standing, SETTLE));
+        let mut usher: Sinking =
+            Strict::new(usher.admitting_the_invited(standing, reached, SETTLE));
         drain(&mut usher);
         feed(&mut usher, said("invited"));
         feed(&mut usher, offer());
@@ -1045,13 +1157,11 @@ mod tests {
 
     #[test]
     fn a_time_to_admit_that_nothing_accounts_for_does_not_pass() {
-        let mismatch = Err(String::from(
-            "是否约定了接纳的时刻，与门外有对端且邀请有效不符",
-        ));
+        let mismatch = Err(String::from("约定了接纳的时刻，门外却没有对端，或邀请无效"));
         let guarded = || {
             let usher =
                 Usher::<SinkEnd, Ask, &'static str>::new(Vec::new(), Ask::Joined, Ask::Left);
-            usher.admitting_the_invited(standing, SETTLE)
+            usher.admitting_the_invited(standing, reached, SETTLE)
         };
         let door = |usher: &mut Usher<SinkEnd, Ask, &'static str>, admit_at| {
             usher.door.as_mut().expect("设定了门").admit_at = admit_at;
@@ -1063,6 +1173,13 @@ mod tests {
         door(&mut usher, Some(at(1)));
         assert_eq!(usher.check(), mismatch);
 
+        // 邀请有效而门外没有对端，却约定了时刻。
+        let mut usher = guarded();
+        usher.handle(Instant::ORIGIN, said("invited"));
+        assert_eq!(usher.check(), Ok(()));
+        door(&mut usher, Some(at(1)));
+        assert_eq!(usher.check(), mismatch);
+
         // 门外有对端而邀请无效，却约定了时刻。
         let mut usher = guarded();
         usher.handle(Instant::ORIGIN, offer());
@@ -1070,11 +1187,11 @@ mod tests {
         door(&mut usher, Some(at(1)));
         assert_eq!(usher.check(), mismatch);
 
-        // 门外有对端且邀请有效，却没有约定时刻。
+        // 门外有对端且邀请有效：约定了时刻与否均可，邀请可能尚未送达。
         usher.handle(Instant::ORIGIN, said("invited"));
         assert_eq!(usher.check(), Ok(()));
         door(&mut usher, None);
-        assert_eq!(usher.check(), mismatch);
+        assert_eq!(usher.check(), Ok(()));
     }
 
     #[test]
@@ -1090,7 +1207,7 @@ mod tests {
     #[test]
     fn a_peer_the_upper_layer_knows_still_waiting_outside_does_not_pass() {
         let usher = Usher::<SinkEnd, Ask, &'static str>::new(Vec::new(), Ask::Joined, Ask::Left);
-        let mut usher = usher.admitting_the_invited(standing, Duration::ZERO);
+        let mut usher = usher.admitting_the_invited(standing, reached, Duration::ZERO);
         usher.handle(Instant::ORIGIN, offer());
         assert_eq!(usher.check(), Ok(()));
 
@@ -1106,7 +1223,7 @@ mod tests {
     #[test]
     fn it_guards_a_source_the_same_way() {
         let usher = Usher::<SourceEnd, Ask, &'static str>::new(Vec::new(), Ask::Joined, Ask::Left);
-        let mut usher = Strict::new(usher.admitting_the_invited(standing, Duration::ZERO));
+        let mut usher = Strict::new(usher.admitting_the_invited(standing, reached, Duration::ZERO));
         drain(&mut usher);
 
         usher.handle(
