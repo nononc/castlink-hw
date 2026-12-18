@@ -131,7 +131,7 @@ pub const RULES: &[Rule] = &[
     ),
     outside("adapters-linux", &["box-types", "box-ports"]),
     outside("ble-central", &["box-types", "box-ports"]),
-    outside("ble-bluez", &["box-types", "ble-central"]),
+    outside("ble-bluez", &["box-types", "box-ports", "ble-central"]),
     outside("mfi-identity", &["box-types", "box-ports"]),
     outside("box-sim", &["box-types", "box-model", "box-ports"]),
     outside("box-budget", &[]),
