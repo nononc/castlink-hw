@@ -15,7 +15,7 @@ use box_runtime::carplay_easyconn::{inviting_shared, InvitingShared};
 use box_runtime::presenter::Presenter;
 use box_runtime::replay::Clip;
 use box_runtime::session::{Command, Event, Origin, Side};
-use box_sim::{Full, Node, Shelf, Signer, Sim};
+use box_sim::{sweep, Full, Node, Shelf, Signer, Sim};
 use box_types::stream::Streams;
 use box_types::{Beside, Both, Passthrough, Stack};
 use browser_receiver::viewer::{self, Manner, Viewer};
@@ -107,7 +107,11 @@ struct Scene {
 /// 转接盒与放映码流的虚拟 iPhone；浏览器尚未出现。`with_car` 为真时另有一台虚拟亿连车机，它应邀接入。
 /// 会话已被要求开始。
 fn scene(seed: u64, with_car: bool) -> Scene {
-    let mut sim = Sim::new(seed);
+    scene_in(Sim::new(seed), with_car)
+}
+
+/// 同 [`scene`]，在给定的仿真中。
+fn scene_in(mut sim: Sim, with_car: bool) -> Scene {
     let (box_at, car_at) = (Sim::nth_address(0), Sim::nth_address(1));
     let ports = Beside::new(
         Beside::new(Passthrough::new(), Beside::new(Shelf::new(), Signer::new())),
@@ -131,19 +135,7 @@ fn scene(seed: u64, with_car: bool) -> Scene {
         sim.add_node("nobody", Viewer::new(idle()));
         None
     };
-    let manner = phone::Manner {
-        identity: owner(),
-        accessory: Some(accessory().public()),
-        pin: PIN.to_string(),
-        seed: counting(0x70),
-        epoch: EPOCH,
-    };
-    let clip = Clip::new(SIZE, 25, &stream(&[SPS, PPS, KEY, SECOND, THIRD])).expect("码流可用");
-    let showing = Stack::new(
-        Stack::new(Phone::new(box_at, manner), phone::Interpreter::new()),
-        Presenter::new(clip, None),
-    );
-    let phone = sim.add_node("phone", showing);
+    let phone = sim.add_node("phone", showing(box_at));
     sim.command(boxed, Command::Start);
     Scene {
         sim,
@@ -152,6 +144,22 @@ fn scene(seed: u64, with_car: bool) -> Scene {
         car,
         box_at,
     }
+}
+
+/// 已配对的虚拟 iPhone，接入 `boxed` 处的转接盒之后放映一段码流。
+fn showing(boxed: IpAddr) -> Showing {
+    let manner = phone::Manner {
+        identity: owner(),
+        accessory: Some(accessory().public()),
+        pin: PIN.to_string(),
+        seed: counting(0x70),
+        epoch: EPOCH,
+    };
+    let clip = Clip::new(SIZE, 25, &stream(&[SPS, PPS, KEY, SECOND, THIRD])).expect("码流可用");
+    Stack::new(
+        Stack::new(Phone::new(boxed, manner), phone::Interpreter::new()),
+        Presenter::new(clip, None),
+    )
 }
 
 /// 不报告窗口、逐帧解码的做法。
@@ -401,4 +409,77 @@ fn of_the_car_and_a_browser_the_one_that_comes_first_takes_the_projection() {
     scene.sim.command(scene.boxed, Command::Start);
     scene.sim.run_for(Duration::from_secs(5));
     assert_eq!(sizes(&scene.session()), [for_car]);
+}
+
+#[test]
+fn a_projection_that_starts_over_stays_with_the_sink_that_had_it() {
+    let mut scene = scene(61, true);
+    let for_car = Size {
+        width: 1904,
+        height: 672,
+    };
+    // 投屏由车机接收；浏览器打开页面，等待。
+    scene.sim.run_for(Duration::from_secs(3));
+    assert_eq!(sizes(&scene.session()), [for_car]);
+    let viewer = scene.viewer("viewer", Decoder::Frames);
+    scene.sim.run_for(Duration::from_secs(2));
+    scene.sim.take_events(viewer);
+
+    // 手机重新启动：投屏结束。重新开始之后仍由车机接收，等待的浏览器没有接替。
+    scene.sim.power_cycle(scene.phone, showing(scene.box_at));
+    scene.sim.run_for(Duration::from_millis(500));
+    scene.sim.command(scene.boxed, Command::Start);
+    scene.sim.run_for(Duration::from_secs(8));
+
+    let events = scene.session();
+    let ended = |event: &&Event| matches!(event, Event::Ended { .. });
+    assert_eq!(events.iter().filter(ended).count(), 1, "{events:?}");
+    assert_eq!(sizes(&events), [for_car]);
+    assert_eq!(pictures(&scene.sim.take_events(viewer)), []);
+}
+
+#[test]
+fn whatever_the_links_are_like_a_browser_is_shown_the_clip_and_can_leave_and_return() {
+    sweep(0..3, |seed| {
+        // 每条链路的时延、块长与窗口，各节点的时钟，计算的时延与数据报的丢失、重复，均随种子而定。
+        let mut scene = scene_in(Sim::harsh(seed), false);
+        let decoder = if seed % 2 == 0 {
+            Decoder::Frames
+        } else {
+            Decoder::Segments
+        };
+        let shown = |events: &[viewer::Event]| {
+            let frames = events.iter().filter_map(|event| match event {
+                viewer::Event::Picture { keyframe, .. } => Some(*keyframe),
+                viewer::Event::Fragment { keyframe, .. } => Some(*keyframe),
+                _ => None,
+            });
+            frames.collect::<Vec<bool>>()
+        };
+
+        // 浏览器打开页面：手机配对或验证之后投屏开始，画面持续到达，自关键帧起。
+        let viewer = scene.viewer("viewer", decoder);
+        scene.sim.run_for(Duration::from_secs(30));
+        assert!(started(&scene.session()) >= 1);
+        let first = shown(&scene.sim.take_events(viewer));
+        assert_eq!(first.first(), Some(&true), "自关键帧起");
+        scene.sim.run_for(Duration::from_secs(10));
+        let steady = shown(&scene.sim.take_events(viewer));
+        assert!(steady.len() > 40, "只有 {} 帧", steady.len());
+        assert_eq!(scene.sim.take_events(viewer), [], "连接没有断开");
+
+        // 页面关闭：投屏结束，不占用任何连接；再次打开时重新开始。
+        scene.sim.command(viewer, viewer::Command::Close);
+        scene.sim.run_for(Duration::from_secs(15));
+        let ended = |event: &Event| matches!(event, Event::Ended { .. });
+        assert!(scene.session().iter().any(ended));
+        assert_eq!(scene.connections(), 0);
+        scene.sim.command(scene.boxed, Command::Start);
+        let again = scene.viewer("again", decoder);
+        scene.sim.run_for(Duration::from_secs(30));
+        assert!(started(&scene.session()) >= 1);
+        let back = shown(&scene.sim.take_events(again));
+        assert_eq!(back.first(), Some(&true));
+        assert!(back.len() > 40, "只有 {} 帧", back.len());
+    });
 }

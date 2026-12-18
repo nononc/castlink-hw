@@ -6,17 +6,24 @@
 //! - 任何一方报告能力而此刻没有当选的一方时，它当选：它的能力向上报告，此后会话的要求只下达给它，
 //!   只有它的报告向上传递。
 //! - 另一方在此期间报告的能力予以保留，不向上报告；它报告结束时不再保留。它的其他报告不向上传递。
-//! - 当选的一方报告结束，或会话要求停止时，它不再当选。此时另一方有保留的能力的，随即当选，
-//!   该能力向上报告；被要求停止的一方的对端仍在时，它此后再次报告的能力予以保留。
+//! - 当选的一方报告结束时，它不再当选。此时另一方有保留的能力的，随即当选，该能力向上报告。
+//! - 会话要求停止时（例如内容源一侧的对端重新接入，投屏重新开始），当选的一方同样不再当选，但在
+//!   [`RETURN`] 之内保有优先：它在此期间再次报告能力时重新当选，另一方保留的能力继续保留。
+//!   投屏因此不因一次重新开始而由一个接收端换到另一个。期限已过、或它在此期间报告结束时，
+//!   另一方保留的能力才向上报告。
 //! - 没有当选的一方时，会话的要求无处下达，予以丢弃。
 
 use alloc::collections::VecDeque;
 use alloc::string::String;
 use core::convert::Infallible;
+use core::time::Duration;
 
 use box_model::capability::SinkOffer;
 use box_model::endpoint::{SinkEnd, SinkNotice, SinkRequest};
 use box_types::{Both, Either, Input, InputOf, Instant, Machine, Output, OutputOf};
+
+/// 会话要求当选的一方停止之后，它在这段时间之内再次报告能力时重新当选。
+pub const RETURN: Duration = Duration::from_secs(10);
 
 /// 下方的两个接收端之一。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -42,6 +49,8 @@ pub struct Alternate {
     chosen: Option<Side>,
     /// 没有当选的一方已报告而尚未向上报告的能力。至多一方有。
     held: Option<(Side, SinkOffer)>,
+    /// 被会话要求停止的一方，以及它保有优先的期限。
+    stopped: Option<(Side, Instant)>,
 }
 
 impl Alternate {
@@ -74,15 +83,35 @@ impl Alternate {
         }
     }
 
+    /// 保有优先的期限已过：另一方保留的能力向上报告。
+    fn expire(&mut self, now: Instant) {
+        if self.stopped.is_some_and(|(_, until)| until <= now) {
+            self.stopped = None;
+            self.promote();
+        }
+    }
+
     /// 下方的一方报告了一件事。
     fn reported(&mut self, side: Side, notice: SinkNotice) {
-        if self.chosen.is_none() && matches!(notice, SinkNotice::Offer(_)) {
+        // 另一方保有优先期间，该方不当选。
+        let yields = self.stopped.is_some_and(|(stopped, _)| stopped != side);
+        if self.chosen.is_none() && !yields && matches!(notice, SinkNotice::Offer(_)) {
             self.chosen = Some(side);
+            self.stopped = None;
         }
         let chosen = self.chosen == Some(side);
         match notice {
             SinkNotice::Offer(offer) if !chosen => self.held = Some((side, offer)),
-            SinkNotice::Ended(_) if !chosen => self.held = None,
+            SinkNotice::Ended(_) if !chosen => {
+                if self.held.as_ref().is_some_and(|(held, _)| *held == side) {
+                    self.held = None;
+                }
+                // 保有优先的一方的对端已离开：不再等待它。
+                if self.stopped.is_some_and(|(stopped, _)| stopped == side) {
+                    self.stopped = None;
+                    self.promote();
+                }
+            }
             SinkNotice::Ended(reason) => {
                 self.chosen = None;
                 self.report(SinkNotice::Ended(reason));
@@ -99,7 +128,8 @@ impl Machine for Alternate {
     type Up = SinkEnd;
     type Job = Infallible;
 
-    fn handle(&mut self, _now: Instant, input: InputOf<Self>) {
+    fn handle(&mut self, now: Instant, input: InputOf<Self>) {
+        self.expire(now);
         match input {
             Input::Below(Either::Left(notice)) => self.reported(Side::Left, notice),
             Input::Below(Either::Right(notice)) => self.reported(Side::Right, notice),
@@ -111,7 +141,7 @@ impl Machine for Alternate {
                 self.ask(side, request);
                 if stops {
                     self.chosen = None;
-                    self.promote();
+                    self.stopped = Some((side, now + RETURN));
                 }
             }
             Input::Tick => {}
@@ -122,11 +152,27 @@ impl Machine for Alternate {
         self.outputs.pop_front()
     }
 
-    /// 保留的能力不属于当选的一方。
+    /// 有保留的能力而另一方保有优先时，期限到达时须把该能力向上报告。
+    fn next_wake(&self) -> Option<Instant> {
+        let waiting = self.held.is_some();
+        self.stopped.filter(|_| waiting).map(|(_, until)| until)
+    }
+
+    /// 保留的能力不属于当选的一方；有当选的一方时没有保有优先的一方；
+    /// 没有当选的一方而有保留的能力时，另一方保有优先。
     fn check(&self) -> Result<(), String> {
         let held = self.held.as_ref().map(|(side, _)| *side);
-        if held.is_some() && held.map(Side::other) != self.chosen {
-            return Err(String::from("保留的能力属于当选的一方，或没有当选的一方"));
+        let stopped = self.stopped.map(|(side, _)| side);
+        if held.is_some() && held == self.chosen {
+            return Err(String::from("保留的能力属于当选的一方"));
+        }
+        if self.chosen.is_some() && stopped.is_some() {
+            return Err(String::from("已有当选的一方，却仍有保有优先的一方"));
+        }
+        if self.chosen.is_none() && held.is_some() && held.map(Side::other) != stopped {
+            return Err(String::from(
+                "没有当选的一方，另一方也不保有优先，却有保留的能力",
+            ));
         }
         Ok(())
     }
@@ -335,27 +381,127 @@ mod tests {
         assert_eq!(machine.inner().chosen(), None);
     }
 
-    #[test]
-    fn a_stop_is_passed_to_the_chosen_side_and_lets_the_waiting_side_take_over() {
+    /// 在给定的时刻交付一项输入，返回由此产生的动作。
+    fn feed_at(
+        machine: &mut Strict<Alternate>,
+        at: Duration,
+        input: InputOf<Alternate>,
+    ) -> Vec<String> {
+        let now = Instant::from_origin(at);
+        machine.handle(now, input);
+        let mut seen = Vec::new();
+        while let Some(output) = machine.poll_output(now) {
+            seen.push(format!("{output:?}"));
+        }
+        seen
+    }
+
+    /// 左边当选，右边的能力予以保留；会话在时刻零要求停止。
+    fn stopped_with_the_other_waiting() -> Strict<Alternate> {
         let mut machine = alternate();
         feed(&mut machine, left(SinkNotice::Offer(offer(1))));
         feed(&mut machine, right(SinkNotice::Offer(offer(2))));
+        assert_eq!(feed(&mut machine, stop()), ["Below(Left(Stop(Requested)))"]);
+        assert_eq!(machine.inner().chosen(), None);
+        machine
+    }
 
+    #[test]
+    fn a_side_that_was_stopped_and_offers_again_in_time_is_chosen_again() {
+        let mut machine = stopped_with_the_other_waiting();
+        let wake = Instant::from_origin(RETURN);
+        assert_eq!(machine.next_wake(), Some(wake));
+
+        // 被要求停止的一方在期限之内再次报告能力：重新当选，另一方继续等待。
+        let again = RETURN - Duration::from_millis(1);
         assert_eq!(
-            feed(&mut machine, stop()),
-            [String::from("Below(Left(Stop(Requested)))"), offered(2)]
+            feed_at(&mut machine, again, left(SinkNotice::Offer(offer(3)))),
+            [offered(3)]
         );
-        assert_eq!(machine.inner().chosen(), Some(Side::Right));
+        assert_eq!(machine.inner().chosen(), Some(Side::Left));
+        assert_eq!(machine.next_wake(), None);
+        assert_eq!(feed_at(&mut machine, RETURN * 2, Input::Tick), NOTHING);
 
-        // 被要求停止的一方的对端仍在：它再次报告的能力予以保留。
+        // 它结束时另一方才接替。
         assert_eq!(
-            feed(&mut machine, left(SinkNotice::Offer(offer(3)))),
+            feed_at(&mut machine, RETURN * 2, left(ended())),
+            [String::from("Above(Ended(PeerClosed))"), offered(2)]
+        );
+        assert_eq!(RETURN, Duration::from_secs(10));
+    }
+
+    #[test]
+    fn a_side_that_was_stopped_and_does_not_return_in_time_yields_to_the_waiting_side() {
+        let mut machine = stopped_with_the_other_waiting();
+
+        // 期限之内另一方再次报告的能力取代先前保留的，仍不向上报告。
+        let before = RETURN - Duration::from_millis(1);
+        assert_eq!(
+            feed_at(&mut machine, before, right(SinkNotice::Offer(offer(4)))),
             NOTHING
         );
+        assert_eq!(feed_at(&mut machine, before, Input::Tick), NOTHING);
+
+        assert_eq!(feed_at(&mut machine, RETURN, Input::Tick), [offered(4)]);
+        assert_eq!(machine.inner().chosen(), Some(Side::Right));
+        assert_eq!(machine.next_wake(), None);
+
+        // 先前的一方此后才再次报告能力：由它等待。
         assert_eq!(
-            feed(&mut machine, stop()),
-            [String::from("Below(Right(Stop(Requested)))"), offered(3)]
+            feed_at(&mut machine, RETURN, left(SinkNotice::Offer(offer(5)))),
+            NOTHING
         );
+    }
+
+    #[test]
+    fn a_side_that_was_stopped_and_then_ends_yields_at_once() {
+        let mut machine = stopped_with_the_other_waiting();
+
+        // 它的对端已离开：它的结束不向上报告（会话已要求它停止），另一方随即接替。
+        assert_eq!(feed(&mut machine, left(ended())), [offered(2)]);
+        assert_eq!(machine.inner().chosen(), Some(Side::Right));
+
+        // 等待的一方在期限之内结束时不再等待；期限到达时没有可接替的。
+        let mut machine = stopped_with_the_other_waiting();
+        assert_eq!(feed(&mut machine, right(ended())), NOTHING);
+        assert_eq!(machine.next_wake(), None, "没有保留的能力时不必唤醒");
+        // 被要求停止的一方仍保有优先：等待的一方再来时继续等待，到期限才接替。
+        let later = Duration::from_secs(1);
+        assert_eq!(
+            feed_at(&mut machine, later, right(SinkNotice::Offer(offer(6)))),
+            NOTHING
+        );
+        assert_eq!(machine.inner().chosen(), None);
+        assert_eq!(feed_at(&mut machine, RETURN, Input::Tick), [offered(6)]);
+    }
+
+    #[test]
+    fn once_the_time_is_over_whichever_side_offers_first_is_chosen() {
+        let mut machine = alternate();
+        feed(&mut machine, left(SinkNotice::Offer(offer(1))));
+        feed(&mut machine, stop());
+        assert_eq!(machine.next_wake(), None, "没有等待的一方");
+
+        // 期限之内另一方报告能力：予以保留，到期限时向上报告。
+        let mut waiting = alternate();
+        feed(&mut waiting, left(SinkNotice::Offer(offer(1))));
+        feed(&mut waiting, stop());
+        assert_eq!(
+            feed_at(
+                &mut waiting,
+                Duration::from_secs(1),
+                right(SinkNotice::Offer(offer(2)))
+            ),
+            NOTHING
+        );
+        assert_eq!(feed_at(&mut waiting, RETURN, Input::Tick), [offered(2)]);
+
+        // 期限已过之后另一方才报告能力：随即当选。
+        assert_eq!(
+            feed_at(&mut machine, RETURN, right(SinkNotice::Offer(offer(3)))),
+            [offered(3)]
+        );
+        assert_eq!(machine.inner().chosen(), Some(Side::Right));
     }
 
     #[test]
@@ -395,16 +541,33 @@ mod tests {
     }
 
     #[test]
-    fn an_offer_held_for_the_chosen_side_or_for_nobody_does_not_pass() {
-        let broken = Err(String::from("保留的能力属于当选的一方，或没有当选的一方"));
+    fn an_offer_held_or_a_priority_kept_that_nothing_accounts_for_does_not_pass() {
+        let broken = |text: &str| Err(String::from(text));
+        let until = Instant::from_origin(RETURN);
         let mut machine = Alternate::new();
         assert_eq!(machine.check(), Ok(()));
 
+        // 没有当选的一方，也没有保有优先的一方，却有保留的能力。
         machine.held = Some((Side::Left, offer(1)));
-        assert_eq!(machine.check(), broken);
-        machine.chosen = Some(Side::Left);
-        assert_eq!(machine.check(), broken);
-        machine.chosen = Some(Side::Right);
+        let unaccounted = "没有当选的一方，另一方也不保有优先，却有保留的能力";
+        assert_eq!(machine.check(), broken(unaccounted));
+        // 保有优先的正是有保留的能力的一方。
+        machine.stopped = Some((Side::Left, until));
+        assert_eq!(machine.check(), broken(unaccounted));
+        machine.stopped = Some((Side::Right, until));
         assert_eq!(machine.check(), Ok(()));
+
+        // 已有当选的一方，却仍有保有优先的一方。
+        machine.chosen = Some(Side::Right);
+        assert_eq!(
+            machine.check(),
+            broken("已有当选的一方，却仍有保有优先的一方")
+        );
+        machine.stopped = None;
+        assert_eq!(machine.check(), Ok(()));
+
+        // 保留的能力属于当选的一方。
+        machine.chosen = Some(Side::Left);
+        assert_eq!(machine.check(), broken("保留的能力属于当选的一方"));
     }
 }

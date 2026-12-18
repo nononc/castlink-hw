@@ -14,8 +14,8 @@ use box_sim::{Node, Sim};
 use box_types::Instant;
 use browser_receiver::fmp4::Track;
 use browser_receiver::page;
-use browser_receiver::sink::{Browser, Settings};
-use browser_receiver::viewer::{Command, Event, Manner, Viewer};
+use browser_receiver::sink::{Browser, Settings, SILENCE};
+use browser_receiver::viewer::{Command, Event, Manner, Viewer, PING};
 use browser_receiver::wire::Decoder;
 use bytes::Bytes;
 use link_http::server::Server;
@@ -294,6 +294,25 @@ fn a_viewer_that_closes_is_gone_and_the_box_reports_the_end_after_a_while() {
         [SinkNotice::Ended(EndReason::Requested)]
     );
     assert_eq!(scene.sim.machine(scene.boxed).connections(), 0);
+}
+
+#[test]
+fn a_viewer_that_keeps_watching_asks_every_second_and_is_not_taken_for_gone() {
+    let mut scene = scene(Manner {
+        decoder: Decoder::Frames,
+        view: None,
+    });
+    scene.joined();
+    scene.sim.take_events(scene.viewer);
+    scene.sim.take_events(scene.boxed);
+
+    // 远长于转接盒容许观众没有消息的时长。
+    scene.sim.run_for(SILENCE * 3);
+
+    assert_eq!(scene.sim.take_events(scene.viewer), [], "连接没有被关闭");
+    assert_eq!(scene.sim.take_events(scene.boxed), []);
+    assert_eq!(scene.sim.machine(scene.boxed).viewers(), 1);
+    assert_eq!(PING, Duration::from_secs(1));
 }
 
 #[test]

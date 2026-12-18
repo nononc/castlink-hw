@@ -2,13 +2,15 @@
 //! 报告就绪，接收画面与声音，并按命令回传触控。
 //!
 //! 下方是字节流；上方是命令（[`Command`]）与事件（[`Event`]）。它不解码：画面与声音原样上报，
-//! 由用例核对。连接断开时上报 [`Event::Gone`]，不自行重新连接。
+//! 由用例核对。就绪之后每隔 [`PING`] 探询一次，转接盒据此得知它仍在。连接断开时上报 [`Event::Gone`]，
+//! 不自行重新连接。
 
 use alloc::collections::VecDeque;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use core::convert::Infallible;
 use core::net::SocketAddr;
+use core::time::Duration;
 
 use box_model::video::Size;
 use box_types::stream::{ConnId, ConnectRequest, Notice, Request, Streams};
@@ -19,6 +21,8 @@ use serde_json::{json, Value};
 
 use crate::wire::{self, Decoder};
 
+/// 就绪之后相邻两次探询的间隔，与接收页面相同。
+pub const PING: Duration = Duration::from_secs(1);
 /// 握手所用的密钥：虚拟的浏览器每次使用同一个。
 const KEY: &str = "dGhlIHNhbXBsZSBub25jZQ==";
 /// 转接盒发来的一条消息的字节数上限。
@@ -85,6 +89,8 @@ struct Open {
     /// 握手的应答尚未到齐时已到达的字节；到齐之后为 `None`。
     answer: Option<BytesMut>,
     frames: websocket::Decoder,
+    /// 下一次探询的时刻；尚未就绪时没有。
+    ping_at: Option<Instant>,
 }
 
 /// 虚拟的浏览器。
@@ -209,7 +215,7 @@ impl Viewer {
     }
 
     /// 连接上到达了字节。
-    fn received(&mut self, bytes: &[u8]) {
+    fn received(&mut self, now: Instant, bytes: &[u8]) {
         let Some(open) = &mut self.open else {
             return;
         };
@@ -234,6 +240,7 @@ impl Viewer {
                 fields.insert("viewW".to_string(), json!(view.width));
                 fields.insert("viewH".to_string(), json!(view.height));
             }
+            open.ping_at = Some(now + PING);
             self.say(&ready);
         } else {
             open.frames.push(bytes);
@@ -258,7 +265,7 @@ impl Machine for Viewer {
     type Up = Control<Command, Event>;
     type Job = Infallible;
 
-    fn handle(&mut self, _now: Instant, input: InputOf<Self>) {
+    fn handle(&mut self, now: Instant, input: InputOf<Self>) {
         match input {
             Input::Above(Command::Open { to }) => {
                 self.host = to.to_string();
@@ -287,13 +294,28 @@ impl Machine for Viewer {
                     unsent,
                     answer: Some(BytesMut::new()),
                     frames: websocket::Decoder::new(Role::Client, MOST_MESSAGE),
+                    ping_at: None,
                 });
             }
             Input::Below(Notice::ConnectFailed { .. }) => self.report(Event::Gone),
-            Input::Below(Notice::Data { bytes, .. }) => self.received(&bytes),
+            Input::Below(Notice::Data { bytes, .. }) => self.received(now, &bytes),
             Input::Below(Notice::Closed { .. }) => self.gone(),
             Input::Below(Notice::Accepted { .. }) | Input::Tick => {}
         }
+        // 探询的时刻已到：带上此刻距时刻起点的毫秒数。
+        let due = self.open.as_mut().and_then(|open| {
+            let at = open.ping_at.filter(|at| *at <= now)?;
+            open.ping_at = Some(at + PING);
+            Some(now.since_origin().as_millis())
+        });
+        if let Some(millis) = due {
+            let millis = u64::try_from(millis).unwrap_or(u64::MAX);
+            self.say(&json!({"type": "ping", "t0": millis}));
+        }
+    }
+
+    fn next_wake(&self) -> Option<Instant> {
+        self.open.as_ref().and_then(|open| open.ping_at)
     }
 
     fn poll_output(&mut self, _now: Instant) -> Option<OutputOf<Self>> {
