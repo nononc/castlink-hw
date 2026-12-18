@@ -164,6 +164,11 @@ impl Call {
         }
     }
 
+    /// 该呼叫所属的手机的标识。
+    pub(super) fn owner(&self) -> &[u8] {
+        &self.owner
+    }
+
     /// 该呼叫是否属于标识为 `phone` 的手机。
     pub(super) fn belongs_to(&self, phone: &[u8]) -> bool {
         self.owner == phone

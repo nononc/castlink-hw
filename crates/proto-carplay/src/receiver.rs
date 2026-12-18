@@ -27,8 +27,9 @@
 //! （见 [`info::SIZES`]）时，以协商失败结束（[`EndReason::NegotiationFailed`]）。
 //! 没有呼叫时下达的计划已经过时，予以忽略。
 //!
-//! 投屏期间计划变更时，当前呼叫所依据的能力表已经失效：关闭其名下的连接，等待手机重新接入并构成新的呼叫，
-//! 其间不向上层报告；超过 [`RETURN_LIMIT`] 仍未接入时，以对端不再应答结束（[`EndReason::Timeout`]）。
+//! 投屏期间计划变更时，当前呼叫所依据的能力表已经失效：关闭其名下的连接，等待该手机重新接入并构成新的呼叫，
+//! 其间不向上层报告，另一部手机的控制连接通过验证时予以关闭；超过 [`RETURN_LIMIT`] 仍未接入时，
+//! 以对端不再应答结束（[`EndReason::Timeout`]）。
 //!
 //! 呼叫与计划齐备之后，手机应当随即打开画面流。以一部真实的手机联调时见到过另一种情形：手机保持连接、
 //! 应答各项请求，却始终不打开画面流，也不会自行离开；手机不待邀请自行再来时即是如此，是否另有其他起因
@@ -178,6 +179,14 @@ pub const SCREEN_LIMIT: Duration = Duration::from_secs(20);
 /// 投屏期间控制连接上每 2 秒有一条请求到达，画面连接上至少每秒有一条记录到达。
 pub const ALIVE: Duration = Duration::from_secs(6);
 
+/// 计划变更、当前呼叫被关闭之后，正在等待其重新接入的手机。
+struct Away {
+    /// 当前呼叫被关闭的时刻。
+    since: Instant,
+    /// 该手机的标识。
+    owner: Vec<u8>,
+}
+
 /// 配对记录边界：已配对的手机有变化时，上层把整份记录交给下层保存。没有报告，没有通道。
 pub enum Records {}
 
@@ -279,8 +288,8 @@ pub struct Receiver {
     outputs: VecDeque<OutputOf<Receiver>>,
     /// 按会话下达的计划生成的能力表。
     profile: Option<Profile>,
-    /// 计划变更、当前呼叫被关闭的时刻：自该时刻起等待手机重新接入。
-    returning: Option<Instant>,
+    /// 计划变更、当前呼叫被关闭之后，正在等待其重新接入的手机。
+    returning: Option<Away>,
     /// 当前呼叫与计划齐备的时刻：自该时刻起等待手机打开画面流。该呼叫已经打开过画面流时没有。
     expecting: Option<Instant>,
     /// 车机的界面当前处于夜间模式。
@@ -429,8 +438,12 @@ impl Receiver {
             return;
         }
         if self.profile.replace(profile).is_some() {
-            self.hang_up();
-            self.returning.get_or_insert(now);
+            // 已在等待手机重新接入时没有呼叫：仍等待同一部手机，自先前的时刻起计。
+            if let Some(call) = &self.desk.call {
+                let owner = call.owner().to_vec();
+                self.hang_up();
+                self.returning = Some(Away { since: now, owner });
+            }
             return;
         }
         // 第一份计划：此刻不在等待手机重新接入，因而有呼叫。
@@ -446,7 +459,8 @@ impl Receiver {
     /// 到达唤醒时刻的处理：等待手机重新接入、或等待手机打开画面流超过时限时，以对端不再应答结束；
     /// 需要再次向手机请求关键帧时，发出请求。
     fn advance(&mut self, now: Instant) {
-        let returning = self.returning.map(|since| since + RETURN_LIMIT);
+        let returning = self.returning.as_ref();
+        let returning = returning.map(|away| away.since + RETURN_LIMIT);
         let expecting = self.expecting.map(|since| since + SCREEN_LIMIT);
         if returning.or(expecting).is_some_and(|by| now >= by) {
             return self.end(EndReason::Timeout);
@@ -678,7 +692,7 @@ impl Receiver {
     /// 该控制连接通过验证，构成当前呼叫。先前的呼叫被取代，其名下的连接全部关闭；
     /// 先前没有呼叫、也不在等待手机重新接入时，向上层报告能力。
     /// 该连接早于当前呼叫的控制连接建立时，不能取代当前呼叫，予以关闭；该连接属于另一部手机，
-    /// 而当前呼叫的手机在 [`ALIVE`] 之内有字节到达时，同样予以关闭。
+    /// 而当前呼叫的手机在 [`ALIVE`] 之内有字节到达，或正在等待先前的手机重新接入时，同样予以关闭。
     fn promote(&mut self, now: Instant, conn: ConnId, verified: Verified) {
         let arrival = |conn| self.desk.links.iter().position(|link| link.id == conn);
         let call = self.desk.call.as_ref();
@@ -688,6 +702,10 @@ impl Receiver {
         }
         let another = call.filter(|call| !call.belongs_to(&verified.phone));
         if another.is_some_and(|call| now < call.heard + ALIVE) {
+            return self.dismiss(conn);
+        }
+        let awaited = self.returning.as_ref();
+        if awaited.is_some_and(|away| away.owner != verified.phone) {
             return self.dismiss(conn);
         }
         let Some(phone) = self.desk.link_mut(conn).map(|link| link.from) else {
@@ -829,7 +847,8 @@ impl Machine for Receiver {
     }
 
     fn next_wake(&self) -> Option<Instant> {
-        let returning = self.returning.map(|since| since + RETURN_LIMIT);
+        let returning = self.returning.as_ref();
+        let returning = returning.map(|away| away.since + RETURN_LIMIT);
         let expecting = self.expecting.map(|since| since + SCREEN_LIMIT);
         let call = self.desk.call.as_ref().and_then(Call::next_wake);
         [returning, expecting, call].into_iter().flatten().min()
@@ -842,7 +861,7 @@ impl Machine for Receiver {
         if self.desk.doubled() {
             return Err(String::from("同一条连接被记录了两次"));
         }
-        let broken = match (&self.desk.call, &self.profile, self.returning) {
+        let broken = match (&self.desk.call, &self.profile, &self.returning) {
             (_, None, _) if self.hold.taken() => "没有计划，却持有主声音",
             (None, _, _) if self.hold == Hold::Held => "没有呼叫，却记录了手机对主声音归配件的声明",
             (None, Some(_), None) => "有计划，却没有呼叫，也不在等待手机重新接入",

@@ -188,9 +188,12 @@ fn a_plan_or_a_wait_that_nothing_accounts_for_does_not_pass() {
         Err(String::from("没有计划，却在等待手机重新接入"))
     );
     for with_plan in [calling(), projecting()] {
+        let away = Away {
+            since: Instant::ORIGIN,
+            owner: Vec::from(*b"phone"),
+        };
         assert_eq!(
-            broken(with_plan, |receiver| receiver.returning =
-                Some(Instant::ORIGIN)),
+            broken(with_plan, |receiver| receiver.returning = Some(away)),
             Err(String::from("有呼叫，却仍在等待手机重新接入"))
         );
     }

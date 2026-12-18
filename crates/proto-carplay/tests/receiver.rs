@@ -1038,6 +1038,50 @@ fn a_phone_that_does_not_return_after_a_changed_plan_is_given_up() {
 }
 
 #[test]
+fn only_the_phone_that_was_hung_up_on_can_return_after_a_changed_plan() {
+    let (mut driven, mut phone) = Driven::started(knowing(&[owner(), passenger()]), plan());
+    projecting(&mut driven, &mut phone);
+    driven.command(SourceRequest::Start(plan_of(Codec::H264, SMALLER)));
+    driven.asked();
+    driven.reported();
+
+    // 另一部手机在等待期间通过验证：予以关闭，等待继续，时限不变。
+    driven.pass(Duration::from_secs(10));
+    turned_away(&mut driven);
+    assert_eq!(
+        driven.wakes_in(),
+        Some(RETURN_LIMIT - Duration::from_secs(10))
+    );
+
+    // 等待期间计划再次变更之后，等待的仍是原先的手机。
+    driven.command(SourceRequest::Start(plan()));
+    turned_away(&mut driven);
+
+    // 原先的手机重新接入：继续投屏，不再报告能力。
+    let mut again = Phone::connect(&mut driven, owner());
+    assert!(again.verify(&mut driven));
+    assert_eq!(driven.reported(), []);
+    assert_eq!(driven.asked(), []);
+    assert_eq!(driven.wakes_in(), Some(SCREEN_LIMIT));
+}
+
+#[test]
+fn once_the_wait_for_the_return_is_given_up_another_phone_is_admitted() {
+    let (mut driven, mut phone) = Driven::started(knowing(&[owner(), passenger()]), plan());
+    projecting(&mut driven, &mut phone);
+    driven.reported();
+    driven.command(SourceRequest::Start(plan_of(Codec::H264, SMALLER)));
+    driven.pass(RETURN_LIMIT);
+    assert_eq!(driven.reported(), [SourceNotice::Ended(EndReason::Timeout)]);
+    driven.asked();
+
+    let mut other = Phone::connect(&mut driven, passenger());
+    assert!(other.verify(&mut driven));
+    assert_eq!(driven.reported(), [offer()]);
+    assert_eq!(driven.asked(), []);
+}
+
+#[test]
 fn a_phone_that_never_opens_the_screen_stream_is_given_up() {
     let (mut driven, mut phone) = Driven::ready();
     assert_eq!(driven.wakes_in(), Some(SCREEN_LIMIT));
