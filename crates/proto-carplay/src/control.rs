@@ -8,6 +8,7 @@
 //! | `OPTIONS` | 任何时候 | 应答此处支持的各种方法 |
 //! | `POST /pair-setup` | 加密之前 | 配对的一步 |
 //! | `POST /pair-verify` | 加密之前 | 验证的一步 |
+//! | `POST /auth-setup` | 任何时候 | 会话内的配件认证（见 [`crate::attest`]）：交给上层向配件身份取证书与签名 |
 //! | `GET /info`、`POST /info` | 任何时候 | 交给上层：能力表 |
 //! | `SETUP` | 加密之后 | 交给上层：建立会话或打开若干路流 |
 //! | `RECORD` | 加密之后 | 交给上层：开始 |
@@ -16,7 +17,7 @@
 //! | `TEARDOWN` | 任何时候 | 交给上层：关闭若干路流或整个会话 |
 //! | 其余 | 任何时候 | 应答 501 |
 //!
-//! 请求按顺序逐条处理：配对、验证交出的计算尚未返回，或交给上层的请求尚未得到答复时，暂不处理下一条请求，
+//! 请求按顺序逐条处理：配对、验证交出的计算尚未返回，配件身份或上层尚未答复时，暂不处理下一条请求，
 //! 其间到达的字节予以保留，至多保留 [`MOST_HELD`]。
 //! 不应在当前阶段出现的请求、无法解析的报文与正文、无法解密的帧、超出保留上限的字节，均使该连接到此结束。
 //!
@@ -31,6 +32,7 @@ use core::mem;
 
 use bytes::{Bytes, BytesMut};
 
+use crate::attest::{self, Exchange};
 use crate::entropy::Random;
 use crate::pairing::setup::{Fresh, Paired, Setup};
 use crate::pairing::verify::{Verified, Verify};
@@ -123,6 +125,8 @@ pub enum Event {
     Paired(Paired),
     /// 验证通过：该连接此后加密，各条流的密钥由此处的共享值派生。
     Verified(Verified),
+    /// 手机要求会话内的配件认证：向配件身份取证书与对这份摘要的签名，结果交给 [`Control::attested`]。
+    Attest([u8; attest::KEY]),
     /// 手机的一条请求，答复交给 [`Control::answer`]。
     Asked(Asked),
     /// 该连接到此结束，应予关闭。只报告一次，此后不再有其他事件。
@@ -184,6 +188,8 @@ enum Waiting {
     Setup(Reply),
     /// 验证的一次计算。
     Verify(Reply),
+    /// 配件身份给出的证书与签名。
+    Attest(Reply, Exchange),
     /// 上层对一条请求的答复。
     Answer(Reply),
 }
@@ -277,6 +283,26 @@ impl Control {
         self.settle(done);
     }
 
+    /// 配件身份对 [`Event::Attest`] 的答复：证书与签名。配件身份无法给出时为 `None`，应答 501，
+    /// 与不支持该请求时相同。不在等待该答复时不处理。
+    pub fn attested(&mut self, proof: Option<(&[u8], &[u8])>) {
+        let (reply, exchange) = match mem::replace(&mut self.waiting, Waiting::Nothing) {
+            Waiting::Attest(reply, exchange) => (reply, exchange),
+            other => {
+                self.waiting = other;
+                return;
+            }
+        };
+        let sent = match proof {
+            Some((certificate, signature)) => {
+                let body = exchange.response(certificate, signature);
+                self.respond(&reply, Some((UNSPECIFIED, body)))
+            }
+            None => self.send(&reply, 501, "Not Implemented", None),
+        };
+        self.settle(sent);
+    }
+
     /// 上层对 [`Event::Asked`] 的答复：有内容时编码为属性列表，没有时回复一个空的应答。不在等待答复时不处理。
     pub fn answer(&mut self, answer: Option<Value>) {
         let reply = match mem::replace(&mut self.waiting, Waiting::Nothing) {
@@ -349,6 +375,14 @@ impl Control {
                     .verify
                     .request(&request.body, keys.identity, keys.known, fresh);
                 return self.paired(step, reply, Waiting::Verify);
+            }
+            ("POST", "/auth-setup") => {
+                let mut secret = [0; attest::KEY];
+                random.fill(&mut secret);
+                let exchange = attest::exchange(&request.body, secret).ok_or(Failure::Malformed)?;
+                self.events.push_back(Event::Attest(exchange.challenge()));
+                self.waiting = Waiting::Attest(reply, exchange);
+                return Ok(());
             }
             ("GET" | "POST", "/info") => Asked::Info,
             ("SETUP", _) if sealed => Asked::Setup(plist::parse(&request.body)?),

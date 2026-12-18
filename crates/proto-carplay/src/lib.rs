@@ -17,6 +17,7 @@
 
 extern crate alloc;
 
+pub mod attest;
 pub mod audio;
 pub mod control;
 mod crypt;

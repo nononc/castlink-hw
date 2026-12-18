@@ -18,6 +18,7 @@ use box_model::status::EndReason;
 use box_model::video::{Codec, Size, VideoConfig, VideoFrame};
 use box_sim::Rng;
 use box_types::datagram;
+use box_types::identity;
 use box_types::stream::{ConnId, Notice, Request};
 use box_types::{Either, Input, InputOf, Instant, Job, Machine, Output, Segments, Strict, Top};
 use bytes::{Bytes, BytesMut};
@@ -29,8 +30,8 @@ use proto_carplay::modes::{self, Entity};
 use proto_carplay::pairing::{phone, Identity, Phones};
 use proto_carplay::plist::{self, Value};
 use proto_carplay::receiver::{
-    sound_ports, Receiver, Task, CONTROL, EVENTS, MOST_UNSENT, MOST_UNVERIFIED, RECORD_LIMIT,
-    RETURN_LIMIT, SCREEN, TIMING,
+    sound_ports, Receiver, Task, CONTROL, EVENTS, MOST_ATTESTING, MOST_UNSENT, MOST_UNVERIFIED,
+    RECORD_LIMIT, RETURN_LIMIT, SCREEN, TIMING,
 };
 use proto_carplay::rtsp::{self, Response, Version};
 use proto_carplay::screen::{self, Writer};
@@ -258,6 +259,8 @@ struct Driven {
     datagrams: Vec<datagram::Request>,
     /// 交给下层保存的配对记录，按先后顺序。
     kept: Vec<Phones>,
+    /// 向配件身份提出的要求，按先后顺序。
+    attests: Vec<identity::Request>,
     /// 等待执行的计算。
     tasks: VecDeque<Task>,
     /// 计算不立即执行，保留在 `tasks` 中。
@@ -275,6 +278,7 @@ impl Driven {
             asked: Vec::new(),
             datagrams: Vec::new(),
             kept: Vec::new(),
+            attests: Vec::new(),
             tasks: VecDeque::new(),
             holding: false,
         };
@@ -328,7 +332,10 @@ impl Driven {
                     Output::Below(Either::Left(Either::Right(request))) => {
                         self.datagrams.push(request);
                     }
-                    Output::Below(Either::Right(phones)) => self.kept.push(phones),
+                    Output::Below(Either::Right(Either::Left(phones))) => self.kept.push(phones),
+                    Output::Below(Either::Right(Either::Right(request))) => {
+                        self.attests.push(request);
+                    }
                     Output::Job(task) => self.tasks.push_back(task),
                 }
             }
@@ -353,6 +360,16 @@ impl Driven {
 
     fn below(&mut self, notice: Notice) {
         self.feed(Input::Below(Either::Left(Either::Left(notice))));
+    }
+
+    /// 配件身份给出一项答复。
+    fn identified(&mut self, notice: identity::Notice) {
+        self.feed(Input::Below(Either::Right(Either::Right(notice))));
+    }
+
+    /// 向配件身份提出的、尚未被用例取走的要求。
+    fn attests(&mut self) -> Vec<identity::Request> {
+        mem::take(&mut self.attests)
     }
 
     /// 手机在某个端口上建立连接，给出连接的编号。
@@ -3630,4 +3647,188 @@ fn a_projection_that_is_showing_and_has_nothing_to_do_allocates_nothing() {
     });
 
     assert_eq!(usage.allocations, 0);
+}
+
+/// 手机在一次配件认证中的临时私钥。
+const ATTESTING_SECRET: [u8; 32] = [0x5A; 32];
+
+/// 手机要求配件认证的请求正文：版本 1 与它的临时公钥。
+fn attest_request() -> Vec<u8> {
+    let secret = x25519_dalek::StaticSecret::from(ATTESTING_SECRET);
+    let mut body = vec![1];
+    body.extend_from_slice(x25519_dalek::PublicKey::from(&secret).as_bytes());
+    body
+}
+
+/// 按手机一侧的做法读出一份配件认证的应答：配件的临时公钥、证书，以及解密之后的签名。
+fn attested(body: &[u8]) -> ([u8; 32], Vec<u8>, Vec<u8>) {
+    use aes::cipher::{BlockCipherEncrypt, KeyInit};
+    use sha2::Digest;
+
+    let accessory: [u8; 32] = body[..32].try_into().expect("32 字节");
+    let length =
+        |at: usize| u32::from_be_bytes(body[at..at + 4].try_into().expect("4 字节")) as usize;
+    let certificate = body[36..36 + length(32)].to_vec();
+    let sealed_at = 36 + certificate.len() + 4;
+    let sealed = &body[sealed_at..];
+    assert_eq!(
+        length(sealed_at - 4),
+        sealed.len(),
+        "密文的长度与其后的字节相符"
+    );
+
+    let secret = x25519_dalek::StaticSecret::from(ATTESTING_SECRET);
+    let shared = secret.diffie_hellman(&x25519_dalek::PublicKey::from(accessory));
+    let derived = |label: &[u8]| -> [u8; 16] {
+        let digest = sha1::Sha1::new()
+            .chain_update(label)
+            .chain_update(shared.as_bytes());
+        digest.finalize()[..16].try_into().expect("16 字节")
+    };
+    let cipher = aes::Aes128::new(&derived(b"AES-KEY").into());
+    let first = u128::from_be_bytes(derived(b"AES-IV"));
+    let mut signature = Vec::new();
+    for (counter, group) in (first..).zip(sealed.chunks(16)) {
+        let mut pad = aes::Block::from(counter.to_be_bytes());
+        cipher.encrypt_block(&mut pad);
+        signature.extend(group.iter().zip(pad).map(|(byte, pad)| byte ^ pad));
+    }
+    (accessory, certificate, signature)
+}
+
+/// 交给配件身份签名的摘要：配件的临时公钥与手机的临时公钥相接之后的 SHA-256。
+fn attest_digest(accessory: [u8; 32]) -> Vec<u8> {
+    use sha2::Digest;
+    let phone = attest_request();
+    let both = sha2::Sha256::new()
+        .chain_update(accessory)
+        .chain_update(&phone[1..]);
+    both.finalize().to_vec()
+}
+
+/// 向配件身份提出的两项要求：证书，以及对一份三十二个字节的摘要的签名。给出该摘要。
+fn certificate_then_signature(asked: &[identity::Request]) -> Bytes {
+    match asked {
+        [identity::Request::Certificate, identity::Request::Sign { challenge }] => {
+            assert_eq!(challenge.len(), 32);
+            challenge.clone()
+        }
+        other => panic!("应当先后要求证书与签名，却是 {other:?}"),
+    }
+}
+
+#[test]
+fn a_phone_asking_for_attestation_is_answered_with_what_the_accessory_identity_gives() {
+    let (mut driven, mut phone) = Driven::ready();
+    phone.send(&mut driven, "POST", "/auth-setup", &attest_request());
+    let challenge = certificate_then_signature(&driven.attests());
+    // 两项答复到齐之前不应答。
+    assert_eq!(phone.replies(&mut driven).len(), 0);
+    driven.identified(identity::Notice::Certificate(Bytes::from_static(b"chain")));
+    assert_eq!(phone.replies(&mut driven).len(), 0);
+    let signed = Bytes::from(vec![0xC3; 64]);
+    driven.identified(identity::Notice::Signature(signed.clone()));
+
+    let replies = phone.replies(&mut driven);
+    assert_eq!(replies.len(), 1);
+    assert_eq!(replies[0].status, 200);
+    let (accessory, certificate, signature) = attested(&replies[0].body);
+    assert_eq!(certificate, b"chain");
+    assert_eq!(signature, signed);
+    assert_eq!(challenge.to_vec(), attest_digest(accessory));
+    assert_eq!(driven.attests(), []);
+
+    // 该连接此后继续使用；每次认证各用一把新的临时密钥。
+    phone.send(&mut driven, "POST", "/auth-setup", &attest_request());
+    let again = certificate_then_signature(&driven.attests());
+    assert_ne!(again, challenge);
+    driven.identified(identity::Notice::Certificate(Bytes::from_static(b"chain")));
+    driven.identified(identity::Notice::Signature(signed));
+    assert_eq!(phone.replies(&mut driven)[0].status, 200);
+    assert_eq!(driven.reported(), []);
+}
+
+#[test]
+fn when_the_accessory_identity_cannot_give_either_part_the_attestation_is_unsupported() {
+    let chain = || identity::Notice::Certificate(Bytes::from_static(b"chain"));
+    let signed = || identity::Notice::Signature(Bytes::from_static(b"signed"));
+    let unavailable = || identity::Notice::Unavailable;
+    for (first, second) in [
+        (unavailable(), signed()),
+        (chain(), unavailable()),
+        (unavailable(), unavailable()),
+        // 答复的种类与要求不符。
+        (signed(), signed()),
+        (chain(), chain()),
+    ] {
+        let (mut driven, mut phone) = Driven::ready();
+        phone.send(&mut driven, "POST", "/auth-setup", &attest_request());
+        driven.identified(first);
+        assert_eq!(phone.replies(&mut driven).len(), 0);
+        driven.identified(second);
+        let replies = phone.replies(&mut driven);
+        assert_eq!(replies.len(), 1);
+        assert_eq!(replies[0].status, 501);
+        // 该连接没有被关闭。
+        assert_eq!(phone.ask(&mut driven, "OPTIONS", "*", b"").status, 200);
+    }
+}
+
+#[test]
+fn answers_of_the_accessory_identity_go_to_the_attestation_they_were_asked_for() {
+    let (mut driven, mut owner) = Driven::ready();
+    // 一部尚未验证的手机先要求认证，随后断开；车主的手机在其后要求认证。
+    let mut other = Phone::connect(&mut driven, passenger());
+    other.send(&mut driven, "POST", "/auth-setup", &attest_request());
+    owner.send(&mut driven, "POST", "/auth-setup", &attest_request());
+    assert_eq!(driven.attests().len(), 4);
+    driven.hang_up(other.conn);
+
+    // 前两项答复属于已断开的连接：不发给任何一方。
+    driven.identified(identity::Notice::Certificate(Bytes::from_static(b"first")));
+    driven.identified(identity::Notice::Signature(Bytes::from_static(b"first")));
+    assert_eq!(owner.replies(&mut driven).len(), 0);
+
+    driven.identified(identity::Notice::Certificate(Bytes::from_static(b"second")));
+    driven.identified(identity::Notice::Signature(Bytes::from_static(b"second")));
+    let replies = owner.replies(&mut driven);
+    assert_eq!(replies.len(), 1);
+    let (_, certificate, signature) = attested(&replies[0].body);
+    assert_eq!(
+        (&certificate[..], &signature[..]),
+        (&b"second"[..], &b"second"[..])
+    );
+
+    // 没有在等待的认证时，配件身份的答复不作处理。
+    driven.identified(identity::Notice::Certificate(Bytes::from_static(b"stray")));
+    driven.identified(identity::Notice::Unavailable);
+    assert_eq!(owner.replies(&mut driven).len(), 0);
+    assert_eq!(driven.attests(), []);
+    assert_eq!(driven.reported(), []);
+}
+
+#[test]
+fn no_more_attestations_wait_for_the_accessory_identity_than_the_limit() {
+    let (mut driven, mut owner) = Driven::ready();
+    let mut others: Vec<Phone> = (0..MOST_ATTESTING)
+        .map(|_| Phone::connect(&mut driven, passenger()))
+        .collect();
+    for other in &mut others {
+        other.send(&mut driven, "POST", "/auth-setup", &attest_request());
+    }
+    assert_eq!(driven.attests().len(), 2 * MOST_ATTESTING);
+
+    // 已到上限：不再向配件身份提出要求，当即按无法认证应答。
+    owner.send(&mut driven, "POST", "/auth-setup", &attest_request());
+    assert_eq!(driven.attests(), []);
+    let replies = owner.replies(&mut driven);
+    assert_eq!(replies.len(), 1);
+    assert_eq!(replies[0].status, 501);
+
+    // 最早的一次答复完毕之后又可以提出。
+    driven.identified(identity::Notice::Certificate(Bytes::from_static(b"chain")));
+    driven.identified(identity::Notice::Signature(Bytes::from_static(b"signed")));
+    assert_eq!(others[0].replies(&mut driven)[0].status, 200);
+    owner.send(&mut driven, "POST", "/auth-setup", &attest_request());
+    assert_eq!(driven.attests().len(), 2);
 }

@@ -70,6 +70,17 @@ struct Receiver {
     holding: Option<Vec<Work>>,
     /// 请求不立即答复。
     silent: bool,
+    /// 手机要求的各次配件认证中，交给配件身份签名的摘要。
+    attests: Vec<[u8; 32]>,
+    /// 配件身份的答复：证书与签名；无法给出时为空；暂不答复时没有。
+    proof: Option<Option<(Vec<u8>, Vec<u8>)>>,
+}
+
+/// 用例中配件身份给出的证书与签名：虚构的取值，与对照值所用的相同。
+const CHAIN: &str = "308201020366616b652d636861696e";
+
+fn proof() -> (Vec<u8>, Vec<u8>) {
+    (hex(CHAIN), (0..64).collect())
 }
 
 impl Receiver {
@@ -89,6 +100,8 @@ impl Receiver {
             failed: Vec::new(),
             holding: None,
             silent: false,
+            attests: Vec::new(),
+            proof: Some(Some(proof())),
         }
     }
 
@@ -114,6 +127,15 @@ impl Receiver {
                     self.paired.push(paired);
                 }
                 Event::Verified(verified) => self.verified = Some(verified),
+                Event::Attest(challenge) => {
+                    self.attests.push(challenge);
+                    if let Some(proof) = &self.proof {
+                        let proof = proof
+                            .as_ref()
+                            .map(|(chain, signature)| (&chain[..], &signature[..]));
+                        self.control.attested(proof);
+                    }
+                }
                 Event::Asked(asked) => {
                     self.asked.push(asked);
                     if !self.silent {
@@ -873,4 +895,120 @@ fn no_bytes_bring_the_connection_down_and_handling_them_comes_to_an_end() {
         }
         assert!(receiver.failed.len() <= 1);
     }
+}
+
+/// 手机要求配件认证的请求正文：版本 1 与它的临时公钥。出自 CastLink 的用例，见 `src/attest.rs` 中的对照值。
+const ATTEST: &str = "01605a725d2a4adfeeb1a29e17edd621c1b7593ee8cdbc44ac6c4ab6e2f805d23c";
+/// 配件的临时私钥为 0x40 起的三十二个字节、证书与签名为 [`proof`] 时，应答的正文。
+const ATTESTED: &str = "\
+    79a631eede1bf9c98f12032cdeadd0e7a079398fc786b88cc846ec89af85a51a\
+    0000000f308201020366616b652d636861696e00000040\
+    b503e0ab6f37f5f88cdc063c3a78fbcaf80fc3d6e17617a6a52cd05c7ae958aa\
+    2cab93e210bf6b24f9396d2d88d071d63394b4b642c13c373d6b8f9c82c6a2f5";
+const DIGEST: &str = "6e2b03eda4695650cc08a77c7f1b31a0220b1459f6372dcaef1dc6ddac206ad6";
+
+#[test]
+fn the_accessory_is_attested_before_or_after_verification_with_the_reference_bytes() {
+    // 验证之前：应答为明文。
+    let mut receiver = Receiver::new();
+    receiver.random = Counting(0x40);
+    let reply = response(&receiver.receive(&posted("/auth-setup", 1, &hex(ATTEST))));
+    assert_eq!(reply.status, 200);
+    assert_eq!(
+        reply.headers.get("Content-Type"),
+        Some("application/octet-stream")
+    );
+    assert_eq!(reply.headers.get("CSeq"), Some("1"));
+    assert_eq!(reply.body.to_vec(), hex(ATTESTED));
+    // 交给配件身份签名的是两把临时公钥相接之后的摘要，只签一次。
+    assert_eq!(
+        receiver.attests,
+        [<[u8; 32]>::try_from(hex(DIGEST)).expect("32 字节")]
+    );
+
+    // 验证之后：同样的请求经加密的连接往来，正文相同。
+    let mut receiver = Receiver::new();
+    receiver.verify();
+    receiver.random = Counting(0x40);
+    let mut phone = phone_side();
+    let reply = phone.ask(&mut receiver, &posted("/auth-setup", 3, &hex(ATTEST)));
+    assert_eq!(reply.status, 200);
+    assert_eq!(reply.body.to_vec(), hex(ATTESTED));
+    assert_eq!(receiver.attests.len(), 1);
+    assert_eq!(receiver.failed, []);
+}
+
+#[test]
+fn an_attestation_request_that_cannot_be_used_ends_the_connection() {
+    let asked = hex(ATTEST);
+    let mut other_version = asked.clone();
+    other_version[0] = 2;
+    let mut no_shared_value = vec![1];
+    no_shared_value.extend_from_slice(&[0; 32]);
+    for body in [&asked[..32], &other_version, &no_shared_value, &[]] {
+        let mut receiver = Receiver::new();
+        assert_eq!(receiver.receive(&posted("/auth-setup", 1, body)), []);
+        assert_eq!(receiver.failed, [Failure::Malformed]);
+        // 没有向配件身份提出要求。
+        assert_eq!(receiver.attests, [] as [[u8; 32]; 0]);
+    }
+}
+
+#[test]
+fn without_an_accessory_identity_the_attestation_is_answered_as_unsupported() {
+    let mut receiver = Receiver::new();
+    receiver.proof = Some(None);
+    let reply = response(&receiver.receive(&posted("/auth-setup", 1, &hex(ATTEST))));
+    assert_eq!(reply.status, 501);
+    assert_eq!(reply.headers.get("CSeq"), Some("1"));
+    assert!(reply.body.is_empty());
+    assert_eq!(receiver.failed, []);
+
+    // 该连接此后继续使用。
+    assert!(receiver
+        .receive_text(&request("OPTIONS", "*", 2))
+        .starts_with("RTSP/1.0 200 OK\r\n"));
+}
+
+#[test]
+fn requests_wait_while_the_accessory_identity_has_not_answered() {
+    let mut receiver = Receiver::new();
+    receiver.proof = None;
+    receiver.random = Counting(0x40);
+    let two = [
+        posted("/auth-setup", 1, &hex(ATTEST)),
+        request("OPTIONS", "*", 2),
+    ]
+    .concat();
+    assert_eq!(receiver.receive(&two), []);
+    assert_eq!(receiver.attests.len(), 1);
+
+    // 其间到达的其他结果与答复不结束这次等待。
+    receiver.control.answer(None);
+    receiver.run();
+    assert_eq!(receiver.sent, []);
+
+    let (chain, signature) = proof();
+    receiver.control.attested(Some((&chain, &signature)));
+    receiver.run();
+    let replies = responses(&receiver.sent);
+    assert_eq!(replies.len(), 2);
+    assert_eq!(replies[0].headers.get("CSeq"), Some("1"));
+    assert_eq!(replies[0].body.to_vec(), hex(ATTESTED));
+    assert_eq!(replies[1].headers.get("CSeq"), Some("2"));
+
+    // 不在等待配件身份时，它的答复不作处理；等待上层的答复时也不因它而结束。
+    let sent = receiver.sent.len();
+    receiver.control.attested(Some((&chain, &signature)));
+    receiver.run();
+    assert_eq!(receiver.sent.len(), sent);
+    receiver.silent = true;
+    assert_eq!(receiver.receive(&request("GET", "/info", 3)), []);
+    receiver.control.attested(None);
+    receiver.run();
+    assert_eq!(receiver.sent.len(), sent);
+    receiver.control.answer(None);
+    receiver.run();
+    assert_eq!(responses(&receiver.sent[sent..]).len(), 1);
+    assert_eq!(receiver.failed, []);
 }

@@ -248,6 +248,10 @@ impl Accessory {
                     }
                     self.asked.push(asked);
                 }
+                // 用例中的配件给出虚构的证书，并以摘要本身充当签名。
+                Served::Attest(challenge) => {
+                    self.control.attested(Some((b"certificate", &challenge)));
+                }
                 Served::Failed(failure) => panic!("配件无法继续读取：{failure:?}"),
             }
         }

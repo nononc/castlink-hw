@@ -169,7 +169,7 @@ fn a_phone_never_paired_pairs_first_and_is_known_the_next_time() {
         ]
     );
     let kept = first.sim.machine(first.boxed).inner().lower().right();
-    let kept = kept.kept().cloned().expect("配对记录已交给下层保存");
+    let kept = kept.left().kept().cloned().expect("配对记录已交给下层保存");
     assert_eq!(kept, knowing(&[owner()]));
 
     // 该手机挂断之后再次接入：它保存了配件的公钥，不再配对。
@@ -208,7 +208,7 @@ fn a_phone_with_the_wrong_pin_is_turned_away_and_nothing_is_kept() {
     assert_eq!(seen(&mut scene), (vec![Event::Ended], vec![]));
     assert_eq!(scene.sim.take_events(scene.boxed), []);
     let shelf = scene.sim.machine(scene.boxed).inner().lower().right();
-    assert_eq!(shelf.kept(), None);
+    assert_eq!(shelf.left().kept(), None);
     assert_eq!(scene.sim.census().links, 0);
 }
 

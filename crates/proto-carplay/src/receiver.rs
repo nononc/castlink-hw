@@ -113,12 +113,13 @@ use box_model::input::InputKinds;
 use box_model::status::EndReason;
 use box_model::video::Codec;
 use box_types::datagram::{self, Datagrams};
+use box_types::identity;
 use box_types::stream::{ConnId, Notice, Request, Streams};
 use box_types::{
     Both, Boundary, Either, Input, InputOf, Instant, Job, Machine, Output, OutputOf, Segments,
     Supply,
 };
-use bytes::BytesMut;
+use bytes::{Bytes, BytesMut};
 
 use crate::control::{Asked, Event, Keys};
 use crate::entropy::Entropy;
@@ -156,6 +157,8 @@ pub fn sound_ports(kind: Kind) -> (u16, u16) {
 pub const MOST_UNVERIFIED: usize = 4;
 /// 一条控制连接上手机尚未取走的应答的字节数上限。
 pub const MOST_UNSENT: usize = 1024 * 1024;
+/// 同时等待配件身份答复的认证的个数上限。超出时不再向配件身份提出要求，按配件身份无法给出答复处理。
+pub const MOST_ATTESTING: usize = 4;
 /// 计划变更、当前呼叫被关闭之后，等待手机重新接入并构成新的呼叫的最长时间。
 pub const RETURN_LIMIT: Duration = Duration::from_secs(15);
 /// 画面流中的一条记录自开始到达至到齐的最长时间。手机的一条记录是一次写入，应当随即到齐。
@@ -268,6 +271,16 @@ pub struct Receiver {
     night: bool,
     hold: Hold,
     desk: Desk,
+    /// 已向配件身份提出要求、尚未得到全部答复的各次认证，按提出的先后。
+    attesting: VecDeque<Attesting>,
+}
+
+/// 一次等待配件身份答复的认证：每次先后提出两项要求，证书与签名。
+struct Attesting {
+    /// 提出认证的控制连接。
+    conn: ConnId,
+    /// 证书一项的答复：尚未答复时没有；已答复而无法给出时为空。
+    certificate: Option<Option<Bytes>>,
 }
 
 impl Receiver {
@@ -283,6 +296,7 @@ impl Receiver {
             night: false,
             hold: Hold::Not,
             desk: Desk::default(),
+            attesting: VecDeque::new(),
         };
         for port in PORTS {
             receiver.below(Request::Listen { port });
@@ -554,9 +568,62 @@ impl Receiver {
                     self.record(|phones| phones.seen(&verified.phone));
                     self.promote(conn, verified.shared);
                 }
+                Event::Attest(challenge) => self.attest(now, conn, &challenge),
                 Event::Asked(asked) => self.asked(now, conn, asked),
                 Event::Failed(_) => self.broke(conn),
             }
+        }
+    }
+
+    /// 一条控制连接上的手机要求会话内的配件认证：向配件身份先后要求证书与对 `challenge` 的签名。
+    fn attest(&mut self, now: Instant, conn: ConnId, challenge: &[u8]) {
+        if self.attesting.len() >= MOST_ATTESTING {
+            return self.proved(now, conn, None);
+        }
+        let challenge = Bytes::copy_from_slice(challenge);
+        for request in [
+            identity::Request::Certificate,
+            identity::Request::Sign { challenge },
+        ] {
+            let request = Either::Right(Either::Right(request));
+            self.outputs.push_back(Output::Below(request));
+        }
+        self.attesting.push_back(Attesting {
+            conn,
+            certificate: None,
+        });
+    }
+
+    /// 配件身份的一项答复。答复按要求提出的先后到达：属于最早的一次尚未答复完毕的认证。
+    fn attested(&mut self, now: Instant, notice: identity::Notice) {
+        let Some(earliest) = self.attesting.front_mut() else {
+            return;
+        };
+        let Some(certificate) = earliest.certificate.take() else {
+            // 证书一项的答复：记下，等待签名一项。
+            earliest.certificate = Some(match notice {
+                identity::Notice::Certificate(certificate) => Some(certificate),
+                _ => None,
+            });
+            return;
+        };
+        let conn = earliest.conn;
+        self.attesting.pop_front();
+        let signature = match notice {
+            identity::Notice::Signature(signature) => Some(signature),
+            _ => None,
+        };
+        self.proved(now, conn, certificate.zip(signature));
+    }
+
+    /// 把证书与签名交给提出认证的控制连接；二者有一项无法给出时告知无法认证。该连接已不存在时不处理。
+    fn proved(&mut self, now: Instant, conn: ConnId, proof: Option<(Bytes, Bytes)>) {
+        if let Some(link) = self.desk.link_mut(conn) {
+            let proof = proof
+                .as_ref()
+                .map(|(certificate, signature)| (&certificate[..], &signature[..]));
+            link.control.attested(proof);
+            self.serve(now, conn);
         }
     }
 
@@ -580,7 +647,7 @@ impl Receiver {
         let before = self.phones.clone();
         change(&mut self.phones);
         if self.phones != before {
-            let kept = Either::Right(self.phones.clone());
+            let kept = Either::Right(Either::Left(self.phones.clone()));
             self.outputs.push_back(Output::Below(kept));
         }
     }
@@ -675,7 +742,7 @@ impl Receiver {
 }
 
 impl Machine for Receiver {
-    type Down = Both<Both<Streams, Datagrams>, Records>;
+    type Down = Both<Both<Streams, Datagrams>, Both<Records, identity::Identity>>;
     type Up = SourceEnd;
     type Job = Task;
 
@@ -702,7 +769,8 @@ impl Machine for Receiver {
             }
             Input::Above(SourceRequest::Feedback(feedback)) => self.feedback(now, feedback),
             Input::Tick => {}
-            Input::Below(Either::Right(never)) => match never {},
+            Input::Below(Either::Right(Either::Left(never))) => match never {},
+            Input::Below(Either::Right(Either::Right(notice))) => self.attested(now, notice),
         }
         self.advance(now);
     }
@@ -714,14 +782,15 @@ impl Machine for Receiver {
     fn poll_transmit(
         &mut self,
         _now: Instant,
-        lane: Either<Either<ConnId, Infallible>, Infallible>,
+        lane: Either<Either<ConnId, Infallible>, Either<Infallible, Infallible>>,
         budget: usize,
         out: &mut Segments,
         _above: &mut dyn Supply<Infallible>,
     ) {
         match lane {
             Either::Left(Either::Left(conn)) => self.transmit(conn, budget, out),
-            Either::Left(Either::Right(never)) | Either::Right(never) => match never {},
+            Either::Left(Either::Right(never))
+            | Either::Right(Either::Left(never) | Either::Right(never)) => match never {},
         }
     }
 

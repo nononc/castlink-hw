@@ -27,7 +27,7 @@ use std::time::{Duration, SystemTime};
 use adapters_linux::storage::Folder;
 use adapters_linux::{entropy, Arp, Reactor, Tcp, Udp};
 use box_ports::storage::Keeper;
-use box_ports::{Absent, Port};
+use box_ports::{Absent, Port, Unidentified};
 use box_runtime::carplay::{
     self, amend, epoch, restore, service, Identity, Preferences, Records, PHONES,
 };
@@ -79,8 +79,9 @@ pub fn settings(
     }
 }
 
-/// 朝手机的各个端口：字节流、数据报、配对记录的存放处。
-type TowardPhone = ((Tcp, Udp), Keeper<Records, Folder>);
+/// 朝手机的各个端口：字节流、数据报、配对记录的存放处，以及配件身份。设备没有配件身份：
+/// 手机要求会话内的配件认证时，答复是无法认证。
+type TowardPhone = ((Tcp, Udp), (Keeper<Records, Folder>, Unidentified));
 /// 配置页的各个端口：配置页所用的字节流；提供配对的一层的端口，设备不具备相应的硬件，该处没有边界。
 type Console = (Tcp, Absent);
 
@@ -149,7 +150,7 @@ where
     let until = limit.map(|limit| driver.now() + limit);
     let mut troubles = Troubles::default();
     let inspect = |ports: &(((TowardPhone, Q), Console), Udp)| {
-        let ((((_, records), _), (page, _)), _) = ports;
+        let ((((_, (records, _)), _), (page, _)), _) = ports;
         troubles.news(records, page)
     };
     watch_with(&mut driver, until, inspect, &mut *report)
@@ -237,7 +238,10 @@ fn assemble(
     let toward_car = easyconn::Settings::default();
     let seed = u64::from_le_bytes(entropy()?);
     let records: Keeper<Records, Folder> = Keeper::new(folder, PHONES);
-    let phone = ((reactor.streams()?, reactor.datagrams()), records);
+    let phone = (
+        (reactor.streams()?, reactor.datagrams()),
+        (records, Unidentified::default()),
+    );
     let (sink, invites, found) = (reactor.streams()?, reactor.streams()?, reactor.datagrams());
     match config.car {
         Some(car) => {

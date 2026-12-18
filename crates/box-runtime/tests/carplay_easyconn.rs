@@ -94,7 +94,14 @@ fn car(boxed: IpAddr) -> Stack<Car, head_unit::Interpreter> {
 }
 
 /// 仿真中接在转接盒下方的各个端口：朝手机的字节流与数据报、配对记录的存放处、朝车机的字节流。
-type Ports = Beside<Beside<Passthrough<Full>, Shelf<Records>>, Passthrough<Streams>>;
+/// 接收端下方属于配件自身的两处：配对记录的存放处，以及配件身份。
+type Shelved = Beside<Shelf<Records>, Signer>;
+
+fn shelved() -> Shelved {
+    Beside::new(Shelf::new(), Signer::new())
+}
+
+type Ports = Beside<Beside<Passthrough<Full>, Shelved>, Passthrough<Streams>>;
 
 /// 转接盒对手机扮演车机时的设定。
 fn carplay() -> receiver::Settings {
@@ -127,7 +134,7 @@ fn easyconn() -> sink::Settings {
 
 fn boxed(_phone: IpAddr, _car: IpAddr) -> Stack<Ports, Converter> {
     let ports = Beside::new(
-        Beside::new(Passthrough::new(), Shelf::new()),
+        Beside::new(Passthrough::new(), shelved()),
         Passthrough::new(),
     );
     Stack::new(ports, converter(carplay(), paired(), easyconn()))
@@ -445,7 +452,7 @@ fn a_clip_presented_by_the_phone_reaches_the_invited_car_with_its_sound() {
     let phone = sim.add_node("phone", presenting);
     // 朝车机的一侧多一道邀请所用的字节流。
     let ports = Beside::new(
-        Beside::new(Passthrough::<Full>::new(), Shelf::new()),
+        Beside::new(Passthrough::<Full>::new(), shelved()),
         Passthrough::<Both<Streams, Streams>>::new(),
     );
     let converting = inviting(carplay(), paired(), easyconn(), car_at, "org.example.box");
@@ -520,7 +527,7 @@ fn a_clip_presented_by_the_phone_reaches_the_invited_car_with_its_sound() {
 
 /// 仿真中接在邀请车机的转接盒下方的各个端口：朝车机的一侧多一道邀请所用的字节流。
 type InvitingPorts =
-    Beside<Beside<Passthrough<Full>, Shelf<Records>>, Passthrough<Both<Streams, Streams>>>;
+    Beside<Beside<Passthrough<Full>, Shelved>, Passthrough<Both<Streams, Streams>>>;
 
 /// 一次上电：其上叠有监督器、邀请车机的转接盒，已配对的手机取自 `phones`。
 fn powered(
@@ -529,7 +536,7 @@ fn powered(
 ) -> Stack<InvitingPorts, supervisor::Supervised<receiver::Receiver, box_runtime::easyconn::Invited>>
 {
     let ports = Beside::new(
-        Beside::new(Passthrough::<Full>::new(), Shelf::new()),
+        Beside::new(Passthrough::<Full>::new(), shelved()),
         Passthrough::<Both<Streams, Streams>>::new(),
     );
     let converting = inviting(carplay(), phones, easyconn(), car, "org.example.box");
@@ -578,7 +585,7 @@ fn a_box_that_loses_power_while_projecting_projects_again_with_the_pairing_it_ha
         assert!(pictures(&sim.take_events(car)) > 50);
         sim.take_events(phone);
         // 配对完成时，整份配对记录已交给存放处。
-        let shelf = sim.machine(boxed).lower().left().right();
+        let shelf = sim.machine(boxed).lower().left().right().left();
         let kept = shelf.kept().cloned().expect("配对记录已交来保存");
         assert_eq!(kept.iter().count(), 1);
 
@@ -592,7 +599,7 @@ fn a_box_that_loses_power_while_projecting_projects_again_with_the_pairing_it_ha
             sim.take_events(car),
         );
         // 手机再次接入时只作验证，不再配对：没有新的配对记录交给存放处。
-        let shelf = sim.machine(boxed).lower().left().right();
+        let shelf = sim.machine(boxed).lower().left().right().left();
         assert_eq!(shelf.kept(), None);
         seen
     };
@@ -634,7 +641,7 @@ fn a_phone_finds_the_box_on_the_network_and_joins_at_the_address_and_port_it_fou
     // 转接盒的各个端口之后多一个公布服务所用的数据报端口。
     let ports = Beside::new(
         Beside::new(
-            Beside::new(Passthrough::<Full>::new(), Shelf::<Records>::new()),
+            Beside::new(Passthrough::<Full>::new(), shelved()),
             Passthrough::<Both<Streams, Streams>>::new(),
         ),
         Passthrough::<Datagrams>::new(),
@@ -694,7 +701,7 @@ const CHANNEL: u16 = 3_000;
 /// 配件身份、朝车机的字节流与邀请所用的字节流、公布服务所用的数据报。
 type WirelessPorts = Beside<
     Beside<
-        Beside<Beside<Passthrough<Full>, Shelf<Records>>, Beside<Passthrough<Streams>, Signer>>,
+        Beside<Beside<Passthrough<Full>, Shelved>, Beside<Passthrough<Streams>, Signer>>,
         Passthrough<Both<Streams, Streams>>,
     >,
     Passthrough<Datagrams>,
@@ -708,7 +715,7 @@ fn wireless(phones: Phones, boxed: IpAddr, car: IpAddr) -> Stack<WirelessPorts, 
     let ports = Beside::new(
         Beside::new(
             Beside::new(
-                Beside::new(Passthrough::new(), Shelf::new()),
+                Beside::new(Passthrough::new(), shelved()),
                 Beside::new(Passthrough::new(), Signer::new()),
             ),
             Passthrough::new(),
@@ -816,7 +823,14 @@ fn a_phone_invited_over_the_accessory_channel_joins_and_is_invited_again_after_a
 
     // 转接盒断电后重新上电，读回此前交给存放处的配对记录：配件通道随之断开，手机重新连接，
     // 再次被邀请，只作验证即接入，投屏重新开始。
-    let shelf = sim.machine(boxed).lower().left().left().left().right();
+    let shelf = sim
+        .machine(boxed)
+        .lower()
+        .left()
+        .left()
+        .left()
+        .right()
+        .left();
     let kept = shelf.kept().cloned().expect("配对记录已交来保存");
     sim.take_events(car);
     sim.power_cycle(boxed, wireless(kept, box_at, car_at));
@@ -912,7 +926,7 @@ fn inviting_the_phone_takes_a_device_identifier_in_the_form_of_a_hardware_addres
 const CABLE: u16 = 9;
 
 /// 仿真中接在转接盒下方的各个端口：朝手机的字节流与数据报、配对记录的存放处、通向车机的 USB 线缆。
-type WiredPorts = Beside<Beside<Passthrough<Full>, Shelf<Records>>, Cable>;
+type WiredPorts = Beside<Beside<Passthrough<Full>, Shelved>, Cable>;
 
 /// CarPlay 接入、亿连经 USB 线缆接出的转接盒。
 fn wired(
@@ -920,7 +934,7 @@ fn wired(
     _car: IpAddr,
 ) -> Stack<WiredPorts, box_runtime::session::Assembled<receiver::Receiver, easyconn::Wired>> {
     let ports = Beside::new(
-        Beside::new(Passthrough::new(), Shelf::new()),
+        Beside::new(Passthrough::new(), shelved()),
         Cable::new(CABLE),
     );
     let source = receiver::Receiver::new(carplay(), paired());
@@ -1033,7 +1047,7 @@ fn toward_car(car: IpAddr, hotspot: Hotspot) -> TowardCar {
 }
 
 /// 仿真中接在转接盒下方的各个端口：朝手机的字节流与数据报、配对记录的存放处、朝车机的一侧（见 [`TowardCar`]）。
-type NegotiatedPorts = Beside<Beside<Passthrough<Full>, Shelf<Records>>, TowardCar>;
+type NegotiatedPorts = Beside<Beside<Passthrough<Full>, Shelved>, TowardCar>;
 
 /// CarPlay 接入、亿连接出，与车机的网络经低功耗蓝牙商定的转接盒，其上叠有监督器。
 type NegotiatedBox = Supervised<receiver::Receiver, easyconn::Negotiated>;
@@ -1067,7 +1081,7 @@ fn negotiated_with(
     own: Option<AccessPoint>,
 ) -> Stack<NegotiatedPorts, NegotiatedBox> {
     let toward_car = toward_car(car, hotspot);
-    let ports = Beside::new(Beside::new(Passthrough::new(), Shelf::new()), toward_car);
+    let ports = Beside::new(Beside::new(Passthrough::new(), shelved()), toward_car);
     let negotiation = easyconn::Negotiation {
         identity: negotiator::Settings {
             phone_type: 1,
@@ -1254,7 +1268,7 @@ fn the_invitation_after_a_negotiation_names_the_package_the_box_was_given() {
 /// 朝车机的一侧（见 [`TowardCar`]）、公布服务所用的数据报。
 type WholePorts = Beside<
     Beside<
-        Beside<Beside<Passthrough<Full>, Shelf<Records>>, Beside<Passthrough<Streams>, Signer>>,
+        Beside<Beside<Passthrough<Full>, Shelved>, Beside<Passthrough<Streams>, Signer>>,
         TowardCar,
     >,
     Passthrough<Datagrams>,
@@ -1276,7 +1290,7 @@ fn whole_where(
 ) -> Stack<WholePorts, Whole> {
     let toward_car = toward_car(car, car_hotspot(car, "car-secret-1", lasts));
     let toward_phone = Beside::new(
-        Beside::new(Passthrough::new(), Shelf::new()),
+        Beside::new(Passthrough::new(), shelved()),
         Beside::new(Passthrough::new(), Signer::new()),
     );
     let ports = Beside::new(Beside::new(toward_phone, toward_car), Passthrough::new());
@@ -1498,7 +1512,14 @@ fn whatever_is_cut_stalled_garbled_or_restarted_projection_comes_back_by_itself(
                 }
                 // 转接盒断电后重新上电，读回此前交给存放处的配对记录。
                 4 => {
-                    let shelf = sim.machine(boxed).lower().left().left().left().right();
+                    let shelf = sim
+                        .machine(boxed)
+                        .lower()
+                        .left()
+                        .left()
+                        .left()
+                        .right()
+                        .left();
                     kept = shelf.kept().cloned().unwrap_or(kept);
                     sim.power_cycle(boxed, powered(kept.clone()));
                 }
@@ -2007,7 +2028,7 @@ fn a_car_found_on_the_network_is_not_asked_over_bluetooth_to_prepare_one() {
 /// 朝车机的字节流、两处没有边界（设备不具备的低功耗蓝牙与无线网络的客户端一侧）、邀请所用的字节流、
 /// 查找车机所用的各个端口。
 type SeekingPorts = Beside<
-    Beside<Passthrough<Full>, Shelf<Records>>,
+    Beside<Passthrough<Full>, Shelved>,
     Beside<
         Passthrough<Streams>,
         Beside<Passthrough<Nothing>, Beside<Passthrough<Nothing>, Reaching>>,
@@ -2023,7 +2044,7 @@ fn seeking_ports(neighbours: &[IpAddr]) -> SeekingPorts {
             Beside::new(Passthrough::new(), reaching(neighbours)),
         ),
     );
-    Beside::new(Beside::new(Passthrough::new(), Shelf::new()), toward_car)
+    Beside::new(Beside::new(Passthrough::new(), shelved()), toward_car)
 }
 
 #[test]

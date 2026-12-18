@@ -380,5 +380,5 @@ pub fn sounding_plan() -> Plan {
     }
 }
 
-/// 配对记录的存放处：把交来的记录保存在内存中。
-pub type Shelf = box_sim::Shelf<Records>;
+/// 接收端下方属于配件自身的两处：配对记录的存放处（把交来的记录保存在内存中），以及仿真的配件身份。
+pub type Shelf = box_types::Beside<box_sim::Shelf<Records>, box_sim::Signer>;

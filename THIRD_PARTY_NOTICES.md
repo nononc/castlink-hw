@@ -16,6 +16,7 @@ tools/toolchain.sh cargo run --package xtask -- notices --table
 | 名称 | 版本 | 许可 |
 | --- | --- | --- |
 | `aead` | 0.6.1 | MIT OR Apache-2.0 |
+| `aes` | 0.9.4 | MIT OR Apache-2.0 |
 | `autocfg` | 1.5.2 | Apache-2.0 OR MIT |
 | `base16ct` | 0.2.0 | Apache-2.0 OR MIT |
 | `bitflags` | 2.13.2 | MIT OR Apache-2.0 |
@@ -85,6 +86,7 @@ tools/toolchain.sh cargo run --package xtask -- notices --table
 | `serde_derive` | 1.0.230 | MIT OR Apache-2.0 |
 | `serde_json` | 1.0.157 | MIT OR Apache-2.0 |
 | `serde_repr` | 0.1.21 | MIT OR Apache-2.0 |
+| `sha1` | 0.11.0 | MIT OR Apache-2.0 |
 | `sha2` | 0.10.9 | MIT OR Apache-2.0 |
 | `sha2` | 0.11.3 | MIT OR Apache-2.0 |
 | `signature` | 2.2.0 | Apache-2.0 OR MIT |
@@ -146,6 +148,10 @@ tools/toolchain.sh cargo run --package xtask -- notices --table
   `Sources/Protocols/CarPlayReceiverControl/CarPlayReceiverControl.swift` 写成，
   `crates/proto-carplay/tests/control.rs` 中的对照值取自 CastLink 的
   `Tests/CarPlayReceiverControlTests/ControlChannelReferenceBytesTests.swift`。这两个文件没有改写自其他项目的声明。
+
+- `crates/proto-carplay/src/attest.rs` 参照 CastLink（<https://github.com/nononc/castlink>，AGPL-3.0）的
+  `Sources/Experimental/CarPlaySameDevice/CarPlayAuthSetupResponder.swift` 写成，其中的对照值取自 CastLink 的
+  `Tests/CarPlaySameDeviceTests/AuthSetupReferenceBytesTests.swift`。这两个文件没有改写自其他项目的声明。
 
 - `crates/proto-carplay/src/events.rs` 参照 CastLink（<https://github.com/nononc/castlink>，AGPL-3.0）的
   `Sources/MediaSources/CarPlayLoopback/EventBox.swift` 写成。该文件没有改写自其他项目的声明。

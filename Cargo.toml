@@ -45,12 +45,14 @@ box-session = { path = "crates/box-session" }
 box-sim = { path = "crates/box-sim" }
 box-supervisor = { path = "crates/box-supervisor" }
 box-types = { path = "crates/box-types" }
+aes = { version = "0.9", default-features = false }
 bytes = { version = "1", default-features = false }
 castlink-box = { path = "crates/castlink-box" }
 chacha20poly1305 = { version = "0.11", default-features = false }
 crypto-bigint = { version = "0.7", default-features = false, features = ["zeroize"] }
 ed25519-dalek = { version = "3", default-features = false, features = ["zeroize"] }
 hkdf = { version = "0.13", default-features = false }
+sha1 = { version = "0.11", default-features = false }
 sha2 = { version = "0.11", default-features = false }
 link-iap2 = { path = "crates/link-iap2" }
 link-http = { path = "crates/link-http" }

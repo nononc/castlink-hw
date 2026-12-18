@@ -18,8 +18,11 @@ use bytes::Bytes;
 use p256::ecdsa::signature::hazmat::PrehashSigner;
 use p256::ecdsa::{Signature, SigningKey, VerifyingKey};
 
+use box_ports::Port;
 use box_types::identity::{Identity, Notice, Request};
-use box_types::{Input, InputOf, Instant, Job, Machine, Nothing, Output, OutputOf};
+use box_types::{
+    Boundary, Input, InputOf, Instant, Job, Machine, Nothing, Output, OutputOf, Supply,
+};
 
 /// 证书链的文件名。
 const CERTIFICATE: &str = "certificate.p7b";
@@ -138,6 +141,36 @@ impl Signer {
                 None => Notice::Unavailable,
             },
         }
+    }
+}
+
+/// 提供配件身份边界的端口，供经端口驱动的状态机使用：每项要求当即算出答复，按要求提出的先后给出。
+pub struct Attestor {
+    signer: Signer,
+    notices: VecDeque<Notice>,
+}
+
+impl Attestor {
+    /// 以 `signer` 持有的证书与私钥答复。
+    pub fn new(signer: Signer) -> Self {
+        Attestor {
+            signer,
+            notices: VecDeque::new(),
+        }
+    }
+}
+
+impl Port<Identity> for Attestor {
+    fn request(&mut self, request: Request) {
+        self.notices.push_back(self.signer.answer(request));
+    }
+
+    fn poll(&mut self) -> Option<Notice> {
+        self.notices.pop_front()
+    }
+
+    fn pull(&mut self, _supply: &mut dyn Supply<<Identity as Boundary>::Lane>) -> bool {
+        false
     }
 }
 
@@ -380,5 +413,38 @@ mod tests {
         write!(buffer, "{}", Load::Unreadable(CERTIFICATE)).expect("可以写出");
         write!(buffer, "{}", Load::TooLarge(PRIVATE_KEY)).expect("可以写出");
         assert!(!buffer.is_empty());
+    }
+
+    #[test]
+    fn as_a_port_it_answers_each_request_at_once_and_in_the_order_asked() {
+        let signer = Signer::from_x963(CERTIFICATE_BYTES, &x963()).expect("证书与私钥是一套");
+        let mut port = Attestor::new(signer);
+        assert_eq!(port.poll(), None);
+
+        let challenge = Bytes::from_static(&[0x5a; CHALLENGE_LEN]);
+        port.request(Request::Sign {
+            challenge: challenge.clone(),
+        });
+        port.request(Request::Certificate);
+        // 长度不符的挑战无法签名：该项的答复是无法完成，其后的各项不受影响。
+        port.request(Request::Sign {
+            challenge: Bytes::from_static(b"short"),
+        });
+        port.request(Request::Certificate);
+
+        // 与经状态机提出同一项要求得到的答复相同。
+        let mut machine = ready();
+        let signed = answer(&mut machine, Request::Sign { challenge });
+        assert!(matches!(signed, Notice::Signature(_)));
+        let certificate = Notice::Certificate(Bytes::from_static(CERTIFICATE_BYTES));
+        assert_eq!(port.poll(), Some(signed));
+        assert_eq!(port.poll(), Some(certificate.clone()));
+        assert_eq!(port.poll(), Some(Notice::Unavailable));
+        assert_eq!(port.poll(), Some(certificate));
+        assert_eq!(port.poll(), None);
+
+        let mut nothing =
+            |lane: std::convert::Infallible, _: usize, _: &mut box_types::Segments| match lane {};
+        assert!(!port.pull(&mut nothing));
     }
 }

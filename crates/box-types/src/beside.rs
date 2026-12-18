@@ -28,6 +28,13 @@ impl<A, B> Beside<A, B> {
     }
 }
 
+/// 两个状态机各取默认的构造。
+impl<A: Default, B: Default> Default for Beside<A, B> {
+    fn default() -> Self {
+        Beside::new(A::default(), B::default())
+    }
+}
+
 fn due(wake: Option<Instant>, now: Instant) -> bool {
     wake.is_some_and(|at| at <= now)
 }

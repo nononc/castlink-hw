@@ -11,6 +11,7 @@
 
 pub mod storage;
 
+use box_types::identity::{self, Identity};
 use box_types::{Both, Boundary, Either, Instant, Nothing, Segments, Supply};
 
 /// 提供边界 `B` 的端口。
@@ -49,6 +50,28 @@ impl Port<Nothing> for Absent {
     }
 
     fn pull(&mut self, _supply: &mut dyn Supply<<Nothing as Boundary>::Lane>) -> bool {
+        false
+    }
+}
+
+/// 没有配件身份的设备上，配件身份边界的端口：每项要求的答复都是无法完成，按要求提出的先后给出。
+#[derive(Debug, Default)]
+pub struct Unidentified {
+    /// 已提出而尚未答复的要求的项数。
+    owed: usize,
+}
+
+impl Port<Identity> for Unidentified {
+    fn request(&mut self, _request: identity::Request) {
+        self.owed += 1;
+    }
+
+    fn poll(&mut self) -> Option<identity::Notice> {
+        self.owed = self.owed.checked_sub(1)?;
+        Some(identity::Notice::Unavailable)
+    }
+
+    fn pull(&mut self, _supply: &mut dyn Supply<<Identity as Boundary>::Lane>) -> bool {
         false
     }
 }
@@ -300,5 +323,22 @@ mod tests {
 
         assert_eq!(absent.poll(), None);
         assert!(!absent.pull(&mut supply));
+    }
+
+    #[test]
+    fn a_device_without_an_accessory_identity_answers_each_request_that_it_cannot() {
+        let mut port = Unidentified::default();
+        assert_eq!(port.poll(), None);
+        port.request(identity::Request::Certificate);
+        port.request(identity::Request::Sign {
+            challenge: Bytes::from_static(b"challenge"),
+        });
+        // 一项要求恰好对应一项答复。
+        assert_eq!(port.poll(), Some(identity::Notice::Unavailable));
+        assert_eq!(port.poll(), Some(identity::Notice::Unavailable));
+        assert_eq!(port.poll(), None);
+        let mut nothing =
+            |lane: core::convert::Infallible, _: usize, _: &mut Segments| match lane {};
+        assert!(!port.pull(&mut nothing));
     }
 }
