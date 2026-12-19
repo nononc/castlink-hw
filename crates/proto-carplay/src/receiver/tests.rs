@@ -399,6 +399,7 @@ fn a_microphone_that_does_not_match_what_was_told_or_has_no_stream_does_not_pass
         format: speech,
         sender: audio::Sender::microphone(b"shared", 1),
         coding: None,
+        sent: false,
     };
 
     let matched = broken(projecting(), |receiver| {
@@ -493,6 +494,7 @@ fn a_decoder_or_an_encoder_that_does_not_match_the_format_the_phone_named_does_n
             format: speech,
             sender: audio::Sender::microphone(b"shared", 1),
             coding,
+            sent: false,
         });
     };
 

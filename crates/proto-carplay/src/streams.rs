@@ -270,6 +270,8 @@ pub struct Opened {
     pub arrived: bool,
     /// 该路的声音已开始向上层交付。
     pub delivered: bool,
+    /// 车机麦克风的声音已开始在该路上发送给手机。
+    pub returned: bool,
 }
 
 /// 手机在一路声音上对车机麦克风的请求。

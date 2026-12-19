@@ -4405,6 +4405,7 @@ fn the_sound_streams_the_phone_has_opened_can_be_looked_at() {
         microphone: Microphone::Unasked,
         arrived: false,
         delivered: false,
+        returned: false,
     };
     let call = Opened {
         kind: Kind::Main,
@@ -4414,6 +4415,7 @@ fn the_sound_streams_the_phone_has_opened_can_be_looked_at() {
         microphone: Microphone::Asked(SPEECH),
         arrived: false,
         delivered: false,
+        returned: false,
     };
     let buffered = Opened {
         kind: Kind::MainHigh,
@@ -4423,6 +4425,7 @@ fn the_sound_streams_the_phone_has_opened_can_be_looked_at() {
         microphone: Microphone::Unasked,
         arrived: false,
         delivered: false,
+        returned: false,
     };
     let opened: Vec<Opened> = driven.receiver.inner().sounds().collect();
     assert_eq!(opened, [prompt, call, buffered], "按打开的顺序");
@@ -4437,6 +4440,7 @@ fn the_sound_streams_the_phone_has_opened_can_be_looked_at() {
         microphone: Microphone::Unasked,
         arrived: false,
         delivered: false,
+        returned: false,
     };
     let opened: Vec<Opened> = driven.receiver.inner().sounds().collect();
     assert_eq!(opened, [prompt, buffered, spoken]);
@@ -4543,6 +4547,43 @@ fn whether_sound_has_arrived_on_a_stream_and_is_passed_on_can_be_looked_at() {
         progress(&driven),
         [(true, false), (true, true), (false, false)]
     );
+}
+
+#[test]
+fn whether_the_voice_from_the_car_has_gone_back_to_the_phone_can_be_looked_at() {
+    // 各路依次为：车机麦克风的声音是否已开始在该路上发送给手机。
+    let returned = |driven: &Driven| -> Vec<bool> {
+        let sounds = driven.receiver.inner().sounds();
+        sounds.map(|sound| sound.returned).collect()
+    };
+
+    // 未压缩的一路：车机的第一段声音发送给手机之后记为已送回；另一路不受影响。
+    let (mut driven, mut phone) = sounding();
+    let _ = phone.open_sound(&mut driven, Kind::Alternate, "default", STEREO_BIT, 3);
+    phone.open_microphone(&mut driven, "telephony", SPEECH_BIT, 9, PHONE_VOICE);
+    assert_eq!(returned(&driven), [false, false]);
+    // 不是整数个采样帧的一段、空的一段不发送。
+    for silent in [&[1][..], &[]] {
+        driven.command(voice(silent));
+        assert_eq!(driven.datagrams().len(), 0);
+        assert_eq!(returned(&driven), [false, false]);
+    }
+    driven.command(voice(&[1, 2]));
+    assert_eq!(driven.datagrams().len(), 1);
+    assert_eq!(returned(&driven), [false, true]);
+    // 同种流再次打开：重新计起。
+    phone.open_microphone(&mut driven, "telephony", SPEECH_BIT, 10, PHONE_VOICE);
+    assert_eq!(returned(&driven), [false, false]);
+
+    // Opus 的一路：车机的声音不足一包时尚未发送，满一包之后才记为已送回。
+    let (mut driven, mut phone) = sounding();
+    phone.open_microphone(&mut driven, "telephony", OPUS[0].0, 9, PHONE_VOICE);
+    driven.command(voice(&[0; 320]));
+    assert_eq!(driven.datagrams().len(), 0);
+    assert_eq!(returned(&driven), [false]);
+    driven.command(voice(&[0; 320]));
+    assert_eq!(driven.datagrams().len(), 1);
+    assert_eq!(returned(&driven), [true]);
 }
 
 /// 车机能否播放媒体声音。

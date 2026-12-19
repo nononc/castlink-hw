@@ -120,6 +120,8 @@ pub(super) struct Uplink {
     pub(super) sender: audio::Sender,
     /// 手机指定的格式是 Opus 时：编码的一侧。
     pub(super) coding: Option<Coding>,
+    /// 已有麦克风的声音发送给手机。
+    pub(super) sent: bool,
 }
 
 /// 把麦克风的声音编码为 Opus：上层交来的声音长短不一，每满一包编码一次。
@@ -266,6 +268,7 @@ impl Call {
                 format,
                 sender: audio::Sender::microphone(self.shared.as_bytes(), connection),
                 coding,
+                sent: false,
             });
         }
         let decoder = match (wire.codec, planned) {
@@ -338,17 +341,25 @@ impl Call {
             return;
         }
         let (port, to) = (sound_ports(uplink.kind).0, uplink.to);
-        let mut sealed = |sender: &mut audio::Sender, payload: &[u8], frames: u32| {
+        let Uplink {
+            format,
+            sender,
+            coding,
+            sent,
+            ..
+        } = uplink;
+        let mut sealed = |payload: &[u8], frames: u32| {
             if let Some(packet) = sender.seal(payload, frames) {
                 let payload = Bytes::from(packet);
                 send(datagram::Request::Send { port, to, payload });
+                *sent = true;
             }
         };
-        let Some(coding) = &mut uplink.coding else {
+        let Some(coding) = coding else {
             let mut samples = voice.to_vec();
-            audio::swap_byte_order(&mut samples, uplink.format.channels);
+            audio::swap_byte_order(&mut samples, format.channels);
             let frames = u32::try_from(samples.len() / whole).unwrap_or(0);
-            return sealed(&mut uplink.sender, &samples, frames);
+            return sealed(&samples, frames);
         };
         let Coding {
             encoder,
@@ -362,7 +373,7 @@ impl Call {
         for samples in &mut packets {
             packet.clear();
             if encoder.encode(samples, packet).is_some() {
-                sealed(&mut uplink.sender, packet, *step);
+                sealed(packet, *step);
             }
         }
         let coded = pending.len() - packets.remainder().len();
@@ -450,6 +461,7 @@ impl Call {
             },
             arrived: sound.heard.is_some(),
             delivered: *self.sounding.get(sound.lane) == Some(sound.kind),
+            returned: asking(sound.kind).is_some_and(|uplink| uplink.sent),
         })
     }
 

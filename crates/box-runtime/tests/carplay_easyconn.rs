@@ -814,6 +814,7 @@ fn about_sound(told: &[String]) -> Vec<&str> {
 
 const MEDIA_OPENED: &str = "手机打开声音：媒体（流 100），未压缩 48000 Hz 双声道";
 const MEDIA_ARRIVED: &str = "手机的声音开始到达并交给车机：媒体（流 100）";
+const VOICE_RETURNED: &str = "车机麦克风的声音开始送回手机：通话（流 100）";
 
 fn owned(lines: &[&str]) -> Vec<String> {
     lines.iter().map(|line| line.to_string()).collect()
@@ -825,7 +826,7 @@ fn a_sound_the_phone_opens_is_told_for_the_run_log_once_however_often_it_is_open
     let (box_at, car_at) = (Sim::nth_address(1), Sim::nth_address(2));
     let phone = sim.add_node("phone", phone(box_at));
     let boxed = sim.add_node("box", powered(paired(), car_at));
-    sim.add_node("car", car(box_at));
+    let car = sim.add_node("car", car(box_at));
     sim.command(phone, PhoneCommand::Join);
     let mut noticed = Noticed::default();
 
@@ -866,6 +867,15 @@ fn a_sound_the_phone_opens_is_told_for_the_run_log_once_however_often_it_is_open
             "第 {step} 步"
         );
     }
+    // 通话期间车机麦克风的声音开始送回手机时说明一次，此后的各段不再说明。
+    sim.command(phone, PhoneCommand::Listen(true));
+    assert_eq!(noting(&mut sim, boxed, &mut noticed, 200), [] as [&str; 0]);
+    for told in [&[VOICE_RETURNED][..], &[]] {
+        sim.command(car, CarCommand::Speak(tone(16_000, 1, 0, 320)));
+        assert_eq!(noting(&mut sim, boxed, &mut noticed, 200), owned(told));
+    }
+    sim.command(phone, PhoneCommand::Listen(false));
+    assert_eq!(noting(&mut sim, boxed, &mut noticed, 200), [] as [&str; 0]);
     // 该路上的第一段声音到达并交给车机时说明一次，此后的各段不再说明。
     sim.command(phone, PhoneCommand::SoundStart);
     assert_eq!(noting(&mut sim, boxed, &mut noticed, 200), [] as [&str; 0]);

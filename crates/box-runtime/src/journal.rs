@@ -170,9 +170,16 @@ fn arrived(opened: &Opened) -> Option<String> {
     opened.arrived.then_some(line)
 }
 
-/// 手机已打开的各路声音，写成文字，按打开的顺序：每一路一行，该路上已有包到达时另有一行。
+/// 车机麦克风的声音已开始在手机打开的一路声音上送回手机时，写成一行文字。
+fn returned(opened: &Opened) -> Option<String> {
+    let line = format!("车机麦克风的声音开始送回手机：{}", stream(opened));
+    opened.returned.then_some(line)
+}
+
+/// 手机已打开的各路声音，写成文字，按打开的顺序：每一路一行；该路上已有包到达、车机麦克风的声音已开始
+/// 在该路上送回手机时，各另有一行。
 pub fn sounds(now: &[Opened]) -> Vec<String> {
-    let lines = |sound| [Some(opened(sound)), arrived(sound)];
+    let lines = |sound| [Some(opened(sound)), arrived(sound), returned(sound)];
     now.iter().flat_map(lines).flatten().collect()
 }
 
@@ -535,6 +542,7 @@ mod tests {
             microphone: Microphone::Unasked,
             arrived: false,
             delivered: false,
+            returned: false,
         };
         let call = Opened {
             kind: Kind::Main,
@@ -544,6 +552,7 @@ mod tests {
             microphone: Microphone::Asked(speech),
             arrived: false,
             delivered: false,
+            returned: false,
         };
         let prompt = Opened {
             kind: Kind::Alternate,
@@ -553,6 +562,7 @@ mod tests {
             microphone: Microphone::Unasked,
             arrived: false,
             delivered: false,
+            returned: false,
         };
         let nothing: [String; 0] = [];
 
@@ -632,7 +642,7 @@ mod tests {
     }
 
     #[test]
-    fn a_stream_on_which_sound_has_arrived_is_told_in_a_line_of_its_own() {
+    fn what_has_begun_on_a_stream_is_told_in_lines_of_its_own() {
         use proto_carplay::audio::Format as Wire;
         use proto_carplay::streams::Kind;
 
@@ -653,6 +663,7 @@ mod tests {
             microphone: Microphone::Unasked,
             arrived: false,
             delivered: false,
+            returned: false,
         };
         let buffered = Opened {
             kind: Kind::MainHigh,
@@ -683,7 +694,22 @@ mod tests {
             sounds(&[arrived(buffered, false)]),
             [unplayed, "手机的声音开始到达：媒体（流 102）"]
         );
-        // 各路依次写出，每一路的两行相邻。
+        // 车机麦克风的声音已开始在该路上送回手机：另有一行，排在该路的其余各行之后。
+        let voiced = |sound: Opened| Opened {
+            returned: true,
+            ..sound
+        };
+        let returned = "车机麦克风的声音开始送回手机：媒体（流 100）";
+        assert_eq!(sounds(&[voiced(music)]), [opened, returned]);
+        assert_eq!(
+            sounds(&[voiced(arrived(music, true))]),
+            [
+                opened,
+                "手机的声音开始到达并交给车机：媒体（流 100）",
+                returned
+            ]
+        );
+        // 各路依次写出，每一路的各行相邻。
         assert_eq!(
             sounds(&[arrived(buffered, false), music, arrived(music, true)]),
             [
