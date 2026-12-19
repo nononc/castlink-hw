@@ -648,6 +648,52 @@ fn a_prompt_follows_80_milliseconds_of_silence() {
 }
 
 #[test]
+fn speech_on_the_music_track_follows_80_milliseconds_of_silence_like_a_prompt() {
+    // 语音助手与通话使用音乐音轨，却是实时的对话：垫入的时长与播报相同，而不是媒体的 625 毫秒。
+    for lane in [Lane::Voice, Lane::Call] {
+        assert_eq!(track_for(lane), Track::Music);
+        let mut speech = Padded::started(lane, SPEECH, 64);
+
+        assert_eq!(speech.plays(640), [640, 640, 640, 640], "{lane:?}");
+
+        // 持续到达时不再垫入。车机缓存有 80 毫秒的静音与 40 毫秒的声音；下一段在缓存耗尽 80 毫秒时到达，
+        // 已达到应垫入的时长：随即垫入 80 毫秒，而不是媒体的 250 毫秒。
+        speech.now = speech.now + MS * 20;
+        assert!(speech.plays(640).is_empty(), "{lane:?}");
+        speech.now = speech.now + MS * (100 + 80);
+        assert_eq!(speech.plays(640), [640, 640, 640, 640], "{lane:?}");
+
+        // 持续到达一秒以上之后同样如此：此时按持续到达时的时长垫入，仍是 80 毫秒。
+        for _ in 0..60 {
+            speech.now = speech.now + MS * 20;
+            assert!(speech.plays(640).is_empty(), "{lane:?}");
+        }
+        speech.now = speech.now + MS * (20 + 80 + 80);
+        assert_eq!(speech.plays(640), [640, 640, 640, 640], "{lane:?}");
+    }
+
+    // 同一条音轨上的媒体仍然按媒体的时长：16000 × 0.625 = 10000 个采样，每个 2 字节。
+    let mut music = Padded::started(Lane::Media, SPEECH, 64);
+    assert_eq!(music.plays(640).iter().sum::<usize>(), 10_000 * 2);
+}
+
+#[test]
+fn a_prompt_that_starts_while_music_plays_is_cushioned_on_its_own_track() {
+    let mut playing = Padded::started(Lane::Media, CD, 64);
+    playing.plays(TWENTY_MS_OF_CD);
+    playing.flows(Duration::from_secs(1));
+
+    // 音乐的缓存尚有余量。播报在另一条音轨上开始，它的播放器是新创建的：仍然垫入 80 毫秒。
+    playing.outgoing.start(Lane::Guidance, SPEECH);
+    playing.lane = Lane::Guidance;
+    assert_eq!(playing.plays(640), [640, 640, 640, 640]);
+
+    // 音乐不受影响：持续到达，不再垫入。
+    playing.lane = Lane::Media;
+    assert_eq!(playing.flows(Duration::from_secs(1)), 0);
+}
+
+#[test]
 fn sound_that_keeps_coming_in_real_time_is_not_padded_again() {
     let mut music = Padded::started(Lane::Media, CD, 64);
     music.plays(TWENTY_MS_OF_CD);

@@ -224,13 +224,16 @@ pub fn track_for(lane: Lane) -> Track {
 }
 
 /// 一条音轨起播之前垫入的静音时长。
+///
+/// 媒体的声音成批到达，垫入的静音较长。语音助手与通话是实时的对话，各段声音均匀到达，延迟须短：
+/// 它们虽然使用音乐音轨（见 [`track_for`]），垫入的时长与其他音轨相同。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Cushion {
-    /// 音乐音轨持续有声音到达、只是车机一侧缓存耗尽时垫入的时长。
+    /// 媒体的声音持续到达、只是车机一侧缓存耗尽时垫入的时长。
     pub music: Duration,
-    /// 音乐刚开始播放时垫入的时长：第一批到达之后，第二批的间隔比此后各批都长。
+    /// 媒体的声音刚开始播放时垫入的时长：第一批到达之后，第二批的间隔比此后各批都长。
     pub music_at_start: Duration,
-    /// 其他音轨垫入的时长。
+    /// 其余各路声音垫入的时长：播报，以及语音助手与通话。
     pub prompts: Duration,
 }
 
@@ -241,17 +244,17 @@ impl Cushion {
         prompts: Duration::from_millis(80),
     };
 
-    fn steady(&self, track: Track) -> Duration {
-        match track {
-            Track::Music => self.music,
-            Track::Prompt | Track::Recognition | Track::Talkie => self.prompts,
+    fn steady(&self, lane: Lane) -> Duration {
+        match lane {
+            Lane::Media => self.music,
+            Lane::Guidance | Lane::Voice | Lane::Call => self.prompts,
         }
     }
 
-    fn at_start(&self, track: Track) -> Duration {
-        match track {
-            Track::Music => self.music_at_start.max(self.music),
-            Track::Prompt | Track::Recognition | Track::Talkie => self.prompts,
+    fn at_start(&self, lane: Lane) -> Duration {
+        match lane {
+            Lane::Media => self.music_at_start.max(self.music),
+            Lane::Guidance | Lane::Voice | Lane::Call => self.prompts,
         }
     }
 }
@@ -336,6 +339,8 @@ enum What {
     /// 数据包：声音单独成段。
     Sound {
         data: Bytes,
+        /// 该段声音属于模型中的哪一路。
+        lane: Lane,
         /// 该音轨声明的格式。
         format: Format,
         /// 该段到达时，当前一段连续声音开始到达的时刻。
@@ -450,6 +455,7 @@ impl Outgoing {
             track,
             what: What::Sound {
                 data: frame.data,
+                lane: frame.lane,
                 format,
                 flow: started,
             },
@@ -504,12 +510,12 @@ impl Outgoing {
     fn pad(
         &mut self,
         now: Instant,
-        track: Track,
+        lane: Lane,
         length: Duration,
         flow: Instant,
     ) -> Option<Duration> {
         let cushion = self.cushion?;
-        let desk = self.desks.get_mut(track);
+        let desk = self.desks.get_mut(track_for(lane));
         let lost = core::mem::take(&mut desk.lost);
         if let Some(fed) = &mut desk.fed {
             let played = now.saturating_duration_since(fed.since);
@@ -520,7 +526,7 @@ impl Outgoing {
             let again = desk
                 .last_gap
                 .is_some_and(|gap| now.saturating_duration_since(gap) < GAPS_CLOSE_TOGETHER);
-            if lost || (played - fed.total < cushion.steady(track) && !again) {
+            if lost || (played - fed.total < cushion.steady(lane) && !again) {
                 desk.fed = Some(Fed {
                     since: now,
                     total: length,
@@ -532,9 +538,9 @@ impl Outgoing {
         desk.last_gap = None;
         let starting = now.saturating_duration_since(flow) < FLOW_STARTS_AFTER_QUIET;
         let pad = if starting {
-            cushion.at_start(track)
+            cushion.at_start(lane)
         } else {
-            cushion.steady(track)
+            cushion.steady(lane)
         };
         desk.fed = Some(Fed {
             since: now,
@@ -557,9 +563,14 @@ impl Outgoing {
                     out.push(queued.head);
                 }
                 What::Stop => out.push(queued.head),
-                What::Sound { data, format, flow } => {
+                What::Sound {
+                    data,
+                    lane,
+                    format,
+                    flow,
+                } => {
                     let length = length(data.len(), format);
-                    if let Some(pad) = self.pad(now, queued.track, length, flow) {
+                    if let Some(pad) = self.pad(now, lane, length, flow) {
                         let command = data_command(queued.track);
                         for bytes in silence(pad, data.len(), format) {
                             let mut head = BytesMut::new();
