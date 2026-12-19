@@ -108,6 +108,7 @@ dependencies = [
 name = "box-bench"
 version = "0.1.0"
 dependencies = [
+ "audio-coding",
  "box-budget",
  "box-types",
  "bytes",

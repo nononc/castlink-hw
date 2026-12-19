@@ -146,6 +146,7 @@ pub const RULES: &[Rule] = &[
             "box-types",
             "box-model",
             "video-framing",
+            "audio-coding",
             "proto-*",
             "link-*",
             "box-budget",

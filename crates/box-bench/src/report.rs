@@ -1,4 +1,4 @@
-//! 基准的运行：以合成的画面流驱动画面通路，逐行说明每帧的开销。
+//! 基准的运行：以合成的画面流驱动画面通路，逐行说明每帧的开销；其后是声音通路在各种采样率之下每包的开销。
 
 use std::io;
 use std::time::{Duration, Instant};
@@ -7,7 +7,7 @@ use box_budget::measure;
 use bytes::BytesMut;
 use proto_carplay::screen::Key;
 
-use crate::{Error, Path, Shape, Stream, Tuning};
+use crate::{sound, Error, Path, Shape, Stream, Tuning, RATES};
 
 /// 命令行工具用于预热的秒数：读缓冲更换过几轮块之后，画面通路所用的内存才全部分配完毕。
 pub const WARM_UP_SECONDS: u64 = 10;
@@ -109,7 +109,8 @@ pub fn bench(
     ])
 }
 
-/// 命令行工具的全部过程：`argument` 是命令行上给出的秒数，`warm_up` 是预热的秒数。结果逐行写入 `out`。
+/// 命令行工具的全部过程：`argument` 是命令行上给出的秒数，`warm_up` 是预热的秒数。结果逐行写入 `out`：
+/// 先是画面通路，再是声音通路在 [`RATES`] 中各种采样率之下的结果。
 /// 返回进程的退出码：正常时为 0；秒数不可用时为 2，画面通路出错时为 1，原因写入 `err`。
 pub fn run(
     argument: Option<&str>,
@@ -124,7 +125,8 @@ pub fn run(
     };
     match bench(Shape::TYPICAL, Tuning::DEFAULT, seconds, warm_up) {
         Ok(lines) => {
-            for line in lines {
+            let sounds = RATES.map(|rate| sound(rate, seconds, warm_up));
+            for line in lines.into_iter().chain(sounds.into_iter().flatten()) {
                 let _ = writeln!(out, "{line}");
             }
             0

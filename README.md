@@ -123,10 +123,10 @@ page = 80
 | --- | --- |
 | `crates/box-types`、`box-model`、`box-session`、`box-supervisor` | 状态机的接口、中间模型、会话与监督器 |
 | `crates/proto-carplay`、`proto-easyconn` | 两种协议的状态机，各附一个虚拟对端 |
-| `crates/link-*`、`video-framing` | 协议之下的各种链路与码流的分帧 |
+| `crates/link-*`、`video-framing`、`audio-coding` | 协议之下的各种链路、码流的分帧与声音的编解码 |
 | `crates/box-console` | 配置页 |
 | `crates/box-sim`、`box-conformance` | 确定性仿真，以及每一种端点均须通过的一致性场景 |
-| `crates/box-budget`、`box-bench` | 堆分配的计量，画面通路的基准 |
+| `crates/box-budget`、`box-bench` | 堆分配的计量，画面通路与声音通路的基准 |
 | `crates/box-ports`、`adapters-linux`、`box-runtime` | 端口的接口、Linux 上的端口、组装与驱动 |
 | `crates/castlink-box`、`castlink-box-lab` | 装到设备上的可执行文件、联调工具 |
 | `xtask`、`tools`、`docker` | 门禁所用的检查、脚本与构建镜像 |
