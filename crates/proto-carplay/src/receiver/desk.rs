@@ -1,5 +1,6 @@
 //! 已建立的各条连接：控制端口上的各条连接，以及当前呼叫。
 
+use alloc::boxed::Box;
 use alloc::vec::Vec;
 use core::net::SocketAddr;
 
@@ -7,6 +8,7 @@ use box_types::stream::ConnId;
 use box_types::{Instant, Segments};
 
 use crate::control::Control;
+use crate::pairing::Work;
 
 use super::call::{Aftermath, Call, Greeting};
 use super::{CONTROL, EVENTS, MOST_UNVERIFIED, SCREEN};
@@ -18,6 +20,8 @@ pub(super) struct Link {
     pub(super) from: SocketAddr,
     pub(super) control: Control,
     pub(super) outbox: Segments,
+    /// 已提出、尚未交给运行环境的验证第 1 步的计算：来自该地址的手机此前接连来了就走，须待约定的时刻才开始。
+    pub(super) held: Option<Box<Work>>,
 }
 
 /// 已建立的各条连接。
@@ -72,6 +76,7 @@ impl Desk {
                 from,
                 control: Control::new(),
                 outbox: Segments::new(),
+                held: None,
             });
             let crowded = self.unverified().count() > MOST_UNVERIFIED;
             let oldest = self.unverified().next().filter(|_| crowded);

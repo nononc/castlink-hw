@@ -30,9 +30,9 @@ use proto_carplay::modes::{self, Entity};
 use proto_carplay::pairing::{phone, Identity, Phones};
 use proto_carplay::plist::{self, Value};
 use proto_carplay::receiver::{
-    sound_ports, Receiver, Task, ALIVE, CONTROL, EVENTS, MOST_ATTESTING, MOST_SETUPS, MOST_UNSENT,
-    MOST_UNVERIFIED, QUIET_LIMIT, RECORD_LIMIT, RETURN_LIMIT, SCREEN, SCREEN_LIMIT, SETUP_WINDOW,
-    TENURE, TIMING,
+    sound_ports, Receiver, Task, ALIVE, BRIEF, CONTROL, EVENTS, MOST_ATTESTING, MOST_LEAVERS,
+    MOST_SETUPS, MOST_UNSENT, MOST_UNVERIFIED, QUIET_LIMIT, RECORD_LIMIT, RETURN_AFTER,
+    RETURN_LIMIT, SCREEN, SCREEN_LIMIT, SETUP_WINDOW, TENURE, TIMING,
 };
 use proto_carplay::rtsp::{self, Response, Version};
 use proto_carplay::screen::{self, Writer};
@@ -48,6 +48,8 @@ use support::{
 
 /// 手机的地址。
 const PHONE: IpAddr = IpAddr::V4(Ipv4Addr::new(192, 168, 50, 7));
+/// 乘客的手机的地址。
+const RIDER: IpAddr = IpAddr::V4(Ipv4Addr::new(192, 168, 50, 8));
 /// 同一网络中的另一台设备。
 const BYSTANDER: IpAddr = IpAddr::V4(Ipv4Addr::new(192, 168, 50, 8));
 /// 手机的时间同步端口。
@@ -378,14 +380,19 @@ impl Driven {
         mem::take(&mut self.attests)
     }
 
-    /// 手机在某个端口上建立连接，给出连接的编号。
+    /// 车主的手机在某个端口上建立连接，给出连接的编号。
     fn connect(&mut self, port: u16) -> ConnId {
+        self.connect_from(PHONE, port)
+    }
+
+    /// 地址为 `address` 的手机在某个端口上建立连接，给出连接的编号。
+    fn connect_from(&mut self, address: IpAddr, port: u16) -> ConnId {
         self.next += 1;
         let conn = ConnId(self.next);
         self.below(Notice::Accepted {
             port,
             conn,
-            from: SocketAddr::new(PHONE, 49_152),
+            from: SocketAddr::new(address, 49_152),
         });
         conn
     }
@@ -460,11 +467,18 @@ struct Phone {
 }
 
 impl Phone {
-    /// 一部手机在控制端口上建立连接。
+    /// 一部手机在控制端口上建立连接。乘客的手机另有它的地址。
     fn connect(driven: &mut Driven, identity: Identity) -> Phone {
+        let riding = identity.id() == passenger().id();
+        let address = if riding { RIDER } else { PHONE };
+        Phone::connect_at(driven, identity, address)
+    }
+
+    /// 一部手机自地址 `address` 在控制端口上建立连接。
+    fn connect_at(driven: &mut Driven, identity: Identity, address: IpAddr) -> Phone {
         Phone {
             identity,
-            conn: driven.connect(CONTROL),
+            conn: driven.connect_from(address, CONTROL),
             cseq: 0,
             sealed: None,
             shared: Vec::new(),
@@ -534,11 +548,47 @@ impl Phone {
         assert_eq!(paired.key, accessory().public());
     }
 
+    /// 一部手机自地址 `address` 建立连接，提出验证的第 1 步，不等待应答。
+    fn knocking(
+        driven: &mut Driven,
+        identity: Identity,
+        address: IpAddr,
+    ) -> (Phone, phone::Verify) {
+        let mut phone = Phone::connect_at(driven, identity, address);
+        let verifying =
+            phone::Verify::new(phone.identity.clone(), accessory().public(), counting(0x40));
+        phone.send(driven, "POST", "/pair-verify", &verifying.first());
+        (phone, verifying)
+    }
+
+    /// 车主的手机建立连接并通过验证。它的验证被推迟时，等到约定的时刻。
+    fn calling_in_time(driven: &mut Driven) -> Phone {
+        let (mut phone, verifying) = Phone::knocking(driven, owner(), PHONE);
+        let mut replies = phone.replies(driven);
+        while replies.is_empty() {
+            let wait = driven.wakes_in().expect("推迟的验证约定了开始的时刻");
+            driven.pass(wait);
+            replies = phone.replies(driven);
+        }
+        assert!(phone.verified(driven, &verifying, &replies[0]));
+        phone
+    }
+
     /// 完成验证的四步。通过之后，该连接加密。
     fn verify(&mut self, driven: &mut Driven) -> bool {
         let verifying =
             phone::Verify::new(self.identity.clone(), accessory().public(), counting(0x40));
         let second = self.ask(driven, "POST", "/pair-verify", &verifying.first());
+        self.verified(driven, &verifying, &second)
+    }
+
+    /// 验证的后两步：`second` 是配件对第 1 步的应答。
+    fn verified(
+        &mut self,
+        driven: &mut Driven,
+        verifying: &phone::Verify,
+        second: &Response,
+    ) -> bool {
         let Some((third, shared)) = verifying.third(&second.body) else {
             return false;
         };
@@ -946,6 +996,8 @@ fn a_plan_that_arrives_while_no_call_is_on_is_ignored() {
         [SourceNotice::Ended(EndReason::PeerClosed)]
     );
     driven.command(SourceRequest::Start(plan()));
+    // 手机来了就走：它再来时，验证推迟到约定的时刻才开始。
+    driven.pass(RETURN_AFTER[0]);
     let mut back = Phone::calling(&mut driven);
     assert_eq!(driven.reported(), [offer()]);
     back.send(&mut driven, "GET", "/info", b"");
@@ -1061,6 +1113,15 @@ fn only_the_phone_that_was_hung_up_on_can_return_after_a_changed_plan() {
         driven.wakes_in(),
         Some(RETURN_LIMIT - Duration::from_secs(10))
     );
+
+    // 被关闭的手机随即再来：它的验证推迟到约定的时刻才开始。
+    let (mut knocking, _) = Phone::knocking(&mut driven, passenger(), RIDER);
+    assert_eq!(knocking.replies(&mut driven).len(), 0);
+    driven.pass(RETURN_AFTER[0] - Duration::from_millis(1));
+    assert_eq!(knocking.replies(&mut driven).len(), 0);
+    driven.pass(Duration::from_millis(1));
+    assert_eq!(knocking.replies(&mut driven).len(), 1);
+    driven.hang_up(knocking.conn);
 
     // 等待期间计划再次变更之后，等待的仍是原先的手机。
     driven.command(SourceRequest::Start(plan()));
@@ -1423,6 +1484,232 @@ fn a_pairing_that_was_refused_for_being_one_too_many_does_not_count() {
     driven.pass(Duration::from_secs(5));
     let (_, status) = setting_up(&mut driven);
     assert_eq!(status, Some(200));
+}
+
+/// 车主的手机构成呼叫之后随即断开控制连接。
+fn gone_at_once(driven: &mut Driven, phone: &Phone) {
+    driven.hang_up(phone.conn);
+    assert_eq!(
+        driven.reported(),
+        [offer(), SourceNotice::Ended(EndReason::PeerClosed)]
+    );
+}
+
+#[test]
+fn a_phone_whose_calls_end_at_once_has_its_next_verification_put_off_longer_each_time() {
+    let mut driven = Driven::new(knowing(&[owner()]));
+    let first = Phone::calling(&mut driven);
+    gone_at_once(&mut driven, &first);
+
+    let longest = RETURN_AFTER[RETURN_AFTER.len() - 1];
+    for wait in RETURN_AFTER.into_iter().chain([longest, longest]) {
+        // 手机随即再来：验证的第 1 步直到约定的时刻才得到应答。
+        let (mut phone, verifying) = Phone::knocking(&mut driven, owner(), PHONE);
+        assert_eq!(phone.replies(&mut driven).len(), 0);
+        assert_eq!(driven.wakes_in(), Some(wait));
+        driven.pass(wait - Duration::from_millis(1));
+        assert_eq!(phone.replies(&mut driven).len(), 0);
+        driven.pass(Duration::from_millis(1));
+        let replies = phone.replies(&mut driven);
+        assert_eq!(replies.len(), 1);
+        assert_eq!(driven.wakes_in(), None);
+
+        // 其后的各步随即得到应答。它构成呼叫之后又随即断开。
+        assert!(phone.verified(&mut driven, &verifying, &replies[0]));
+        gone_at_once(&mut driven, &phone);
+    }
+    assert_eq!(
+        RETURN_AFTER.map(|wait| wait.as_secs()),
+        [1, 2, 4, 8, 16, 30]
+    );
+}
+
+#[test]
+fn a_call_that_lasted_lets_the_phone_back_at_once_and_starts_the_count_over() {
+    let mut driven = Driven::new(knowing(&[owner()]));
+    for _ in 0..2 {
+        let phone = Phone::calling_in_time(&mut driven);
+        driven.hang_up(phone.conn);
+    }
+
+    // 呼叫存续差 1 毫秒满 `BRIEF`：仍计入其中，是接连的第三次。
+    let phone = Phone::calling_in_time(&mut driven);
+    driven.pass(BRIEF - Duration::from_millis(1));
+    driven.hang_up(phone.conn);
+    let (knocking, _) = Phone::knocking(&mut driven, owner(), PHONE);
+    assert_eq!(driven.wakes_in(), Some(RETURN_AFTER[2]));
+    driven.hang_up(knocking.conn);
+    driven.pass(RETURN_AFTER[2]);
+
+    // 呼叫存续满 `BRIEF`：手机再来时随即得到应答。
+    let phone = Phone::calling(&mut driven);
+    driven.pass(BRIEF);
+    driven.hang_up(phone.conn);
+    let back = Phone::calling(&mut driven);
+
+    // 此后又随即断开：推迟的时长从头算起。
+    driven.hang_up(back.conn);
+    let (mut knocking, _) = Phone::knocking(&mut driven, owner(), PHONE);
+    assert_eq!(knocking.replies(&mut driven).len(), 0);
+    assert_eq!(driven.wakes_in(), Some(RETURN_AFTER[0]));
+    assert_eq!(BRIEF, Duration::from_secs(10));
+}
+
+#[test]
+fn a_call_that_lasted_starts_the_count_over_for_its_own_address_only() {
+    let mut driven = Driven::new(knowing(&[owner(), passenger()]));
+    let older = Phone::calling(&mut driven);
+    driven.reported();
+    // 乘客的手机被关闭一次。
+    turned_away(&mut driven);
+
+    // 车主的手机的呼叫存续满 `BRIEF` 之后结束：乘客的手机的次数不受影响。
+    driven.pass(BRIEF);
+    driven.hang_up(older.conn);
+    let mut other = Phone::connect(&mut driven, passenger());
+    assert!(other.verify(&mut driven));
+    driven.hang_up(other.conn);
+    let (mut knocking, _) = Phone::knocking(&mut driven, passenger(), RIDER);
+    assert_eq!(knocking.replies(&mut driven).len(), 0);
+    assert_eq!(driven.wakes_in(), Some(RETURN_AFTER[1]), "接连的第二次");
+}
+
+#[test]
+fn a_call_the_session_stops_is_not_held_against_the_phone() {
+    let mut driven = Driven::new(knowing(&[owner()]));
+    let first = Phone::calling(&mut driven);
+    driven.hang_up(first.conn);
+    driven.pass(RETURN_AFTER[0]);
+
+    // 会话要求停止：呼叫被转接盒关闭。手机随即再来时随即得到应答。
+    let stopped = Phone::calling(&mut driven);
+    driven.command(SourceRequest::Stop(EndReason::Requested));
+    assert_eq!(driven.asked(), [close(stopped.conn)]);
+    let back = Phone::calling(&mut driven);
+
+    // 此前的次数并不因此从头算起：手机又随即断开时，是接连的第二次。
+    driven.hang_up(back.conn);
+    let (mut knocking, _) = Phone::knocking(&mut driven, owner(), PHONE);
+    assert_eq!(knocking.replies(&mut driven).len(), 0);
+    assert_eq!(driven.wakes_in(), Some(RETURN_AFTER[1]));
+}
+
+#[test]
+fn a_call_that_breaks_the_rules_at_once_is_held_against_the_phone() {
+    let (mut driven, _phone, _events, mut screen) = projection();
+    let record = hevc_record(&[(32, &[HEVC_VPS]), (33, &[HEVC_SPS]), (34, &[HEVC_PPS])]);
+    screen.configure(&mut driven, &record);
+    assert_eq!(
+        driven.reported(),
+        [SourceNotice::Ended(EndReason::Internal)]
+    );
+
+    let (mut knocking, _) = Phone::knocking(&mut driven, owner(), PHONE);
+    assert_eq!(knocking.replies(&mut driven).len(), 0);
+    assert_eq!(driven.wakes_in(), Some(RETURN_AFTER[0]));
+}
+
+#[test]
+fn a_phone_turned_away_after_verifying_has_its_next_verification_put_off() {
+    let (mut driven, mut older) = Driven::started(knowing(&[owner(), passenger()]), plan());
+    driven.reported();
+    turned_away(&mut driven);
+
+    for wait in &RETURN_AFTER[..3] {
+        // 乘客的手机随即再来：验证的第 1 步直到约定的时刻才得到应答。
+        let (mut knocking, verifying) = Phone::knocking(&mut driven, passenger(), RIDER);
+        assert_eq!(knocking.replies(&mut driven).len(), 0);
+        driven.pass(*wait - Duration::from_millis(1));
+        assert_eq!(knocking.replies(&mut driven).len(), 0);
+
+        // 车主的手机的请求随即得到应答。
+        let reply = older.ask(&mut driven, "POST", "/feedback", b"");
+        assert_eq!(reply.status, 200);
+
+        driven.pass(Duration::from_millis(1));
+        let replies = knocking.replies(&mut driven);
+        assert_eq!(replies.len(), 1);
+
+        // 车主的手机仍在：乘客的手机通过验证之后再次被关闭。
+        let (third, _) = verifying
+            .third(&replies[0].body)
+            .expect("第 2 步的应答可以解析");
+        knocking.send(&mut driven, "POST", "/pair-verify", &third);
+        assert_eq!(driven.asked(), [close(knocking.conn)]);
+        assert_eq!(driven.reported(), []);
+    }
+}
+
+#[test]
+fn a_verification_is_put_off_only_for_the_address_it_was_earned_by() {
+    let mut driven = Driven::new(knowing(&[owner(), passenger()]));
+    let first = Phone::calling(&mut driven);
+    driven.hang_up(first.conn);
+
+    let (mut held, _) = Phone::knocking(&mut driven, owner(), PHONE);
+    assert_eq!(held.replies(&mut driven).len(), 0);
+
+    // 另一个地址上的手机随即得到应答，并构成呼叫。
+    let mut other = Phone::connect(&mut driven, passenger());
+    assert!(other.verify(&mut driven));
+}
+
+#[test]
+fn only_the_first_step_of_a_verification_is_put_off() {
+    let mut driven = Driven::new(knowing(&[owner()]));
+    // 一条连接上的验证已进行到第 2 步。
+    let (mut early, verifying) = Phone::knocking(&mut driven, owner(), PHONE);
+    let second = support::response(&driven.sent(early.conn));
+    let quick = Phone::calling(&mut driven);
+    driven.hang_up(quick.conn);
+    driven.reported();
+
+    // 配对的第 1 步不在推迟之列。
+    let mut stranger = Phone::connect_at(&mut driven, passenger(), PHONE);
+    let pairing = phone::Setup::new(stranger.identity.clone(), PIN, counting(0x30));
+    stranger.send(&mut driven, "POST", "/pair-setup", &pairing.first());
+    assert_eq!(stranger.replies(&mut driven).len(), 1);
+
+    // 已开始的验证的后一步随即得到应答。
+    assert!(early.verified(&mut driven, &verifying, &second));
+    assert_eq!(driven.reported(), [offer()]);
+}
+
+#[test]
+fn a_connection_that_goes_while_its_verification_is_put_off_is_forgotten() {
+    let mut driven = Driven::new(knowing(&[owner()]));
+    let first = Phone::calling(&mut driven);
+    driven.hang_up(first.conn);
+    let (knocking, _) = Phone::knocking(&mut driven, owner(), PHONE);
+    assert_eq!(driven.wakes_in(), Some(RETURN_AFTER[0]));
+    driven.reported();
+
+    driven.hang_up(knocking.conn);
+    assert_eq!(driven.wakes_in(), None);
+    driven.pass(RETURN_AFTER[0]);
+    assert_eq!(driven.asked(), []);
+    assert_eq!(driven.reported(), []);
+}
+
+#[test]
+fn only_so_many_addresses_are_remembered_and_the_earliest_makes_room() {
+    let address = |index: usize| IpAddr::V4(Ipv4Addr::new(192, 168, 50, 100 + index as u8));
+    let mut driven = Driven::new(knowing(&[owner()]));
+    for index in 0..=MOST_LEAVERS {
+        let mut phone = Phone::connect_at(&mut driven, owner(), address(index));
+        assert!(phone.verify(&mut driven));
+        driven.hang_up(phone.conn);
+        driven.pass(Duration::from_millis(1));
+    }
+
+    // 约定的时刻最早的一个地址已不在记录之中：来自它的验证随即开始。
+    let (mut earliest, _) = Phone::knocking(&mut driven, owner(), address(0));
+    assert_eq!(earliest.replies(&mut driven).len(), 1);
+    for index in [1, MOST_LEAVERS] {
+        let (mut held, _) = Phone::knocking(&mut driven, owner(), address(index));
+        assert_eq!(held.replies(&mut driven).len(), 0, "第 {index} 个地址");
+    }
+    assert_eq!(MOST_LEAVERS, 8);
 }
 
 #[test]
@@ -1813,6 +2100,8 @@ fn the_phone_closing_its_control_connection_ends_the_projection() {
     );
 
     // 手机重新接入并构成新的呼叫：重新报告能力，它请求的能力表等待新的计划。
+    // 手机来了就走：它再来时，验证推迟到约定的时刻才开始。
+    driven.pass(RETURN_AFTER[0]);
     let mut back = Phone::calling(&mut driven);
     assert_eq!(driven.reported(), [offer()]);
     back.send(&mut driven, "GET", "/info", b"");
@@ -1970,10 +2259,16 @@ fn refused(driven: &mut Driven, identity: Identity) {
 
 #[test]
 fn another_phone_cannot_take_over_from_a_phone_that_is_still_heard_from() {
-    let (mut driven, mut older) = Driven::started(knowing(&[owner(), passenger()]), plan());
-    let (events, screen) = projecting(&mut driven, &mut older);
-    driven.reported();
+    // 车主的手机正在投屏，它最近一次有字节到达之后又经过 `quiet`。
+    let after = |quiet: Duration| {
+        let (mut driven, mut older) = Driven::started(knowing(&[owner(), passenger()]), plan());
+        let (events, screen) = projecting(&mut driven, &mut older);
+        driven.reported();
+        driven.pass(quiet);
+        (driven, older, events, screen)
+    };
 
+    let (mut driven, mut older, ..) = after(Duration::ZERO);
     turned_away(&mut driven);
     assert_eq!(
         older.ask(&mut driven, "RECORD", "rtsp://box/1", b"").status,
@@ -1981,19 +2276,22 @@ fn another_phone_cannot_take_over_from_a_phone_that_is_still_heard_from() {
         "当前呼叫不受影响"
     );
 
-    // 自当前呼叫的手机最近一次有字节到达起不足 `ALIVE`：仍被关闭。
-    driven.pass(ALIVE - Duration::from_millis(1));
-    turned_away(&mut driven);
-
-    // 满 `ALIVE`：另一部手机取代当前呼叫。乘客的手机先前发来的字节不计入其中。
+    // 乘客的手机在不足 `ALIVE` 时提出验证，恰满 `ALIVE` 时通过：取代当前呼叫。
+    // 乘客的手机此前发来的字节不计为车主的手机的字节。
+    let (mut driven, older, events, screen) = after(ALIVE - Duration::from_millis(1));
+    let (mut newer, verifying) = Phone::knocking(&mut driven, passenger(), RIDER);
+    let second = support::response(&driven.sent(newer.conn));
     driven.pass(Duration::from_millis(1));
-    let mut newer = Phone::connect(&mut driven, passenger());
-    assert!(newer.verify(&mut driven));
+    assert!(newer.verified(&mut driven, &verifying, &second));
     assert_eq!(
         driven.asked(),
         [close(older.conn), close(events.conn), close(screen.conn)]
     );
     assert_eq!(driven.reported(), []);
+
+    // 不足 `ALIVE` 时通过验证：被关闭。
+    let (mut driven, ..) = after(ALIVE - Duration::from_millis(1));
+    turned_away(&mut driven);
     assert_eq!(ALIVE, Duration::from_secs(6));
 }
 
@@ -2048,16 +2346,21 @@ fn taken_over(driven: &mut Driven) -> Phone {
 
 #[test]
 fn a_phone_that_took_the_call_from_another_keeps_it_for_a_while() {
-    let mut driven = Driven::new(knowing(&[owner(), passenger()]));
-    let second = taken_over(&mut driven);
+    // 乘客的手机取代了车主的手机，此后没有字节到达，又经过 `waited`。
+    let after = |waited: Duration| {
+        let mut driven = Driven::new(knowing(&[owner(), passenger()]));
+        let second = taken_over(&mut driven);
+        driven.pass(waited);
+        (driven, second)
+    };
 
-    // 乘客的手机此后没有字节到达。满 `ALIVE` 时车主的手机仍不能取代它：它取代车主的手机尚不足 `TENURE`。
-    driven.pass(ALIVE);
+    // 满 `ALIVE` 时车主的手机仍不能取代它：它取代车主的手机尚不足 `TENURE`。
+    let (mut driven, _) = after(ALIVE);
     refused(&mut driven, owner());
-    driven.pass(TENURE - ALIVE - Duration::from_millis(1));
+    let (mut driven, _) = after(TENURE - Duration::from_millis(1));
     refused(&mut driven, owner());
 
-    driven.pass(Duration::from_millis(1));
+    let (mut driven, second) = after(TENURE);
     let mut back = Phone::connect(&mut driven, owner());
     assert!(back.verify(&mut driven));
     assert_eq!(driven.asked(), [close(second.conn)]);
@@ -2071,18 +2374,22 @@ fn a_phone_that_took_the_call_from_another_keeps_it_for_a_while() {
 
 #[test]
 fn the_time_a_phone_keeps_the_call_it_took_carries_over_when_it_calls_again() {
-    let mut driven = Driven::new(knowing(&[owner(), passenger()]));
-    let second = taken_over(&mut driven);
+    // 乘客的手机取代车主的手机 10 秒之后再次接入，取代它先前的呼叫；自它取代车主的手机起共经过 `waited`。
+    let after = |waited: Duration| {
+        let mut driven = Driven::new(knowing(&[owner(), passenger()]));
+        let second = taken_over(&mut driven);
+        driven.pass(Duration::from_secs(10));
+        let mut again = Phone::connect(&mut driven, passenger());
+        assert!(again.verify(&mut driven));
+        assert_eq!(driven.asked(), [close(second.conn)]);
+        driven.pass(waited - Duration::from_secs(10));
+        (driven, again)
+    };
 
-    // 乘客的手机再次接入，取代它先前的呼叫：余下的期限不因此作废，也不重新计算。
-    driven.pass(Duration::from_secs(10));
-    let mut again = Phone::connect(&mut driven, passenger());
-    assert!(again.verify(&mut driven));
-    assert_eq!(driven.asked(), [close(second.conn)]);
-
-    driven.pass(TENURE - Duration::from_secs(10) - Duration::from_millis(1));
+    // 余下的期限不因再次接入而作废，也不重新计算。
+    let (mut driven, _) = after(TENURE - Duration::from_millis(1));
     refused(&mut driven, owner());
-    driven.pass(Duration::from_millis(1));
+    let (mut driven, again) = after(TENURE);
     let mut back = Phone::connect(&mut driven, owner());
     assert!(back.verify(&mut driven));
     assert_eq!(driven.asked(), [close(again.conn)]);
@@ -2371,6 +2678,8 @@ fn a_change_of_day_and_night_is_told_once_and_every_event_connection_opens_with_
     driven.hang_up(phone.conn);
     driven.command(appearance(Appearance::Day));
     driven.command(appearance(Appearance::Night));
+    // 手机来了就走：它再来时，验证推迟到约定的时刻才开始。
+    driven.pass(RETURN_AFTER[0]);
     let mut back = Phone::calling(&mut driven);
     driven.command(SourceRequest::Start(plan()));
     back.open_session(&mut driven, &[]);
@@ -3905,6 +4214,8 @@ fn the_hold_on_the_main_audio_is_not_carried_into_the_next_projection() {
 
     // 没有计划期间的通知同样不记录。
     driven.command(media_output(false));
+    // 手机来了就走：它再来时，验证推迟到约定的时刻才开始。
+    driven.pass(RETURN_AFTER[0]);
     let mut next = Phone::calling(&mut driven);
     driven.command(media_output(false));
     driven.command(SourceRequest::Start(sounding_plan()));
@@ -3975,7 +4286,7 @@ fn whatever_the_phone_does_the_machine_stays_within_its_rules() {
                     phones.push(phone);
                 }
                 5 | 6 if !driven.holding => {
-                    let phone = Phone::calling(&mut driven);
+                    let phone = Phone::calling_in_time(&mut driven);
                     live.push(phone.conn);
                     phones.push(phone);
                 }

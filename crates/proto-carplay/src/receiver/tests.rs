@@ -71,6 +71,7 @@ fn link(id: ConnId) -> Link {
         from: phone(),
         control: Control::new(),
         outbox: Segments::new(),
+        held: None,
     }
 }
 
@@ -175,6 +176,71 @@ fn a_connection_kept_in_two_places_does_not_pass() {
     for kept in [in_two_links, link_and_events, events_and_screen] {
         assert_eq!(kept, twice);
     }
+}
+
+/// 验证第 1 步的一项计算。
+fn respond() -> Box<Work> {
+    Box::new(Work::Respond {
+        secret: [1; 32],
+        phone: [2; 32],
+        identity: Identity::new(b"accessory", [0x20; 32]),
+    })
+}
+
+fn leaver(last: u8) -> Leaver {
+    Leaver {
+        address: core::net::Ipv4Addr::new(192, 168, 50, last).into(),
+        brief: 1,
+        until: Instant::ORIGIN,
+    }
+}
+
+#[test]
+fn verifications_put_off_in_a_way_nothing_accounts_for_do_not_pass() {
+    let gone = Gone {
+        address: phone().ip(),
+        since: Instant::ORIGIN,
+        blamed: true,
+    };
+    assert_eq!(
+        broken(idle(), |receiver| receiver.gone = Some(gone)),
+        Err(String::from("结束的呼叫尚未计入推迟验证的各个地址"))
+    );
+
+    let mut full = idle();
+    full.leavers.extend((0..MOST_LEAVERS as u8).map(leaver));
+    assert_eq!(full.check(), Ok(()));
+    assert_eq!(
+        broken(full, |receiver| receiver.leavers.push(leaver(200))),
+        Err(String::from("记录的推迟验证的地址超过了上限"))
+    );
+
+    let twice =
+        |receiver: &mut Receiver| receiver.leavers.extend([leaver(7), leaver(9), leaver(7)]);
+    assert_eq!(
+        broken(idle(), twice),
+        Err(String::from("同一个地址被记录了两次"))
+    );
+
+    // 一条连接上有被推迟的验证：来自该地址的验证约定了开始的时刻时符合条件，没有约定时不符合。
+    let mut holding = idle();
+    assert_eq!(admit(&mut holding, CONTROL, CALL), None);
+    holding.desk.links[0].held = Some(respond());
+    holding.leavers.push(leaver(7));
+    assert_eq!(holding.check(), Ok(()));
+    assert_eq!(
+        broken(holding, |receiver| receiver.leavers.clear()),
+        Err(String::from("有验证被推迟，却没有约定开始的时刻"))
+    );
+
+    let on_the_call = |receiver: &mut Receiver| {
+        receiver.leavers.push(leaver(7));
+        receiver.desk.links[0].held = Some(respond());
+    };
+    assert_eq!(
+        broken(calling(), on_the_call),
+        Err(String::from("当前呼叫的控制连接上有被推迟的验证"))
+    );
 }
 
 #[test]
@@ -450,6 +516,12 @@ fn an_event_connection_that_can_seal_no_more_ends_the_projection() {
 
     assert!(out.is_empty());
     assert!(receiver.desk.call.is_none());
+    // 结束出自手机、呼叫存续不足 `BRIEF`：在这次调用之内即已计入，来自该地址的下一次验证推迟开始。
+    assert_eq!(receiver.check(), Ok(()));
+    assert_eq!(
+        receiver.deferred(phone().ip()),
+        Some(Instant::ORIGIN + RETURN_AFTER[0])
+    );
     let ended = |output: &OutputOf<Receiver>| {
         matches!(
             output,

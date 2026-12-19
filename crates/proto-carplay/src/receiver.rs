@@ -16,6 +16,11 @@
 //!    手机的接入只在它构成呼叫时记入配对记录：被关闭的连接不改变记录。
 //!    未通过验证的连接至多保留 [`MOST_UNVERIFIED`] 条，超出时关闭其中最早的一条。
 //!    配对与验证中的公钥运算交给运行环境执行（[`Task`]）。已配对的手机有变化时，把整份记录交给下层保存。
+//!    连接被关闭的手机随即再来，每秒数十次；得不到应答的手机则等待一分钟左右。呼叫存续不足 [`BRIEF`]
+//!    即由手机断开控制连接、或因手机违反协议而结束时（以一部真实的手机联调时，配件无法完成会话内的配件认证的，
+//!    手机即如此），以及一条连接通过验证之后因属于另一部手机而被关闭时，同样的过程会周而复始：来自该地址的
+//!    下一次验证因此推迟到约定的时刻才开始（[`RETURN_AFTER`]），其间该连接得不到应答，接连如此时推迟的时长
+//!    逐次加长。来自该地址的呼叫存续满 [`BRIEF`] 之后，不论它如何结束，推迟的时长从头算起。
 //!    配对的第 1 步不需要口令即可提出，却要配件作两次大数的幂运算：[`SETUP_WINDOW`] 之内至多开始
 //!    [`MOST_SETUPS`] 次配对，超出时关闭提出配对的连接。验证不受此限。
 //! 2. 事件端口（[`EVENTS`]）：呼叫建立会话（不带流的 `SETUP`）时，配件在应答中给出该端口；手机随后建立连接，
@@ -120,7 +125,7 @@ use alloc::vec::Vec;
 use core::convert::Infallible;
 use core::fmt;
 use core::mem;
-use core::net::SocketAddr;
+use core::net::{IpAddr, SocketAddr};
 use core::time::Duration;
 
 use box_model::audio::{Format, Lane, PerLane};
@@ -176,6 +181,20 @@ pub fn sound_ports(kind: Kind) -> (u16, u16) {
 pub const MOST_UNVERIFIED: usize = 4;
 /// 一条控制连接上手机尚未取走的应答的字节数上限。
 pub const MOST_UNSENT: usize = 1024 * 1024;
+/// 呼叫由手机断开、或因手机违反协议而结束时，存续不足该时长的，来自该地址的下一次验证推迟开始。
+pub const BRIEF: Duration = Duration::from_secs(10);
+/// 来自一个地址的验证推迟开始时，自引起推迟的事件起到开始该次验证的间隔：接连如此时依次取其后的一项，
+/// 直至最后一项。以一部真实的手机联调时，验证的第 1 步得不到应答的手机等待 60 秒之后才重新接入。
+pub const RETURN_AFTER: [Duration; 6] = [
+    Duration::from_secs(1),
+    Duration::from_secs(2),
+    Duration::from_secs(4),
+    Duration::from_secs(8),
+    Duration::from_secs(16),
+    Duration::from_secs(30),
+];
+/// 记录的推迟验证的地址的个数上限。超出时移除其中约定的时刻最早的一个。
+pub const MOST_LEAVERS: usize = 8;
 /// [`SETUP_WINDOW`] 之内开始配对的次数上限。
 pub const MOST_SETUPS: usize = 4;
 /// 计算配对次数的时间范围。
@@ -196,6 +215,25 @@ pub const ALIVE: Duration = Duration::from_secs(6);
 pub const TENURE: Duration = Duration::from_secs(45);
 /// 画面流打开过之后，当前呼叫名下的连接超过该时长没有字节到达时，以对端不再应答结束。
 pub const QUIET_LIMIT: Duration = Duration::from_secs(15);
+
+/// 一个地址上的验证推迟开始的情况。
+struct Leaver {
+    address: IpAddr,
+    /// 接连引起推迟的次数。
+    brief: usize,
+    /// 在该时刻之前不开始来自该地址的验证。
+    until: Instant,
+}
+
+/// 刚结束的呼叫。
+struct Gone {
+    /// 手机的地址。
+    address: IpAddr,
+    /// 呼叫建立的时刻。
+    since: Instant,
+    /// 结束出自手机：它断开了控制连接，或违反了协议。
+    blamed: bool,
+}
 
 /// 计划变更、当前呼叫被关闭之后，正在等待其重新接入的手机。
 struct Away {
@@ -318,6 +356,10 @@ pub struct Receiver {
     attesting: VecDeque<Attesting>,
     /// 最近几次配对开始的时刻，至多 [`MOST_SETUPS`] 个，早的在前。
     setups: VecDeque<Instant>,
+    /// 推迟验证的各个地址，至多 [`MOST_LEAVERS`] 个。
+    leavers: Vec<Leaver>,
+    /// 本次调用中结束的呼叫，调用结束之前计入 `leavers`。
+    gone: Option<Gone>,
 }
 
 /// 一次等待配件身份答复的认证：每次先后提出两项要求，证书与签名。
@@ -344,6 +386,8 @@ impl Receiver {
             desk: Desk::default(),
             attesting: VecDeque::new(),
             setups: VecDeque::new(),
+            leavers: Vec::new(),
+            gone: None,
         };
         for port in PORTS {
             receiver.below(Request::Listen { port });
@@ -422,8 +466,15 @@ impl Receiver {
         self.settle(left);
     }
 
-    /// 本次投屏不再继续：关闭当前呼叫名下的连接，计划作废。
-    fn reset(&mut self) {
+    /// 本次投屏不再继续：关闭当前呼叫名下的连接，计划作废。`blamed` 指出结束是否出自手机。
+    fn reset(&mut self, blamed: bool) {
+        if let Some(call) = &self.desk.call {
+            self.gone = Some(Gone {
+                address: call.address().ip(),
+                since: call.since,
+                blamed,
+            });
+        }
         self.hang_up();
         self.profile = None;
         self.returning = None;
@@ -432,7 +483,10 @@ impl Receiver {
 
     /// 本次投屏到此结束，向上层报告结束。
     fn end(&mut self, reason: EndReason) {
-        self.reset();
+        self.reset(matches!(
+            reason,
+            EndReason::PeerClosed | EndReason::Internal
+        ));
         self.report(SourceNotice::Ended(reason));
     }
 
@@ -605,6 +659,65 @@ impl Receiver {
         }
     }
 
+    /// 本次调用中结束的呼叫计入推迟验证的各个地址：它存续满 [`BRIEF`] 时，来自该地址的验证不再推迟；
+    /// 不足而结束出自手机时，推迟来自该地址的下一次验证。然后把不再推迟的各条连接上的验证交给运行环境。
+    fn account(&mut self, now: Instant) {
+        if let Some(gone) = self.gone.take() {
+            if now.saturating_duration_since(gone.since) >= BRIEF {
+                self.leavers.retain(|leaver| leaver.address != gone.address);
+            } else if gone.blamed {
+                self.rebuff(now, gone.address);
+            }
+        }
+        self.release(now);
+    }
+
+    /// 推迟来自 `address` 的下一次验证：接连如此时，推迟的时长逐次加长。
+    fn rebuff(&mut self, now: Instant, address: IpAddr) {
+        let known = self
+            .leavers
+            .iter()
+            .position(|leaver| leaver.address == address);
+        let brief = known.map_or(0, |at| self.leavers.remove(at).brief);
+        let crowded = self.leavers.len() >= MOST_LEAVERS;
+        let earliest = self.leavers.iter().enumerate();
+        let earliest = earliest.min_by_key(|(_, leaver)| leaver.until);
+        if let Some((earliest, _)) = earliest.filter(|_| crowded) {
+            self.leavers.remove(earliest);
+        }
+        let waits = RETURN_AFTER;
+        let wait = waits.get(brief).or(waits.last()).copied();
+        self.leavers.push(Leaver {
+            address,
+            brief: brief.saturating_add(1),
+            until: now + wait.unwrap_or_default(),
+        });
+    }
+
+    /// 来自 `address` 的验证在哪一时刻之前不开始。没有约定时为 `None`。
+    fn deferred(&self, address: IpAddr) -> Option<Instant> {
+        let leaver = self.leavers.iter().find(|leaver| leaver.address == address);
+        leaver.map(|leaver| leaver.until)
+    }
+
+    /// 把约定的时刻已到、或已无约定的各条连接上推迟的验证交给运行环境。
+    fn release(&mut self, now: Instant) {
+        let leavers = &self.leavers;
+        let waits = |address: IpAddr| {
+            let leaver = leavers.iter().find(|leaver| leaver.address == address);
+            leaver.is_some_and(|leaver| now < leaver.until)
+        };
+        for link in &mut self.desk.links {
+            if waits(link.from.ip()) {
+                continue;
+            }
+            if let Some(work) = link.held.take() {
+                let conn = link.id;
+                self.outputs.push_back(Output::Job(Task { conn, work }));
+            }
+        }
+    }
+
     /// 处理一条控制连接上当前可以处理的全部事项。
     fn serve(&mut self, now: Instant, conn: ConnId) {
         loop {
@@ -619,6 +732,7 @@ impl Receiver {
             let Some(event) = link.control.poll(&keys, &mut self.entropy) else {
                 return;
             };
+            let address = link.from.ip();
             match event {
                 Event::Send(bytes) => {
                     link.outbox.push(bytes);
@@ -629,6 +743,14 @@ impl Receiver {
                 Event::Work(work) => {
                     if matches!(*work, Work::Challenge { .. }) && !self.may_set_up(now) {
                         return self.dismiss(conn);
+                    }
+                    let starting = matches!(*work, Work::Respond { .. });
+                    let until = self.deferred(address).filter(|_| starting);
+                    if until.is_some_and(|until| now < until) {
+                        if let Some(link) = self.desk.link_mut(conn) {
+                            link.held = Some(work);
+                        }
+                        return;
                     }
                     self.outputs.push_back(Output::Job(Task { conn, work }));
                 }
@@ -742,6 +864,9 @@ impl Receiver {
     /// 而当前呼叫的手机在 [`ALIVE`] 之内有字节到达、当前呼叫取代另一部手机不足 [`TENURE`]，
     /// 或正在等待先前的手机重新接入时，同样予以关闭。该手机构成呼叫时，它的接入记入配对记录。
     fn promote(&mut self, now: Instant, conn: ConnId, verified: Verified) {
+        let Some(phone) = self.desk.link_mut(conn).map(|link| link.from) else {
+            return;
+        };
         let arrival = |conn| self.desk.links.iter().position(|link| link.id == conn);
         let call = self.desk.call.as_ref();
         let current = call.map(|call| call.control);
@@ -751,21 +876,18 @@ impl Receiver {
         let another = call.filter(|call| !call.belongs_to(&verified.phone));
         let kept =
             |call: &Call| now < call.heard + ALIVE || call.tenure.is_some_and(|until| now < until);
-        if another.is_some_and(kept) {
-            return self.dismiss(conn);
-        }
         // 同一部手机再次接入时，它取代另一部手机之后余下的期限随之延续。
         let tenure = match another {
             Some(_) => Some(now + TENURE),
             None => call.and_then(|call| call.tenure),
         };
         let awaited = self.returning.as_ref();
-        if awaited.is_some_and(|away| away.owner != verified.phone) {
+        let awaited = awaited.is_some_and(|away| away.owner != verified.phone);
+        if another.is_some_and(kept) || awaited {
+            // 被关闭的手机随即再来：它的下一次验证推迟开始。
+            self.rebuff(now, phone.ip());
             return self.dismiss(conn);
         }
-        let Some(phone) = self.desk.link_mut(conn).map(|link| link.from) else {
-            return;
-        };
         let expected = current.is_some() || self.returning.take().is_some();
         self.hang_up();
         self.record(|phones| phones.seen(&verified.phone));
@@ -869,7 +991,7 @@ impl Machine for Receiver {
                 payload,
             }))) => self.received(now, port, from, &payload),
             Input::Above(SourceRequest::Start(plan)) => self.start(now, &plan),
-            Input::Above(SourceRequest::Stop(_)) => self.reset(),
+            Input::Above(SourceRequest::Stop(_)) => self.reset(false),
             Input::Done(Finished { conn, worked }) => {
                 if let Some(link) = self.desk.link_mut(conn) {
                     link.control.worked(worked);
@@ -882,6 +1004,7 @@ impl Machine for Receiver {
             Input::Below(Either::Right(Either::Right(notice))) => self.attested(now, notice),
         }
         self.advance(now);
+        self.account(now);
     }
 
     fn poll_output(&mut self, _now: Instant) -> Option<OutputOf<Self>> {
@@ -890,7 +1013,7 @@ impl Machine for Receiver {
 
     fn poll_transmit(
         &mut self,
-        _now: Instant,
+        now: Instant,
         lane: Either<Either<ConnId, Infallible>, Either<Infallible, Infallible>>,
         budget: usize,
         out: &mut Segments,
@@ -901,6 +1024,7 @@ impl Machine for Receiver {
             Either::Left(Either::Right(never))
             | Either::Right(Either::Left(never) | Either::Right(never)) => match never {},
         }
+        self.account(now);
     }
 
     fn next_wake(&self) -> Option<Instant> {
@@ -908,7 +1032,9 @@ impl Machine for Receiver {
         let returning = returning.map(|away| away.since + RETURN_LIMIT);
         let expecting = self.expecting.map(|since| since + SCREEN_LIMIT);
         let call = self.desk.call.as_ref().and_then(Call::next_wake);
-        let wakes = [returning, expecting, self.quiet_by(), call];
+        let held = self.desk.links.iter().filter(|link| link.held.is_some());
+        let held = held.filter_map(|link| self.deferred(link.from.ip())).min();
+        let wakes = [returning, expecting, self.quiet_by(), call, held];
         wakes.into_iter().flatten().min()
     }
 
@@ -921,6 +1047,34 @@ impl Machine for Receiver {
         }
         if self.setups.len() > MOST_SETUPS {
             return Err(String::from("记录的配对开始的时刻超过了上限"));
+        }
+        if self.gone.is_some() {
+            return Err(String::from("结束的呼叫尚未计入推迟验证的各个地址"));
+        }
+        if self.leavers.len() > MOST_LEAVERS {
+            return Err(String::from("记录的推迟验证的地址超过了上限"));
+        }
+        let twice = |at: usize, leaver: &Leaver| {
+            let later = self.leavers.iter().skip(at + 1);
+            later.clone().any(|other| other.address == leaver.address)
+        };
+        if self
+            .leavers
+            .iter()
+            .enumerate()
+            .any(|(at, leaver)| twice(at, leaver))
+        {
+            return Err(String::from("同一个地址被记录了两次"));
+        }
+        let stranded =
+            |link: &desk::Link| link.held.is_some() && self.deferred(link.from.ip()).is_none();
+        if self.desk.links.iter().any(stranded) {
+            return Err(String::from("有验证被推迟，却没有约定开始的时刻"));
+        }
+        let call = self.desk.call.as_ref().map(|call| call.control);
+        let holding = |link: &desk::Link| Some(link.id) == call && link.held.is_some();
+        if self.desk.links.iter().any(holding) {
+            return Err(String::from("当前呼叫的控制连接上有被推迟的验证"));
         }
         let broken = match (&self.desk.call, &self.profile, &self.returning) {
             (_, None, _) if self.hold.taken() => "没有计划，却持有主声音",

@@ -300,10 +300,41 @@ fn two_phones_that_both_keep_coming_back_change_places_only_now_and_then() {
     // 先到的一部构成呼叫，另一部在 `ALIVE` 之后取代它，此后每隔 `TENURE` 更换一次。
     let swaps = watched.as_secs() / TENURE.as_secs();
     assert!(
-        (swaps..=swaps + 2).contains(&changes),
+        (swaps - 1..=swaps + 2).contains(&changes),
         "呼叫更换了 {changes} 次手机，配对记录随之保存了同样的次数"
     );
-    assert!(returns > 300, "其间被关闭的手机重新接入了 {returns} 次");
+    // 被关闭的手机的下一次验证推迟开始，推迟的时长逐次加长至 30 秒：它重新接入的次数因此很少。
+    assert!(
+        (10..=30).contains(&returns),
+        "其间被关闭的手机重新接入了 {returns} 次"
+    );
+}
+
+#[test]
+fn a_phone_that_leaves_as_soon_as_it_is_in_and_comes_straight_back_is_slowed_down() {
+    let mut scene = scene(Sim::new(1), knowing(&[owner()]), known());
+    scene.sim.command(scene.phone, Command::Dial);
+
+    // 转接盒每次得知手机接入，手机随即挂断并再次接入：真实的手机得不到配件认证时即如此。
+    let watched = Duration::from_secs(200);
+    let step = Duration::from_millis(50);
+    let mut calls = 0;
+    for _ in 0..watched.as_millis() / step.as_millis() {
+        scene.sim.run_for(step);
+        let reported = scene.sim.take_events(scene.boxed);
+        let offered = |notice: &&SourceNotice| matches!(notice, SourceNotice::Offer(_));
+        if reported.iter().filter(offered).count() > 0 {
+            calls += 1;
+            scene.sim.command(scene.phone, Command::HangUp);
+            scene.sim.command(scene.phone, Command::Dial);
+        }
+    }
+
+    // 第一次之后，其后各次相隔 1、2、4、8、16 秒，此后每 30 秒一次。
+    assert!(
+        (10..=12).contains(&calls),
+        "200 秒之内手机构成了 {calls} 次呼叫"
+    );
 }
 
 #[test]

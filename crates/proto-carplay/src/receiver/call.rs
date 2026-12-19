@@ -60,6 +60,8 @@ pub(super) struct Call {
     pub(super) heard: Instant,
     /// 该呼叫的手机取代了另一部手机：在该时刻之前不被另一部手机取代。
     pub(super) tenure: Option<Instant>,
+    /// 呼叫建立的时刻。
+    pub(super) since: Instant,
     pub(super) events: Option<Channel>,
     pub(super) screen: Option<Picture>,
     /// 须按计划应答、而计划尚未下达的请求。
@@ -150,6 +152,7 @@ impl Call {
             shared: verified.shared,
             heard: now,
             tenure: None,
+            since: now,
             events: None,
             screen: None,
             held: None,
@@ -165,6 +168,11 @@ impl Call {
             listening: None,
             took: false,
         }
+    }
+
+    /// 手机的地址。
+    pub(super) fn address(&self) -> SocketAddr {
+        self.phone
     }
 
     /// 该呼叫所属的手机的标识。
