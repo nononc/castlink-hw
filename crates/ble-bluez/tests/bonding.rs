@@ -10,6 +10,7 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use ble_bluez::bonding::{Agent, Host, CAPABILITY, REPLY, REST};
+use ble_bluez::channel::ACCESSORY;
 use ble_bluez::dbus::Dbus;
 use box_ports::Port;
 use box_types::bonding::{Notice, Request};
@@ -464,7 +465,7 @@ fn a_pairing_is_confirmed_only_while_the_window_is_open() {
 }
 
 #[test]
-fn pairings_that_need_a_code_are_refused_and_services_of_paired_devices_are_allowed() {
+fn pairings_that_need_a_code_are_refused_and_only_the_accessory_service_is_allowed() {
     let device = path(IPHONE);
     for mut scene in [Scene::usable(), Scene::open()] {
         assert_eq!(outcome(&scene.agent("RequestPinCode", &device)), rejected());
@@ -474,8 +475,20 @@ fn pairings_that_need_a_code_are_refused_and_services_of_paired_devices_are_allo
         let code = (device.clone(), "0000");
         assert_eq!(outcome(&scene.agent("DisplayPinCode", &code)), rejected());
 
-        let service = (device.clone(), "00000000-deca-fade-deca-deafdecacaff");
-        assert_eq!(outcome(&scene.agent("AuthorizeService", &service)), Ok(()));
+        // 配件通道的服务予以准许，标识的写法不区分大小写；其他服务、内容不合签名的调用一律拒绝。
+        for accessory in [ACCESSORY, "00000000-DECA-FADE-DECA-DEAFDECACAFF"] {
+            let service = (device.clone(), accessory);
+            assert_eq!(outcome(&scene.agent("AuthorizeService", &service)), Ok(()));
+        }
+        let hands_free = (device.clone(), "0000111e-0000-1000-8000-00805f9b34fb");
+        assert_eq!(
+            outcome(&scene.agent("AuthorizeService", &hands_free)),
+            rejected()
+        );
+        assert_eq!(
+            outcome(&scene.agent("AuthorizeService", &device)),
+            rejected()
+        );
         assert_eq!(outcome(&scene.agent("Cancel", &())), Ok(()));
         assert_eq!(
             outcome(&scene.agent("Dance", &())),
@@ -937,7 +950,7 @@ fn calls_made_to_the_agent_before_its_registration_is_answered_are_refused() {
     }
 
     // 登记尚未得到应答：尚不知道 `bluetoothd` 在总线上的名称。
-    let service = (device, "00000000-deca-fade-deca-deafdecacaff");
+    let service = (device, ACCESSORY);
     assert_eq!(
         outcome(&scene.agent("AuthorizeService", &service)),
         rejected()

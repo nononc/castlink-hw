@@ -1713,6 +1713,28 @@ fn only_so_many_addresses_are_remembered_and_the_earliest_makes_room() {
 }
 
 #[test]
+fn a_verification_put_off_for_an_address_no_longer_remembered_starts_at_once() {
+    let address = |index: usize| IpAddr::V4(Ipv4Addr::new(192, 168, 50, 100 + index as u8));
+    let mut driven = Driven::new(knowing(&[owner()]));
+    // 第一个地址上的手机接入之后随即断开，随即再来：它的验证推迟开始。
+    let mut first = Phone::connect_at(&mut driven, owner(), address(0));
+    assert!(first.verify(&mut driven));
+    driven.hang_up(first.conn);
+    let (mut held, _) = Phone::knocking(&mut driven, owner(), address(0));
+
+    // 其后各个地址上的手机同样如此。记录已满时，约定的时刻最早的第一个地址被移除：
+    // 它被推迟的验证随即开始，不再等待约定的时刻。
+    for index in 1..=MOST_LEAVERS {
+        assert_eq!(held.replies(&mut driven).len(), 0, "第 {index} 个地址之前");
+        driven.pass(Duration::from_millis(1));
+        let mut phone = Phone::connect_at(&mut driven, owner(), address(index));
+        assert!(phone.verify(&mut driven));
+        driven.hang_up(phone.conn);
+    }
+    assert_eq!(held.replies(&mut driven).len(), 1);
+}
+
+#[test]
 fn a_phone_that_never_paired_does_not_become_a_call() {
     let mut driven = Driven::new(knowing(&[owner()]));
     let mut stranger = Phone::connect(&mut driven, passenger());

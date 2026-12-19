@@ -8,7 +8,8 @@
 //!   上层关闭窗口时把二者设回。
 //! - 窗口开启期间，`bluetoothd` 要求确认一次配对时予以确认：转接盒没有屏幕与按键，无从核对对方显示的数字，
 //!   确认由使用者在对方的设备上作出。窗口关闭期间一律拒绝。须输入口令的配对不办理。
-//! - 已配对的设备连接本机的服务、`bluetoothd` 要求准许时，予以准许。
+//! - 设备连接本机的服务、`bluetoothd` 要求准许时，只准许配件通道的服务（[`channel::ACCESSORY`]）：
+//!   转接盒不提供其他服务，手机把通话或媒体的声音经蓝牙交给本机时，声音便不再经投屏送出。
 //! - 一台设备由未配对变为已配对时，向上报告与它完成了配对，及它的名称；名称无法取得时以它的地址代替。
 //! - 每次成为可用时，首先按窗口此刻的状态设置适配器：上一次运行留下的「可被发现」由此清除。
 //!   本模块被丢弃时无法再与总线往来，适配器的设置由 `bluetoothd` 保留到下一次运行。
@@ -31,6 +32,7 @@ use box_types::{Instant, Supply};
 use zbus::message::{Message, Type};
 use zbus::{DynamicType, ObjectPath, OwnedObjectPath, OwnedVariant, Variant};
 
+use crate::channel;
 use crate::dbus::Dbus;
 
 /// 一条调用等待应答的时限。
@@ -445,8 +447,19 @@ impl<H: Host> Agent<H> {
             // 确认一次配对：只在配对窗口开启期间。
             Some("RequestConfirmation" | "RequestAuthorization") if self.open => Ok(()),
             Some("RequestConfirmation" | "RequestAuthorization") => Err(REJECTED),
-            // 已配对的设备连接本机的服务。
-            Some("AuthorizeService") => Ok(()),
+            // 设备连接本机的服务：只准许配件通道的服务。
+            Some("AuthorizeService") => {
+                let body = call.body();
+                let asked = body.deserialize::<(OwnedObjectPath, String)>();
+                let ours = |(_, service): (OwnedObjectPath, String)| {
+                    service.eq_ignore_ascii_case(channel::ACCESSORY)
+                };
+                if asked.is_ok_and(ours) {
+                    Ok(())
+                } else {
+                    Err(REJECTED)
+                }
+            }
             // 须输入或显示口令的配对不办理。
             Some("RequestPinCode" | "RequestPasskey" | "DisplayPasskey" | "DisplayPinCode") => {
                 Err(REJECTED)
