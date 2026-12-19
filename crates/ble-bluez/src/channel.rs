@@ -283,8 +283,12 @@ impl<H: Host> Channel<H> {
         self.dial_at = wanted.then(|| self.host.now() + after);
     }
 
-    /// 本机连接手机一侧的服务没有成功：按接连不成功的次数约定下一次。
+    /// 本机连接手机一侧的服务没有带来连接：按接连如此的次数约定下一次。
+    /// 此刻已有连接时不计：连接已经建立，不论经由哪一次要求。
     fn redial(&mut self) {
+        if !self.links.is_empty() {
+            return;
+        }
         let waits = DIAL_AGAIN;
         let wait = waits.get(self.failed_dials).or(waits.last()).copied();
         self.failed_dials = self.failed_dials.saturating_add(1);
@@ -314,14 +318,18 @@ impl<H: Host> Channel<H> {
                 let objects = body.deserialize::<(Objects,)>().map(|(objects,)| objects);
                 self.dial(&objects.unwrap_or_default());
             }
-            Role::Dialed if failed => self.redial(),
-            // `bluetoothd` 随后把建立的连接交来；没有交来时到约定的时刻再次连接。
+            // `bluetoothd` 先把建立的连接交来，然后才应答；它认为该设备已经连接时同样应答成功，却不交来连接。
+            // 应答到达时没有连接的，到约定的时刻再次连接。
             Role::Dialed => self.redial(),
         }
     }
 
     /// 已配对且提供手机一侧服务的设备之中，要求下一台连接该服务。没有这样的设备时稍后再列出。
+    /// 列出对象期间已有连接交来时不再要求。
     fn dial(&mut self, objects: &Objects) {
+        if !self.links.is_empty() {
+            return;
+        }
         let candidate = |(path, interfaces): (&OwnedObjectPath, &Interfaces)| {
             let device = interfaces.get(DEVICE)?;
             (paired(device) && offers(device)).then(|| path.to_string())

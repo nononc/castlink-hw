@@ -708,29 +708,72 @@ fn a_phone_that_does_not_come_is_dialed_on_its_side_of_the_channel() {
 
 #[test]
 fn once_the_dialed_phone_s_connection_is_handed_over_dialing_stops_until_it_is_gone() {
+    /// 要求连接的调用如何得到应答。
+    #[derive(Clone, Copy, PartialEq)]
+    enum Answered {
+        /// `bluetoothd` 把建立的连接交给手机一侧服务的对象之后，才应答要求连接的调用。
+        After,
+        /// 应答先于连接到达。
+        Before,
+        /// 手机自行在配件一侧的服务上建立了连接，要求连接的调用其后被拒绝。
+        RefusedAfter,
+    }
+    for answered in [Answered::After, Answered::Before, Answered::RefusedAfter] {
+        let mut scene = Scene::serving(true);
+        scene.pass(DIAL_AFTER);
+        let dialing = lists(&mut scene, &[]);
+        if answered == Answered::Before {
+            scene.answers(&dialing);
+        }
+        let object = match answered {
+            Answered::RefusedAfter => SERVED,
+            _ => DIALED,
+        };
+        let (phone, answer) = scene.hands(object, IPHONE);
+        assert_eq!(answer.message_type(), Type::MethodReturn);
+        match answered {
+            Answered::After => scene.answers(&dialing),
+            Answered::Before => {}
+            Answered::RefusedAfter => {
+                scene.refuses(&dialing);
+                scene.quiet();
+            }
+        }
+        assert_eq!(reports(&mut scene), [accepted(1)]);
+        assert_eq!(scene.recalled_in(), None, "有连接时不再连接手机");
+        scene.pass(Duration::from_secs(120));
+        scene.quiet();
+        scene.bus(Bus::hears_nothing);
+
+        // 连接断开之后重新计时，间隔自第一项取起。
+        drop(phone);
+        assert_eq!(reports(&mut scene), [closed(1)]);
+        assert_eq!(scene.recalled_in(), Some(DIAL_AFTER));
+        scene.pass(DIAL_AFTER);
+        let again = lists(&mut scene, &[]);
+        scene.refuses(&again);
+        scene.quiet();
+        assert_eq!(scene.recalled_in(), Some(DIAL_AGAIN[0]));
+    }
+}
+
+#[test]
+fn a_listing_answered_after_a_connection_was_handed_over_starts_no_dial() {
     let mut scene = Scene::serving(true);
     scene.pass(DIAL_AFTER);
-    let dialing = lists(&mut scene, &[]);
-    scene.answers(&dialing);
+    scene.quiet();
+    let listing = scene.receives();
+    assert_eq!(target(&listing).2, "GetManagedObjects");
 
-    // `bluetoothd` 把建立的连接交给手机一侧服务的对象。
-    let (phone, answer) = scene.hands(DIALED, IPHONE);
-    assert_eq!(answer.message_type(), Type::MethodReturn);
+    // 列出对象的应答到达之前，手机自行建立的连接已经交来。
+    let (_phone, _) = scene.hands(SERVED, IPHONE);
+    let reply = Message::method_return(&listing.header()).sender(DAEMON);
+    let reply = reply.build(&(devices(&[]),)).expect("可以构造应答");
+    scene.bus(|bus| bus.sends(&reply));
+
     assert_eq!(reports(&mut scene), [accepted(1)]);
-    assert_eq!(scene.recalled_in(), None, "有连接时不再连接手机");
-    scene.pass(Duration::from_secs(120));
-    scene.quiet();
     scene.bus(Bus::hears_nothing);
-
-    // 连接断开之后重新计时，间隔自第一项取起。
-    drop(phone);
-    assert_eq!(reports(&mut scene), [closed(1)]);
-    assert_eq!(scene.recalled_in(), Some(DIAL_AFTER));
-    scene.pass(DIAL_AFTER);
-    let again = lists(&mut scene, &[]);
-    scene.refuses(&again);
-    scene.quiet();
-    assert_eq!(scene.recalled_in(), Some(DIAL_AGAIN[0]));
+    assert_eq!(scene.recalled_in(), None, "有连接时不再连接手机");
 }
 
 #[test]
