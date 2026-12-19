@@ -58,6 +58,8 @@ pub(super) struct Call {
     shared: Shared,
     /// 该呼叫名下的连接上最近一次有字节到达的时刻；尚无字节到达时为呼叫建立的时刻。
     pub(super) heard: Instant,
+    /// 该呼叫的手机取代了另一部手机：在该时刻之前不被另一部手机取代。
+    pub(super) tenure: Option<Instant>,
     pub(super) events: Option<Channel>,
     pub(super) screen: Option<Picture>,
     /// 须按计划应答、而计划尚未下达的请求。
@@ -147,6 +149,7 @@ impl Call {
             owner: verified.phone,
             shared: verified.shared,
             heard: now,
+            tenure: None,
             events: None,
             screen: None,
             held: None,

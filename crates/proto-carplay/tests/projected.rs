@@ -22,7 +22,7 @@ use proto_carplay::modes::{self, Entity};
 use proto_carplay::pairing::Phones;
 use proto_carplay::phone::{Command, Event, Manner, Phone, Sound, FEEDBACK};
 use proto_carplay::plist::Value;
-use proto_carplay::receiver::{Receiver, ALIVE, QUIET_LIMIT};
+use proto_carplay::receiver::{Receiver, ALIVE, QUIET_LIMIT, TENURE};
 use proto_carplay::streams::Kind;
 use proto_carplay::timing::Stamp;
 use support::{
@@ -258,6 +258,52 @@ fn a_second_phone_takes_the_projection_over_only_once_the_first_has_gone_quiet()
         "不视为结束，也不再报告能力"
     );
     assert_eq!(scene.sim.census().links, 3);
+}
+
+#[test]
+fn two_phones_that_both_keep_coming_back_change_places_only_now_and_then() {
+    // 会话不下达计划：两部手机的呼叫都在等待计划，其间没有字节到达。
+    let mut scene = scene(Sim::new(1), knowing(&[owner(), passenger()]), known());
+    let riding = Manner {
+        identity: passenger(),
+        seed: counting(0x90),
+        ..known()
+    };
+    let address = scene.sim.address(scene.boxed.id());
+    let other = Strict::new(Phone::new(address, riding));
+    let other = scene.sim.add_node("passenger", other);
+    scene.sim.command(scene.phone, Command::Dial);
+    scene.sim.command(other, Command::Dial);
+
+    // 连接被关闭的手机随即重新接入：真实的手机即如此。
+    let watched = Duration::from_secs(180);
+    let step = Duration::from_millis(250);
+    let (mut holder, mut changes, mut returns) = (None, 0, 0);
+    for _ in 0..watched.as_millis() / step.as_millis() {
+        scene.sim.run_for(step);
+        for phone in [scene.phone, other] {
+            if scene.sim.take_events(phone).contains(&Event::Ended) {
+                scene.sim.command(phone, Command::Dial);
+                returns += 1;
+            }
+        }
+        // 配对记录中排在最后的是最近构成呼叫的手机。
+        let shelf = scene.sim.machine(scene.boxed).inner().lower().right();
+        let kept = shelf.left().kept();
+        let latest = kept.and_then(|phones| phones.iter().last().map(|(id, _)| id.to_vec()));
+        if latest != holder {
+            holder = latest;
+            changes += 1;
+        }
+    }
+
+    // 先到的一部构成呼叫，另一部在 `ALIVE` 之后取代它，此后每隔 `TENURE` 更换一次。
+    let swaps = watched.as_secs() / TENURE.as_secs();
+    assert!(
+        (swaps..=swaps + 2).contains(&changes),
+        "呼叫更换了 {changes} 次手机，配对记录随之保存了同样的次数"
+    );
+    assert!(returns > 300, "其间被关闭的手机重新接入了 {returns} 次");
 }
 
 #[test]

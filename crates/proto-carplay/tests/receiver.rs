@@ -31,7 +31,7 @@ use proto_carplay::pairing::{phone, Identity, Phones};
 use proto_carplay::plist::{self, Value};
 use proto_carplay::receiver::{
     sound_ports, Receiver, Task, ALIVE, CONTROL, EVENTS, MOST_ATTESTING, MOST_UNSENT,
-    MOST_UNVERIFIED, QUIET_LIMIT, RECORD_LIMIT, RETURN_LIMIT, SCREEN, SCREEN_LIMIT, TIMING,
+    MOST_UNVERIFIED, QUIET_LIMIT, RECORD_LIMIT, RETURN_LIMIT, SCREEN, SCREEN_LIMIT, TENURE, TIMING,
 };
 use proto_carplay::rtsp::{self, Response, Version};
 use proto_carplay::screen::{self, Writer};
@@ -1886,10 +1886,17 @@ fn a_connection_that_arrived_before_the_call_s_cannot_take_over_from_it() {
 
 /// 乘客的手机接入并通过验证，其连接随即被关闭，不向上层报告。
 fn turned_away(driven: &mut Driven) {
-    let mut other = Phone::connect(driven, passenger());
+    refused(driven, passenger());
+}
+
+/// 一部已配对的手机接入并通过验证，其连接随即被关闭：不向上层报告，配对记录不变。
+fn refused(driven: &mut Driven, identity: Identity) {
+    let kept = driven.kept.len();
+    let mut other = Phone::connect(driven, identity);
     other.verify_unanswered(driven);
     assert_eq!(driven.asked(), [close(other.conn)]);
     assert_eq!(driven.reported(), []);
+    assert_eq!(driven.kept.len(), kept, "被关闭的连接不改变配对记录");
 }
 
 #[test]
@@ -1956,6 +1963,77 @@ fn bytes_on_any_connection_of_the_call_count_as_hearing_from_its_phone() {
 
         turned_away(&mut driven);
     }
+}
+
+/// 车主的手机构成呼叫而不再发送字节，满 `ALIVE` 之后乘客的手机取代它。给出乘客的手机。
+fn taken_over(driven: &mut Driven) -> Phone {
+    let mut first = Phone::connect(driven, owner());
+    assert!(first.verify(driven));
+    driven.pass(ALIVE);
+    let mut second = Phone::connect(driven, passenger());
+    assert!(second.verify(driven));
+    assert_eq!(driven.asked(), [close(first.conn)]);
+    driven.reported();
+    second
+}
+
+#[test]
+fn a_phone_that_took_the_call_from_another_keeps_it_for_a_while() {
+    let mut driven = Driven::new(knowing(&[owner(), passenger()]));
+    let second = taken_over(&mut driven);
+
+    // 乘客的手机此后没有字节到达。满 `ALIVE` 时车主的手机仍不能取代它：它取代车主的手机尚不足 `TENURE`。
+    driven.pass(ALIVE);
+    refused(&mut driven, owner());
+    driven.pass(TENURE - ALIVE - Duration::from_millis(1));
+    refused(&mut driven, owner());
+
+    driven.pass(Duration::from_millis(1));
+    let mut back = Phone::connect(&mut driven, owner());
+    assert!(back.verify(&mut driven));
+    assert_eq!(driven.asked(), [close(second.conn)]);
+    assert_eq!(
+        driven.kept.last(),
+        Some(&knowing(&[passenger(), owner()])),
+        "构成呼叫时记入配对记录"
+    );
+    assert_eq!(TENURE, Duration::from_secs(45));
+}
+
+#[test]
+fn the_time_a_phone_keeps_the_call_it_took_carries_over_when_it_calls_again() {
+    let mut driven = Driven::new(knowing(&[owner(), passenger()]));
+    let second = taken_over(&mut driven);
+
+    // 乘客的手机再次接入，取代它先前的呼叫：余下的期限不因此作废，也不重新计算。
+    driven.pass(Duration::from_secs(10));
+    let mut again = Phone::connect(&mut driven, passenger());
+    assert!(again.verify(&mut driven));
+    assert_eq!(driven.asked(), [close(second.conn)]);
+
+    driven.pass(TENURE - Duration::from_secs(10) - Duration::from_millis(1));
+    refused(&mut driven, owner());
+    driven.pass(Duration::from_millis(1));
+    let mut back = Phone::connect(&mut driven, owner());
+    assert!(back.verify(&mut driven));
+    assert_eq!(driven.asked(), [close(again.conn)]);
+}
+
+#[test]
+fn a_call_that_took_nothing_over_is_kept_only_while_it_is_heard_from() {
+    let mut driven = Driven::new(knowing(&[owner(), passenger()]));
+    let mut first = Phone::connect(&mut driven, owner());
+    assert!(first.verify(&mut driven));
+    // 同一部手机再次接入不是取代另一部手机。
+    driven.pass(Duration::from_secs(1));
+    let mut again = Phone::connect(&mut driven, owner());
+    assert!(again.verify(&mut driven));
+    driven.asked();
+
+    driven.pass(ALIVE);
+    let mut other = Phone::connect(&mut driven, passenger());
+    assert!(other.verify(&mut driven));
+    assert_eq!(driven.asked(), [close(again.conn)]);
 }
 
 #[test]

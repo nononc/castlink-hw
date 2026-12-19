@@ -11,6 +11,9 @@
 //!    取代当前呼叫，予以关闭。另一部手机的控制连接通过验证时，当前呼叫的手机在 [`ALIVE`] 之内有字节到达的，
 //!    同样不能取代当前呼叫，予以关闭：两部手机在连接被关闭之后都会重新接入，任由后到的一部取代时，二者
 //!    相互取代，投屏无法持续；当前呼叫的手机超过该时间没有字节到达时，另一部手机可以取代它。
+//!    等待计划的呼叫没有字节到达，只按上述规则时，两部手机仍会每隔 [`ALIVE`] 相互取代一次：取代了另一部手机的
+//!    呼叫因此在 [`TENURE`] 之内不被另一部手机取代，被取代的手机在此期间得不到接纳，不再接连重新接入。
+//!    手机的接入只在它构成呼叫时记入配对记录：被关闭的连接不改变记录。
 //!    未通过验证的连接至多保留 [`MOST_UNVERIFIED`] 条，超出时关闭其中最早的一条。
 //!    配对与验证中的公钥运算交给运行环境执行（[`Task`]）。已配对的手机有变化时，把整份记录交给下层保存。
 //! 2. 事件端口（[`EVENTS`]）：呼叫建立会话（不带流的 `SETUP`）时，配件在应答中给出该端口；手机随后建立连接，
@@ -182,6 +185,9 @@ pub const SCREEN_LIMIT: Duration = Duration::from_secs(20);
 /// 当前呼叫名下的连接在这段时间之内有字节到达时，另一部手机不能取代该呼叫。以一部真实的手机联调时，
 /// 投屏期间控制连接上每 2 秒有一条请求到达，画面连接上至少每秒有一条记录到达。
 pub const ALIVE: Duration = Duration::from_secs(6);
+/// 取代了另一部手机的呼叫，自它取代起的这段时间之内不被另一部手机取代：呼叫至多每隔该时长更换一次手机。
+/// 以一部真实的手机联调时，连接接连被关闭的手机至多 35 秒之后停止重新接入，约 5 分钟之后才再次接入。
+pub const TENURE: Duration = Duration::from_secs(45);
 /// 画面流打开过之后，当前呼叫名下的连接超过该时长没有字节到达时，以对端不再应答结束。
 pub const QUIET_LIMIT: Duration = Duration::from_secs(15);
 
@@ -615,10 +621,7 @@ impl Receiver {
                 Event::Paired(paired) => {
                     self.record(|phones| phones.remember(&paired.id, paired.key));
                 }
-                Event::Verified(verified) => {
-                    self.record(|phones| phones.seen(&verified.phone));
-                    self.promote(now, conn, verified);
-                }
+                Event::Verified(verified) => self.promote(now, conn, verified),
                 Event::Attest(challenge) => self.attest(now, conn, &challenge),
                 Event::Asked(asked) => self.asked(now, conn, asked),
                 Event::Failed(_) => self.broke(conn),
@@ -706,7 +709,8 @@ impl Receiver {
     /// 该控制连接通过验证，构成当前呼叫。先前的呼叫被取代，其名下的连接全部关闭；
     /// 先前没有呼叫、也不在等待手机重新接入时，向上层报告能力。
     /// 该连接早于当前呼叫的控制连接建立时，不能取代当前呼叫，予以关闭；该连接属于另一部手机，
-    /// 而当前呼叫的手机在 [`ALIVE`] 之内有字节到达，或正在等待先前的手机重新接入时，同样予以关闭。
+    /// 而当前呼叫的手机在 [`ALIVE`] 之内有字节到达、当前呼叫取代另一部手机不足 [`TENURE`]，
+    /// 或正在等待先前的手机重新接入时，同样予以关闭。该手机构成呼叫时，它的接入记入配对记录。
     fn promote(&mut self, now: Instant, conn: ConnId, verified: Verified) {
         let arrival = |conn| self.desk.links.iter().position(|link| link.id == conn);
         let call = self.desk.call.as_ref();
@@ -715,9 +719,16 @@ impl Receiver {
             return self.dismiss(conn);
         }
         let another = call.filter(|call| !call.belongs_to(&verified.phone));
-        if another.is_some_and(|call| now < call.heard + ALIVE) {
+        let kept =
+            |call: &Call| now < call.heard + ALIVE || call.tenure.is_some_and(|until| now < until);
+        if another.is_some_and(kept) {
             return self.dismiss(conn);
         }
+        // 同一部手机再次接入时，它取代另一部手机之后余下的期限随之延续。
+        let tenure = match another {
+            Some(_) => Some(now + TENURE),
+            None => call.and_then(|call| call.tenure),
+        };
         let awaited = self.returning.as_ref();
         if awaited.is_some_and(|away| away.owner != verified.phone) {
             return self.dismiss(conn);
@@ -727,7 +738,9 @@ impl Receiver {
         };
         let expected = current.is_some() || self.returning.take().is_some();
         self.hang_up();
-        let call = Call::new(conn, phone, verified, now, self.settings.epoch);
+        self.record(|phones| phones.seen(&verified.phone));
+        let mut call = Call::new(conn, phone, verified, now, self.settings.epoch);
+        call.tenure = tenure;
         self.desk.call = Some(call);
         self.expecting = self.profile.is_some().then_some(now);
         if !expected {
