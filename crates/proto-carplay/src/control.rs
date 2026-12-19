@@ -30,10 +30,10 @@ use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use core::mem;
 
+use box_entropy::Random;
 use bytes::{Bytes, BytesMut};
 
 use crate::attest::{self, Exchange};
-use crate::entropy::Random;
 use crate::pairing::setup::{Fresh, Paired, Setup};
 use crate::pairing::verify::{Verified, Verify};
 use crate::pairing::{self, Identity, Phones, Step, Work, Worked};

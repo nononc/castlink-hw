@@ -1,9 +1,14 @@
 //! 随机数的来源：由种子生成的字节与另一个实现（Python 标准库的 `hmac`）按相同做法计算的结果逐字节对照。
 
-mod support;
+use box_entropy::{Entropy, Random};
 
-use proto_carplay::entropy::{Entropy, Random};
-use support::hex;
+fn hex(text: &str) -> Vec<u8> {
+    assert!(text.len().is_multiple_of(2));
+    (0..text.len())
+        .step_by(2)
+        .map(|at| u8::from_str_radix(&text[at..at + 2], 16).expect("十六进制"))
+        .collect()
+}
 
 fn counting() -> Entropy {
     Entropy::new(core::array::from_fn(|at| at as u8))

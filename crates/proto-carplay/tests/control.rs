@@ -5,13 +5,13 @@
 
 mod support;
 
+use box_entropy::Random;
 use box_sim::Rng;
 use box_types::Job;
 use bytes::BytesMut;
 use chacha20poly1305::aead::{AeadInOut, KeyInit};
 use chacha20poly1305::ChaCha20Poly1305;
 use proto_carplay::control::{Asked, Control, Event, Failure, Keys, MOST_HELD};
-use proto_carplay::entropy::Random;
 use proto_carplay::pairing::setup::Paired;
 use proto_carplay::pairing::verify::Verified;
 use proto_carplay::pairing::{phone, Identity, Phones, Work, Worked};

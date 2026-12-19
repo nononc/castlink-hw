@@ -40,6 +40,7 @@ use core::mem;
 use core::net::{IpAddr, SocketAddr};
 use core::time::Duration;
 
+use box_entropy::{Entropy, Random};
 use box_types::datagram::{self, Datagrams};
 use box_types::stream::{ConnId, ConnectRequest, Notice, Request, Streams};
 use box_types::{
@@ -48,7 +49,6 @@ use box_types::{
 use bytes::{Bytes, BytesMut};
 
 use crate::audio;
-use crate::entropy::{Entropy, Random};
 use crate::pairing::{phone, Identity, Shared, KEY};
 use crate::plist::{self, Value};
 use crate::receiver::CONTROL;

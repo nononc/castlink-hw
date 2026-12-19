@@ -21,7 +21,6 @@ pub mod attest;
 pub mod audio;
 pub mod control;
 mod crypt;
-pub mod entropy;
 pub mod events;
 pub mod hid;
 pub mod info;

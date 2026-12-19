@@ -137,6 +137,7 @@ use core::mem;
 use core::net::{IpAddr, SocketAddr};
 use core::time::Duration;
 
+use box_entropy::Entropy;
 use box_model::audio::{Format, Lane, PerLane};
 use box_model::capability::{MicrophoneAccepted, Plan, Sizes, SourceOffer, VideoOffered};
 use box_model::display::Appearance;
@@ -154,7 +155,6 @@ use box_types::{
 use bytes::{Bytes, BytesMut};
 
 use crate::control::{Asked, Event, Keys};
-use crate::entropy::Entropy;
 use crate::info::{self, Profile};
 use crate::modes::{self, Entity};
 use crate::pairing::verify::Verified;

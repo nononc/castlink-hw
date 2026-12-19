@@ -7,6 +7,7 @@ members = [
     "crates/castlink-box-lab",
     "crates/box-sim",
     "crates/box-budget",
+    "crates/box-entropy",
     "crates/box-model",
     "crates/box-ports",
     "crates/box-session",
@@ -40,6 +41,7 @@ adapters-linux = { path = "crates/adapters-linux" }
 ble-bluez = { path = "crates/ble-bluez" }
 box-budget = { path = "crates/box-budget" }
 box-conformance = { path = "crates/box-conformance" }
+box-entropy = { path = "crates/box-entropy" }
 box-console = { path = "crates/box-console" }
 box-model = { path = "crates/box-model" }
 box-ports = { path = "crates/box-ports" }

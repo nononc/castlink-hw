@@ -7,6 +7,7 @@ use std::mem;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::time::Duration;
 
+use box_entropy::Entropy;
 use box_model::video::Codec;
 use box_types::datagram;
 use box_types::stream::{ConnId, ConnectRequest, Notice, Request};
@@ -14,7 +15,6 @@ use box_types::{Either, Input, InputOf, Instant, Job, Machine, Output, Segments,
 use bytes::{Bytes, BytesMut};
 use proto_carplay::audio;
 use proto_carplay::control::{Asked, Control, Event as Served, Keys};
-use proto_carplay::entropy::Entropy;
 use proto_carplay::pairing::Phones;
 use proto_carplay::phone::{
     Command, Event, Manner, Phone, Sound, FEEDBACK, SCREEN_STREAM, SOUND, TIMING, VOICE,
