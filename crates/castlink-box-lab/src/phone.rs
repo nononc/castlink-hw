@@ -4,6 +4,7 @@ use std::io;
 use std::time::Duration;
 
 use adapters_linux::{entropy, Reactor};
+use box_conformance::tone::tone as sine;
 use box_model::peer::PhoneEvent;
 use box_runtime::carplay::epoch;
 use box_runtime::driver::Driver;
@@ -38,7 +39,29 @@ fn tone() -> Soundtrack {
     }
 }
 
+/// 通话一路的采样率，以及每段声音的采样帧数。
+const VOICE_RATE: u16 = 16_000;
+const VOICE_FRAMES: u16 = 320;
+
+/// 通话中对方的声音：一段 440 赫兹的正弦波，16 千赫、单声道、16 位、低字节在前，每段 20 毫秒，共一秒。
+/// 其中恰有整数个周期，循环播放时首尾相接。
+///
+/// 转接盒为通话一路协商出其他格式时，车机播放的不是该正弦波。
+fn voice() -> Soundtrack {
+    let pieces = (0..VOICE_RATE / VOICE_FRAMES).map(|piece| {
+        let from = usize::from(piece * VOICE_FRAMES);
+        sine(u32::from(VOICE_RATE), 1, from, usize::from(VOICE_FRAMES))
+    });
+    Soundtrack {
+        pieces: pieces.collect(),
+        interval: Duration::from_millis(20),
+    }
+}
+
 /// 接入转接盒并放映，持续 `options.duration`；虚拟手机观察到的每一件事交给 `report`。
+///
+/// `options.call` 为真时声音是一次通话：虚拟手机以通话的用途送出对方的声音，并使用车机的麦克风；
+/// 否则以媒体的用途送出一段音调。
 ///
 /// 手机的身份每次运行重新生成，因此每次都先按口令配对。
 /// 数据报端口无法绑定时 panic；反应器或端口无法创建时返回错误。
@@ -52,7 +75,11 @@ pub fn phone(options: Phone, mut report: impl FnMut(&PhoneEvent)) -> io::Result<
         epoch: epoch(reactor.started()),
     };
     let calling = Stack::new(Virtual::new(options.boxed, manner), Interpreter::new());
-    let machine = Stack::new(calling, Presenter::new(options.clip, Some(tone())));
+    let presenter = match options.call {
+        true => Presenter::calling(options.clip, voice()),
+        false => Presenter::new(options.clip, Some(tone())),
+    };
+    let machine = Stack::new(calling, presenter);
     let ports = (reactor.streams()?, reactor.datagrams());
     let mut driver = Driver::new(machine, ports, reactor);
     let end = driver.now() + options.duration;

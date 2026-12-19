@@ -15,7 +15,7 @@ pub const USAGE: &str = "用法：
   castlink-box-lab convert --car <地址> --data <目录> --seconds <秒数> [--package <包名>] [--pin <口令>] \
                      [--announce <本机的地址>] [--browser <端口>|off]
   castlink-box-lab phone   --box <地址> --clip <文件> --size <宽>x<高> --fps <帧率> --seconds <秒数> \
-                     [--pin <口令>]
+                     [--pin <口令>] [--sound media|call]
   castlink-box-lab car     --box <地址> --seconds <秒数> [--announce <本机的地址>]";
 /// 未指定时邀请中报告的应用包名。
 pub const PACKAGE: &str = "org.castlink.box";
@@ -62,6 +62,8 @@ pub struct Phone {
     pub clip: Clip,
     /// 配对口令。
     pub pin: String,
+    /// 声音是一次通话：以通话的用途送出对方的声音，并使用车机的麦克风。否则以媒体的用途送出一段音调。
+    pub call: bool,
     /// 运行的时长。
     pub duration: Duration,
 }
@@ -137,6 +139,15 @@ impl Given {
         }
     }
 
+    /// `--sound` 给出的声音是否是一次通话：没有该项或取值为 `media` 时不是，取值为 `call` 时是。
+    fn call(&mut self) -> Result<bool, String> {
+        match self.optional("sound").as_deref() {
+            None | Some("media") => Ok(false),
+            Some("call") => Ok(true),
+            Some(_) => Err("声音应当是 media 或 call".to_string()),
+        }
+    }
+
     fn duration(&mut self) -> Result<Duration, String> {
         let seconds = number(&self.needed("seconds")?, "秒数")?;
         Ok(Duration::from_secs(seconds.into()))
@@ -198,6 +209,7 @@ fn phone(given: &mut Given) -> Result<Role, String> {
         clip: given.clip()?,
         boxed: given.address("box", "转接盒")?,
         pin: given.optional("pin").unwrap_or(PIN.to_string()),
+        call: given.call()?,
         duration: given.duration()?,
     }))
 }

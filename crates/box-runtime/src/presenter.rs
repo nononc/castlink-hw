@@ -9,6 +9,9 @@
 //!
 //! 转接盒要求停止时停止送出，有声音时并要求停止出声；此后保持接入，转接盒再次给出画面时重新放映。
 //! 连接断开时停止送出，[`REJOIN`] 之后重新接入。
+//!
+//! 声音可以是通话中对方的声音（[`Presenter::calling`]）：此时不以媒体的用途出声，而是请求使用车机的麦克风，
+//! 虚拟手机随即以通话的用途打开声音，各段声音在该路上送出；车机麦克风的声音由虚拟手机上报，如实转报。
 
 use std::collections::VecDeque;
 use std::convert::Infallible;
@@ -46,20 +49,42 @@ pub struct Presenter {
     clip: Clip,
     /// 没有声音，或声音中没有任何一段时没有。
     sound: Option<Soundtrack>,
+    /// 声音是通话中对方的声音。
+    calling: bool,
     stage: Stage,
     outputs: VecDeque<OutputOf<Presenter>>,
 }
 
 impl Presenter {
     pub fn new(clip: Clip, sound: Option<Soundtrack>) -> Self {
+        Self::presenting(clip, sound, false)
+    }
+
+    /// 同 [`Presenter::new`]，`voice` 是通话中对方的声音：放映时请求使用车机的麦克风，各段声音在通话的
+    /// 一路上送出。
+    pub fn calling(clip: Clip, voice: Soundtrack) -> Self {
+        Self::presenting(clip, Some(voice), true)
+    }
+
+    fn presenting(clip: Clip, sound: Option<Soundtrack>, calling: bool) -> Self {
         let mut presenter = Presenter {
             clip,
             sound: sound.filter(|sound| !sound.pieces.is_empty()),
+            calling,
             stage: Stage::Waiting,
             outputs: VecDeque::new(),
         };
         presenter.tell(PhoneCommand::Join);
         presenter
+    }
+
+    /// 开始或停止出声的命令：声音是通话中对方的声音时，是开始或停止使用车机的麦克风。
+    fn sounding(&self, on: bool) -> PhoneCommand {
+        match (self.calling, on) {
+            (true, _) => PhoneCommand::Listen(on),
+            (false, true) => PhoneCommand::SoundStart,
+            (false, false) => PhoneCommand::SoundStop,
+        }
     }
 
     fn tell(&mut self, command: PhoneCommand) {
@@ -74,7 +99,7 @@ impl Presenter {
         }
         self.tell(PhoneCommand::Configure(self.clip.sets().to_vec()));
         if self.sound.is_some() {
-            self.tell(PhoneCommand::SoundStart);
+            self.tell(self.sounding(true));
         }
         self.stage = Stage::Showing(Reel::starting(now), Reel::starting(now));
     }
@@ -108,7 +133,7 @@ impl Presenter {
             }
             PhoneEvent::Stopped => {
                 if matches!(self.stage, Stage::Showing(..)) && self.sound.is_some() {
-                    self.tell(PhoneCommand::SoundStop);
+                    self.tell(self.sounding(false));
                 }
                 self.stage = Stage::Waiting;
             }

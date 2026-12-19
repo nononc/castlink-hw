@@ -6,6 +6,7 @@ publish.workspace = true
 
 [dependencies]
 adapters-linux.workspace = true
+box-conformance.workspace = true
 box-model.workspace = true
 box-ports.workspace = true
 box-runtime.workspace = true

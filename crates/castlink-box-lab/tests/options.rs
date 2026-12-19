@@ -195,6 +195,7 @@ fn a_complete_command_line_for_a_phone_gives_the_options_and_the_pin_has_a_defau
     assert_eq!(given.duration, Duration::from_secs(20));
     assert_eq!(given.pin, PIN);
     assert_eq!(given.clip.frames(), 1);
+    assert!(!given.call);
 
     let mut words = vec!["phone", "--pin", "4826"];
     words.extend(
@@ -203,6 +204,35 @@ fn a_complete_command_line_for_a_phone_gives_the_options_and_the_pin_has_a_defau
             .flat_map(<[&str; 2]>::from),
     );
     assert_eq!(phone(parsed(&words)).pin, "4826");
+}
+
+#[test]
+fn the_sound_of_a_phone_is_a_tone_played_as_media_unless_it_is_said_to_be_a_call() {
+    let clip = clip("sound.h264", STREAM);
+    let sound = |value: &'static str| {
+        let mut words = vec!["phone", "--sound", value];
+        words.extend(
+            needed("phone", &clip)
+                .into_iter()
+                .flat_map(<[&str; 2]>::from),
+        );
+        parsed(&words)
+    };
+
+    assert!(!phone(sound("media")).call);
+    assert!(phone(sound("call")).call);
+    assert_eq!(reason(sound("music")), "声音应当是 media 或 call");
+    // 其他用途不接受该项。
+    let words = [
+        "car",
+        "--box",
+        "192.0.2.9",
+        "--seconds",
+        "20",
+        "--sound",
+        "call",
+    ];
+    assert_eq!(reason(parsed(&words)), "无法识别的参数 --sound");
 }
 
 #[test]

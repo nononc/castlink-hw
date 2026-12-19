@@ -271,6 +271,7 @@ name = "castlink-box-lab"
 version = "0.1.0"
 dependencies = [
  "adapters-linux",
+ "box-conformance",
  "box-model",
  "box-ports",
  "box-runtime",

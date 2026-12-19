@@ -179,6 +179,59 @@ fn with_a_soundtrack_it_starts_the_sound_and_sends_the_pieces_at_their_own_inter
 }
 
 #[test]
+fn a_call_asks_for_the_microphone_where_a_soundtrack_would_start_the_sound() {
+    let calling = |voice: Soundtrack| {
+        let mut showing = Showing {
+            presenter: Strict::new(Presenter::calling(clip(), voice)),
+            passed_up: Vec::new(),
+        };
+        assert_eq!(showing.drain(at(0)), [PhoneCommand::Join]);
+        showing
+    };
+    let mut showing = calling(soundtrack());
+
+    // 转接盒给出画面：请求使用车机的麦克风，对方的声音按间隔逐段送出。
+    let told = showing.sees(at(0), planned(SIZE));
+    assert_eq!(
+        told,
+        [
+            configure(),
+            PhoneCommand::Listen(true),
+            picture(true, KEY),
+            PhoneCommand::Sound(vec![1, 2, 3, 4]),
+        ]
+    );
+    assert_eq!(showing.tick(at(20)), [picture(false, SECOND)]);
+    assert_eq!(
+        showing.tick(at(30)),
+        [PhoneCommand::Sound(vec![5, 6, 7, 8])]
+    );
+    // 车机麦克风的声音如实转报。
+    let voice = PhoneEvent::Voice(vec![9, 9]);
+    assert_eq!(showing.sees(at(35), voice.clone()), []);
+    assert_eq!(showing.passed_up.last(), Some(&voice));
+    // 转接盒要求停止：停止使用麦克风；再次给出画面时重新请求。
+    assert_eq!(
+        showing.sees(at(36), PhoneEvent::Stopped),
+        [PhoneCommand::Listen(false)]
+    );
+    let told = showing.sees(at(500), planned(SIZE));
+    assert_eq!(told[..2], [configure(), PhoneCommand::Listen(true)]);
+
+    // 对方的声音中没有任何一段：不请求麦克风。
+    let silent = Soundtrack {
+        pieces: Vec::new(),
+        interval: Duration::from_millis(30),
+    };
+    let mut quiet = calling(silent);
+    assert_eq!(
+        quiet.sees(at(0), planned(SIZE)),
+        [configure(), picture(true, KEY)]
+    );
+    assert_eq!(quiet.sees(at(5), PhoneEvent::Stopped), []);
+}
+
+#[test]
 fn a_soundtrack_without_pieces_is_no_sound() {
     let silent = Soundtrack {
         pieces: Vec::new(),
