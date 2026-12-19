@@ -6,6 +6,7 @@ version = 4
 name = "adapters-linux"
 version = "0.1.0"
 dependencies = [
+ "box-budget",
  "box-ports",
  "box-types",
  "bytes",

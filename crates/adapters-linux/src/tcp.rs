@@ -60,6 +60,8 @@ pub struct Tcp {
     next_conn: u32,
     notices: VecDeque<Notice>,
     pool: Pool,
+    /// 读取时所用的缓冲区：读到的字节随后抄入 `pool` 中的块。
+    scratch: Box<[u8]>,
     /// 用于选配功能：监听的端口无法绑定时不 panic。
     optional: bool,
     /// 用于选配功能时，未能监听的各个端口及其原因。
@@ -76,6 +78,7 @@ impl Tcp {
             next_conn: 0,
             notices: VecDeque::new(),
             pool: Pool::new(CHUNK),
+            scratch: vec![0; CHUNK].into_boxed_slice(),
             optional: false,
             refused: Vec::new(),
         }
@@ -143,23 +146,19 @@ impl Tcp {
     /// 状态机已要求关闭的连接上，读到的字节丢弃，对端关闭时不再报告。
     ///
     /// 每次只读取一段：各条连接轮流读取，已读取而尚未交付的数据不超过每条连接一段。
+    ///
+    /// 字节先读入一块反复使用的缓冲区，读到的再抄入缓冲池的块中：没有字节到达的连接不占用块，
+    /// 每次读取之前也不必把一整段内存清零；到达的各段数据在块中依次排列，很短的数据不各占一个块。
     fn read(&mut self) {
         let mut gone = Vec::new();
         for (id, conn) in &mut self.conns {
-            let buffer = self.pool.reserve(CHUNK);
-            let start = buffer.len();
-            buffer.resize(start + CHUNK, 0);
-            let read = conn.stream.read(&mut buffer[start..]);
-            let kept = if conn.closing {
-                0
-            } else {
-                *read.as_ref().unwrap_or(&0)
-            };
-            buffer.truncate(start + kept);
-            match read {
+            match conn.stream.read(&mut self.scratch) {
                 Ok(0) => gone.push((*id, conn.closing)),
                 Ok(_) if conn.closing => {}
-                Ok(_) => {
+                Ok(len) => {
+                    let read = self.scratch.get(..len).unwrap_or_default();
+                    let buffer = self.pool.reserve(read.len());
+                    buffer.extend_from_slice(read);
                     let bytes = buffer.split();
                     self.notices.push_back(Notice::Data { conn: *id, bytes });
                 }

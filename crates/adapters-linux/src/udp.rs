@@ -40,6 +40,8 @@ pub(crate) struct Sockets {
     registry: Registry,
     bound: BTreeMap<u16, Bound>,
     pool: Pool,
+    /// 读取时所用的缓冲区：读到的数据报随后抄入 `pool` 中的块。
+    scratch: Box<[u8]>,
     /// 多播经该本机地址所在的接口收发。没有指定时由操作系统选取接口。
     pub(crate) interface: Option<Ipv4Addr>,
 }
@@ -50,6 +52,7 @@ impl Sockets {
             registry,
             bound: BTreeMap::new(),
             pool: Pool::new(MAX_PAYLOAD),
+            scratch: vec![0; MAX_PAYLOAD].into_boxed_slice(),
             interface: None,
         }
     }
@@ -64,20 +67,18 @@ impl Sockets {
     }
 
     /// 每个本地端口读取一个已到达的数据报，绑定该端口的各个端口对象各得一份。
+    ///
+    /// 数据报先读入一块反复使用的缓冲区，读到的再抄入缓冲池的块中：没有数据报到达的端口不占用块，
+    /// 每次读取之前也不必把一整段内存清零；很短的数据报不各占一个块。
     fn read(&mut self) {
         for (port, bound) in &self.bound {
-            let buffer = self.pool.reserve(MAX_PAYLOAD);
-            let start = buffer.len();
-            buffer.resize(start + MAX_PAYLOAD, 0);
-            let received = bound.socket.recv_from(&mut buffer[start..]);
-            let (len, from) = received
-                .as_ref()
-                .map_or((0, None), |(len, from)| (*len, Some(*from)));
-            buffer.truncate(start + len);
             // 没有数据报、或读取出错时，该端口本次没有可交付的内容。
-            let Some(from) = from else {
+            let Ok((len, from)) = bound.socket.recv_from(&mut self.scratch) else {
                 continue;
             };
+            let read = self.scratch.get(..len).unwrap_or_default();
+            let buffer = self.pool.reserve(read.len());
+            buffer.extend_from_slice(read);
             let payload = buffer.split();
             let deliver = |holder: &Inbox, payload| {
                 let notice = Notice::Received {

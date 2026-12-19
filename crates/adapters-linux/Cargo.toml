@@ -11,5 +11,8 @@ bytes.workspace = true
 mio.workspace = true
 socket2.workspace = true
 
+[dev-dependencies]
+box-budget.workspace = true
+
 [lints]
 workspace = true
