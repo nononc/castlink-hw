@@ -5,7 +5,8 @@ use std::path::PathBuf;
 use std::time::{Duration, UNIX_EPOCH};
 
 use box_runtime::carplay::{epoch, Identity};
-use castlink_box::config::{HOST, PACKAGE};
+use box_runtime::hotspot::Hotspot;
+use castlink_box::config::{Bluetooth, BUS, HOST, PACKAGE};
 use castlink_box::{settings, Config};
 
 /// 必须给出的各项，以及车机的地址。
@@ -53,6 +54,8 @@ fn the_items_that_must_be_given_are_enough_and_the_rest_have_defaults() {
             multicast: None,
             page: None,
             browser: None,
+            identity: None,
+            bluetooth: None,
         }
     );
     assert_eq!((PACKAGE, HOST), ("org.castlink.box", "castlink"));
@@ -77,6 +80,7 @@ fn every_item_can_be_given_in_any_order_among_comments_and_blank_lines() {
         pin = 48 26
         device-id = 02:00:5e:10:00:02
         name = Rear Screen = 2
+        identity = /etc/castlink/identity
     ";
 
     let config = Config::parse(text).expect("可以采用");
@@ -99,10 +103,13 @@ fn every_item_can_be_given_in_any_order_among_comments_and_blank_lines() {
             multicast: Some(Ipv4Addr::new(192, 168, 50, 1)),
             page: Some(80),
             browser: Some(8080),
+            identity: Some(PathBuf::from("/etc/castlink/identity")),
+            bluetooth: None,
         }
     );
-    let explicit = with("right-hand-drive = no").expect("可以采用");
+    let explicit = with("right-hand-drive = no\nbluetooth = no").expect("可以采用");
     assert!(!explicit.right_hand_drive);
+    assert_eq!(explicit.bluetooth, None);
 }
 
 #[test]
@@ -126,6 +133,112 @@ fn without_the_address_of_the_car_the_car_is_to_be_sought_on_the_network() {
     assert_eq!(sought.neighbours, None);
     let emptied = format!("{NEEDED}neighbours =\n");
     assert_eq!(reason(&emptied), "neighbours 应当是一个文件的路径");
+    // 配件身份所在的目录同样如此。
+    let emptied = format!("{NEEDED}identity =\n");
+    assert_eq!(reason(&emptied), "identity 应当是一个目录的路径");
+}
+
+/// 设备具备蓝牙时须一并给出的各项。
+const WIRELESS: &str = "\
+bluetooth = yes
+identity = /etc/castlink/identity
+announce = 192.168.50.1
+hotspot-name = CastLink 前排
+hotspot-password = box-secret-1
+hotspot-channel = 36
+";
+
+/// 设备具备蓝牙时须一并给出的各项，其中名为 `name` 的一行除外。
+fn wireless_without(name: &str) -> String {
+    let kept = WIRELESS.lines().filter(|line| !line.starts_with(name));
+    kept.map(|line| format!("{line}\n")).collect()
+}
+
+#[test]
+fn a_device_with_bluetooth_is_given_its_identity_its_address_and_its_hotspot() {
+    let config = with(WIRELESS).expect("可以采用");
+
+    let address = Ipv4Addr::new(192, 168, 50, 1);
+    let hotspot = Hotspot::new("CastLink 前排", "box-secret-1", 36, address).expect("热点可用");
+    assert_eq!(
+        config.bluetooth,
+        Some(Bluetooth {
+            bus: PathBuf::from(BUS),
+            hotspot,
+        })
+    );
+    assert_eq!(
+        config.identity,
+        Some(PathBuf::from("/etc/castlink/identity"))
+    );
+    assert_eq!(config.announce, Some(address));
+    assert_eq!(BUS, "/run/dbus/system_bus_socket");
+
+    // 系统总线的套接字可以另行给出。
+    let elsewhere = with(&format!("{WIRELESS}bus = /tmp/bus\n")).expect("可以采用");
+    let bus = elsewhere.bluetooth.map(|bluetooth| bluetooth.bus);
+    assert_eq!(bus, Some(PathBuf::from("/tmp/bus")));
+}
+
+#[test]
+fn a_device_with_bluetooth_that_lacks_one_of_these_items_is_told_which() {
+    for name in [
+        "identity",
+        "announce",
+        "hotspot-name",
+        "hotspot-password",
+        "hotspot-channel",
+    ] {
+        assert_eq!(
+            with(&wireless_without(name)).expect_err("应当无法采用"),
+            format!("bluetooth 为 yes 时须给出 {name}"),
+        );
+    }
+    let said = |line: &str, name: &str| {
+        let text = format!("{}{line}\n", wireless_without(name));
+        with(&text).expect_err("应当无法采用")
+    };
+    assert_eq!(
+        said("hotspot-channel = five", "hotspot-channel"),
+        "hotspot-channel 应当是 0 至 255 的整数"
+    );
+    assert_eq!(
+        said("hotspot-channel = 197", "hotspot-channel"),
+        "热点无法使用：热点的信道不超过 196"
+    );
+    assert_eq!(
+        said("hotspot-password = short", "hotspot-password"),
+        "热点无法使用：热点的密码须为空，或为 8 到 63 个字节且不含零"
+    );
+    assert_eq!(
+        said("hotspot-password =", "hotspot-password"),
+        "热点无法使用：热点须设有密码"
+    );
+    assert_eq!(
+        said("hotspot-name =", "hotspot-name"),
+        "热点无法使用：热点的名称须为 1 到 32 个字节且不含零"
+    );
+    assert_eq!(said("bus =", "bus"), "bus 应当是一个套接字的路径");
+    assert_eq!(
+        with("bluetooth = maybe").expect_err("应当无法采用"),
+        "bluetooth 应当是 yes 或 no"
+    );
+}
+
+#[test]
+fn the_items_used_only_with_bluetooth_are_refused_without_it() {
+    for line in [
+        "bus = /tmp/bus",
+        "hotspot-name = CastLink",
+        "hotspot-password = box-secret-1",
+        "hotspot-channel = 36",
+    ] {
+        let name = line.split(' ').next().expect("有名称");
+        let said = format!("{name} 只在 bluetooth 为 yes 时使用");
+        assert_eq!(with(line).expect_err("应当无法采用"), said);
+        let explicit = format!("bluetooth = no\n{line}");
+        assert_eq!(with(&explicit).expect_err("应当无法采用"), said);
+    }
 }
 
 #[test]

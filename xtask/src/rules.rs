@@ -165,6 +165,8 @@ pub const RULES: &[Rule] = &[
             "box-ports",
             "box-runtime",
             "adapters-linux",
+            "ble-bluez",
+            "mfi-identity",
         ],
     ),
     // 只在开发机上使用的工具可以链接仿真与各协议、各链路中的虚拟对端；它运行的转接盒即装到设备上的一份。

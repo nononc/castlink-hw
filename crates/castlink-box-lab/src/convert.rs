@@ -37,6 +37,8 @@ pub fn convert(options: Convert, report: impl FnMut(Seen)) -> io::Result<()> {
         multicast: None,
         page: None,
         browser: options.browser,
+        identity: None,
+        bluetooth: None,
     };
     serve(&config, Some(options.duration), report)
 }

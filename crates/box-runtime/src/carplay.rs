@@ -220,6 +220,15 @@ pub fn service(carplay: &Settings) -> Service {
     }
 }
 
+/// 手机经网络自行接入时朝手机的一侧：CarPlay 扮演车机的状态机。下方自左至右依次是：朝手机的字节流、
+/// 朝手机的数据报、配对记录的存放处、配件身份。
+pub type Direct = Receiver;
+
+/// 组装朝手机的一侧，手机经网络自行接入。`carplay` 是对手机扮演车机时的设定，`phones` 是已配对的手机。
+pub fn direct(carplay: Settings, phones: Phones) -> Direct {
+    Receiver::new(carplay, phones)
+}
+
 /// CarPlay 扮演车机的状态机与配件通道上配件一侧的状态机并排，其上是转告手机去留的一层。
 pub type Invited =
     Stack<Beside<Receiver, Accessory>, Usher<SourceEnd, session::Command, session::Event>>;

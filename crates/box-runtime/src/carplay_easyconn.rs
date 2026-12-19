@@ -11,7 +11,9 @@
 
 use std::net::IpAddr;
 
+use box_model::endpoint::SourceEnd;
 use box_session::{assemble, Assembled};
+use box_types::Machine;
 use proto_carplay::pairing::Phones;
 use proto_carplay::receiver::{self, Receiver};
 use proto_easyconn::sink::{self, Sink};
@@ -71,37 +73,44 @@ pub fn seeking(
     assemble(Receiver::new(carplay, phones), sought(package, easyconn))
 }
 
-/// 同 [`Inviting`]，朝车机的一侧之外另设浏览器接收端。
-pub type InvitingShared = Assembled<Receiver, Shared<Invited>>;
+/// 同 [`Inviting`]，朝车机的一侧之外另设浏览器接收端。内容源 `S` 是朝手机的一侧。
+pub type InvitingShared<S> = Assembled<S, Shared<Invited>>;
 
 /// 同 [`inviting`]，另设浏览器接收端（见 [`crate::browser`]）：车机与浏览器之中先有对端的一方接收投屏。
 /// 下方在朝车机的各处边界之后多出浏览器接收端的字节流。
-pub fn inviting_shared(
-    carplay: receiver::Settings,
-    phones: Phones,
+///
+/// `source` 是朝手机的一侧：手机经网络自行接入时是 [`carplay::direct`] 给出的状态机，
+/// 手机须经配件通道邀请时是 [`carplay::invited`] 给出的状态机，下方相应地多出配件通道的各处边界。
+pub fn inviting_shared<S>(
+    source: S,
     easyconn: sink::Settings,
     car: IpAddr,
     package: &str,
     browser: browser::Settings,
-) -> InvitingShared {
+) -> InvitingShared<S>
+where
+    S: Machine<Up = SourceEnd>,
+{
     let car = invited(car, package, easyconn);
-    assemble(Receiver::new(carplay, phones), shared(car, browser))
+    assemble(source, shared(car, browser))
 }
 
-/// 同 [`Seeking`]，朝车机的一侧之外另设浏览器接收端。
-pub type SeekingShared = Assembled<Receiver, Shared<Sought>>;
+/// 同 [`Seeking`]，朝车机的一侧之外另设浏览器接收端。内容源 `S` 是朝手机的一侧。
+pub type SeekingShared<S> = Assembled<S, Shared<Sought>>;
 
 /// 同 [`seeking`]，另设浏览器接收端（见 [`crate::browser`]）：车机与浏览器之中先有对端的一方接收投屏。
-/// 下方在朝车机的各处边界之后多出浏览器接收端的字节流。
-pub fn seeking_shared(
-    carplay: receiver::Settings,
-    phones: Phones,
+/// 下方在朝车机的各处边界之后多出浏览器接收端的字节流。`source` 同 [`inviting_shared`]。
+pub fn seeking_shared<S>(
+    source: S,
     easyconn: sink::Settings,
     package: &str,
     browser: browser::Settings,
-) -> SeekingShared {
+) -> SeekingShared<S>
+where
+    S: Machine<Up = SourceEnd>,
+{
     let car = sought(package, easyconn);
-    assemble(Receiver::new(carplay, phones), shared(car, browser))
+    assemble(source, shared(car, browser))
 }
 
 /// 两侧均经转接盒自身的热点接入的转接盒。

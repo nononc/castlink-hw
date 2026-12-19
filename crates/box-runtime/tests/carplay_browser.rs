@@ -11,6 +11,7 @@ use box_conformance::model::status::EndReason;
 use box_conformance::model::video::Size;
 use box_conformance::suite;
 use box_runtime::browser::Settings;
+use box_runtime::carplay::{direct, Direct};
 use box_runtime::carplay_easyconn::{inviting_shared, InvitingShared};
 use box_runtime::presenter::Presenter;
 use box_runtime::replay::Clip;
@@ -88,7 +89,7 @@ type Ports = Beside<
     Beside<Passthrough<Both<Streams, Streams>>, Passthrough<Streams>>,
 >;
 
-type Boxed = Stack<Ports, InvitingShared>;
+type Boxed = Stack<Ports, InvitingShared<Direct>>;
 /// 已配对的虚拟 iPhone，接入之后放映一段码流。
 type Showing = Stack<Stack<Phone, phone::Interpreter>, Presenter>;
 
@@ -123,7 +124,8 @@ fn scene_in(mut sim: Sim, with_car: bool) -> Scene {
     };
     let watched = Settings::on(Some(PAGE), "前排的屏");
     let package = "org.example.box";
-    let converting = inviting_shared(carplay(), paired(), toward_car, car_at, package, watched);
+    let source = direct(carplay(), paired());
+    let converting = inviting_shared(source, toward_car, car_at, package, watched);
     let boxed = sim.add_node("box", Stack::new(ports, converting));
     // 车机的地址属于第二个节点：没有车机的场景中由一个不做任何事的节点占用。
     let car = if with_car {

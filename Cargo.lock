@@ -242,9 +242,16 @@ name = "castlink-box"
 version = "0.1.0"
 dependencies = [
  "adapters-linux",
+ "ble-bluez",
+ "box-model",
  "box-ports",
  "box-runtime",
  "box-types",
+ "mfi-identity",
+ "mio",
+ "rustix",
+ "serde",
+ "zbus",
 ]
 
 [[package]]

@@ -36,6 +36,7 @@ publish = false
 
 [workspace.dependencies]
 adapters-linux = { path = "crates/adapters-linux" }
+ble-bluez = { path = "crates/ble-bluez" }
 box-budget = { path = "crates/box-budget" }
 box-conformance = { path = "crates/box-conformance" }
 box-console = { path = "crates/box-console" }
@@ -60,6 +61,7 @@ link-iap2 = { path = "crates/link-iap2" }
 link-http = { path = "crates/link-http" }
 link-mdns = { path = "crates/link-mdns" }
 link-usbmux = { path = "crates/link-usbmux" }
+mfi-identity = { path = "crates/mfi-identity" }
 mio = { version = "1", features = ["net", "os-ext", "os-poll"] }
 proto-carplay = { path = "crates/proto-carplay" }
 proto-easyconn = { path = "crates/proto-easyconn" }

@@ -6,9 +6,18 @@ publish.workspace = true
 
 [dependencies]
 adapters-linux.workspace = true
+ble-bluez.workspace = true
+box-model.workspace = true
 box-ports.workspace = true
 box-runtime.workspace = true
 box-types.workspace = true
+mfi-identity.workspace = true
+mio.workspace = true
+
+[dev-dependencies]
+rustix = { version = "1", default-features = false, features = ["net", "std"] }
+serde = { version = "1", default-features = false }
+zbus = { version = "6", default-features = false, features = ["core"] }
 
 [lints]
 workspace = true

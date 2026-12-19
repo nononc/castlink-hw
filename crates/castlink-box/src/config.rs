@@ -14,20 +14,40 @@
 //! | `screen-width-mm` | 屏幕的物理宽度，单位为毫米 | 按默认的宽度报告 |
 //! | `right-hand-drive` | 方向盘是否位于右侧：`yes` 或 `no` | `no` |
 //! | `host` | 转接盒在网络上的主机名 | [`HOST`] |
-//! | `announce` | 转接盒在手机所处网络上的地址；给出时在该网络上公布服务 | 不公布 |
+//! | `announce` | 转接盒在手机所处网络上的地址；给出时在该网络上公布服务。设备具备蓝牙时，邀请中告知手机的即该地址 | 不公布 |
 //! | `multicast` | 公布服务与查找车机所用的多播经该本机地址所在的接口收发，通常与 `announce` 相同 | 由操作系统按路由选取接口 |
 //! | `page` | 配置页监听的端口；给出时可以用浏览器打开转接盒的地址，查看它的状态并更改设定 | 不提供配置页 |
 //! | `browser` | 浏览器接收端监听的端口；给出时可以用浏览器打开转接盒的地址加该端口，观看投屏并以触摸或鼠标操作 | 不提供浏览器接收端 |
+//! | `identity` | 配件身份所在的目录，其中是证书链 `certificate.p7b` 与私钥 `private.x963` | 没有配件身份：手机要求配件认证时答复无法认证 |
+//! | `bluetooth` | 设备是否具备蓝牙：`yes` 或 `no`。具备时手机经蓝牙上的配件通道被邀请，配置页上可以开启配对窗口；须同时给出 `identity`、`announce` 与热点的三项 | `no` |
+//! | `bus` | 系统总线的套接字：蓝牙经系统的 `bluetoothd` 使用，与它的往来经该总线进行 | [`BUS`] |
+//! | `hotspot-name` | 转接盒自设的热点的名称：经配件通道告知手机。热点由操作系统提供 | `bluetooth` 为 `yes` 时必须给出 |
+//! | `hotspot-password` | 该热点的密码 | `bluetooth` 为 `yes` 时必须给出 |
+//! | `hotspot-channel` | 该热点所在的信道 | `bluetooth` 为 `yes` 时必须给出 |
+//!
+//! `bus` 与热点的三项只在 `bluetooth` 为 `yes` 时使用，否则不得给出。
 
 use std::net::{IpAddr, Ipv4Addr};
 use std::path::PathBuf;
 
 use box_runtime::carplay::hardware;
+use box_runtime::hotspot::Hotspot;
 
 /// 未给出时邀请车机所报告的应用包名。
 pub const PACKAGE: &str = "org.castlink.box";
 /// 未给出时转接盒在网络上的主机名。
 pub const HOST: &str = "castlink";
+/// 未给出时系统总线的套接字。
+pub const BUS: &str = "/run/dbus/system_bus_socket";
+
+/// 设备具备蓝牙时的各项设定。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Bluetooth {
+    /// 系统总线的套接字。
+    pub bus: PathBuf,
+    /// 转接盒自设的热点，其中的地址即 `announce`：经配件通道告知手机。
+    pub hotspot: Hotspot,
+}
 
 /// 转接盒运行所需的各项设定。
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -60,10 +80,14 @@ pub struct Config {
     pub page: Option<u16>,
     /// 给出时，在该端口上提供浏览器接收端。
     pub browser: Option<u16>,
+    /// 配件身份所在的目录。没有给出时没有配件身份。
+    pub identity: Option<PathBuf>,
+    /// 设备具备蓝牙时的各项设定。没有给出时手机经网络自行接入，配置页上无法配对。
+    pub bluetooth: Option<Bluetooth>,
 }
 
 /// 各项的名称，按说明中的次序。
-const NAMES: [&str; 14] = [
+const NAMES: [&str; 20] = [
     "name",
     "device-id",
     "pin",
@@ -78,7 +102,16 @@ const NAMES: [&str; 14] = [
     "multicast",
     "page",
     "browser",
+    "identity",
+    "bluetooth",
+    "bus",
+    "hotspot-name",
+    "hotspot-password",
+    "hotspot-channel",
 ];
+
+/// 只在设备具备蓝牙时使用的各项。
+const WITH_BLUETOOTH: [&str; 4] = ["bus", "hotspot-name", "hotspot-password", "hotspot-channel"];
 
 /// 文件中给出的各项取值，次序同 [`NAMES`]。
 struct Given([Option<String>; NAMES.len()]);
@@ -140,17 +173,25 @@ impl Config {
             }
             table => table.map(PathBuf::from),
         };
+        let identity = match given.take("identity") {
+            Some(directory) if directory.is_empty() => {
+                return Err("identity 应当是一个目录的路径".to_string());
+            }
+            directory => directory.map(PathBuf::from),
+        };
         let width_mm = match given.take("screen-width-mm") {
             Some(width) => width
                 .parse()
                 .map_err(|_| "screen-width-mm 应当是 0 至 65535 的整数")?,
             None => 0,
         };
-        let right_hand_drive = match given.take("right-hand-drive").as_deref() {
-            None | Some("no") => false,
-            Some("yes") => true,
-            Some(_) => return Err("right-hand-drive 应当是 yes 或 no".to_string()),
+        let mut flag = |name: &str| match given.take(name).as_deref() {
+            None | Some("no") => Ok(false),
+            Some("yes") => Ok(true),
+            Some(_) => Err(format!("{name} 应当是 yes 或 no")),
         };
+        let right_hand_drive = flag("right-hand-drive")?;
+        let bluetooth = flag("bluetooth")?;
         let announce = match given.take("announce") {
             Some(address) => Some(
                 address
@@ -176,6 +217,16 @@ impl Config {
         if page.is_some() && page == browser {
             return Err("page 与 browser 不能是同一个端口".to_string());
         }
+        let bluetooth = match bluetooth {
+            true => Some(Bluetooth::parse(&mut given, identity.is_some(), announce)?),
+            false => match WITH_BLUETOOTH
+                .into_iter()
+                .find_map(|name| given.take(name).map(|_| name))
+            {
+                Some(name) => return Err(format!("{name} 只在 bluetooth 为 yes 时使用")),
+                None => None,
+            },
+        };
         Ok(Config {
             name: given.needed("name")?,
             device_id,
@@ -191,6 +242,41 @@ impl Config {
             multicast,
             page,
             browser,
+            identity,
+            bluetooth,
+        })
+    }
+}
+
+impl Bluetooth {
+    /// 设备具备蓝牙时须一并给出的各项：配件身份（`identified` 指出是否已给出）、转接盒在手机所处网络上的地址
+    /// `address`，以及热点的名称、密码与信道。
+    fn parse(
+        given: &mut Given,
+        identified: bool,
+        address: Option<Ipv4Addr>,
+    ) -> Result<Bluetooth, String> {
+        if !identified {
+            return Err("bluetooth 为 yes 时须给出 identity".to_string());
+        }
+        let address = address.ok_or("bluetooth 为 yes 时须给出 announce")?;
+        let mut needed = |name: &str| {
+            let missing = format!("bluetooth 为 yes 时须给出 {name}");
+            given.take(name).ok_or(missing)
+        };
+        let (name, password) = (needed("hotspot-name")?, needed("hotspot-password")?);
+        let channel = needed("hotspot-channel")?
+            .parse()
+            .map_err(|_| "hotspot-channel 应当是 0 至 255 的整数")?;
+        let hotspot = Hotspot::new(&name, &password, channel, address)
+            .map_err(|unusable| format!("热点无法使用：{unusable}"))?;
+        let bus = given.take("bus").unwrap_or(BUS.to_string());
+        if bus.is_empty() {
+            return Err("bus 应当是一个套接字的路径".to_string());
+        }
+        Ok(Bluetooth {
+            bus: bus.into(),
+            hotspot,
         })
     }
 }

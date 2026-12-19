@@ -62,6 +62,11 @@ impl Hotspot {
         })
     }
 
+    /// 热点的名称。
+    pub fn name(&self) -> &str {
+        &self.ssid
+    }
+
     /// 转接盒在该热点上的地址。
     pub fn address(&self) -> Ipv4Addr {
         self.address

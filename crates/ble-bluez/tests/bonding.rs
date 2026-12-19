@@ -102,6 +102,11 @@ fn adapters(listed: &[(&str, bool)]) -> Objects {
 
 impl Scene {
     fn new() -> Scene {
+        Scene::with(|agent| agent)
+    }
+
+    /// 端口由 `fitted` 设定之后的场景。
+    fn with(fitted: impl FnOnce(Agent<Env>) -> Agent<Env>) -> Scene {
         let world = Rc::new(RefCell::new(World {
             now: Instant::from_origin(Duration::from_secs(100)),
             bus: None,
@@ -109,7 +114,7 @@ impl Scene {
             unreachable: false,
             recalled: None,
         }));
-        let agent = Agent::new(Env(Rc::clone(&world)));
+        let agent = fitted(Agent::new(Env(Rc::clone(&world))));
         Scene {
             agent,
             world,
@@ -406,6 +411,31 @@ fn with_a_powered_adapter_it_becomes_usable_and_first_closes_a_window_left_open(
     assert_eq!(scene.reports(), [Notice::Usable(true)]);
     scene.silent();
     assert_eq!(scene.recalled_in(), None, "没有待办的事");
+}
+
+#[test]
+fn a_port_given_a_name_gives_it_to_the_adapter_each_time_it_becomes_usable() {
+    let mut scene = Scene::with(|agent| agent.named("前排的屏"));
+    let listed = scene.registers();
+    scene.returns(&listed, &adapters(&[(HCI0, true)]));
+
+    // 名称在前，其后按窗口关闭设置适配器。
+    let named = ("Alias".to_string(), Variant::from("前排的屏"));
+    let closed = [named, off("Discoverable"), off("Pairable")];
+    assert_eq!(scene.sets(3), closed);
+    assert_eq!(scene.reports(), [Notice::Usable(true)]);
+
+    // 开启与关闭配对窗口时不再设置名称。
+    scene.request(Request::Open);
+    assert_eq!(scene.sets(4).len(), 4);
+    scene.request(Request::Close);
+    assert_eq!(scene.sets(2), [off("Discoverable"), off("Pairable")]);
+    scene.silent();
+
+    // 适配器断电之后重新上电：再次设置。
+    scene.changes(HCI0, ADAPTER, &[("Powered", Variant::from(false))]);
+    scene.changes(HCI0, ADAPTER, &[("Powered", Variant::from(true))]);
+    assert_eq!(scene.sets(3), closed);
 }
 
 #[test]

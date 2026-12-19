@@ -37,6 +37,8 @@ fn config(data: &Path) -> Config {
         multicast: None,
         page: None,
         browser: None,
+        identity: None,
+        bluetooth: None,
     }
 }
 

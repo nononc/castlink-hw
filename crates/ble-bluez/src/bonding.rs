@@ -11,6 +11,8 @@
 //! - 设备连接本机的服务、`bluetoothd` 要求准许时，只准许配件通道的服务（[`channel::ACCESSORY`]）：
 //!   转接盒不提供其他服务，手机把通话或媒体的声音经蓝牙交给本机时，声音便不再经投屏送出。
 //! - 一台设备由未配对变为已配对时，向上报告与它完成了配对，及它的名称；名称无法取得时以它的地址代替。
+//! - 给出了名称时（[`Agent::named`]），每次成为可用时把适配器在蓝牙上显示的名称设为该名称：
+//!   使用者在对方的设备上按它找到本机。没有给出时沿用系统设定的名称。
 //! - 每次成为可用时，首先按窗口此刻的状态设置适配器：上一次运行留下的「可被发现」由此清除。
 //!   本模块被丢弃时无法再与总线往来，适配器的设置由 `bluetoothd` 保留到下一次运行。
 //! - 只有 `bluetoothd` 可以调用配对代理：登记的调用由哪一方应答，其后只认该方的调用与信号，
@@ -135,6 +137,8 @@ pub struct Agent<H> {
     usable: bool,
     /// 配对窗口开启。
     open: bool,
+    /// 适配器在蓝牙上显示的名称。没有给出时沿用系统设定的名称。
+    name: Option<String>,
     notices: VecDeque<Notice>,
 }
 
@@ -152,8 +156,15 @@ impl<H: Host> Agent<H> {
             powered: false,
             usable: false,
             open: false,
+            name: None,
             notices: VecDeque::new(),
         }
+    }
+
+    /// 每次成为可用时，把适配器在蓝牙上显示的名称设为 `name`。
+    pub fn named(mut self, name: &str) -> Self {
+        self.name = Some(name.to_string());
+        self
     }
 
     /// 发出一条调用并记下它，应答按 `role` 处理。无法发出时放弃与总线的连接。
@@ -224,7 +235,7 @@ impl<H: Host> Agent<H> {
     }
 
     /// 可用与否有变化时向上报告：已登记、已取得适配器且它已上电时可用。
-    /// 变为不可用时配对窗口随之关闭；变为可用时按窗口此刻的状态设置适配器。
+    /// 变为不可用时配对窗口随之关闭；变为可用时设置适配器的名称，并按窗口此刻的状态设置适配器。
     fn tell(&mut self) {
         // 适配器的上电只在取得它之后才得知，重新开始时清除。
         let usable = self.powered;
@@ -234,6 +245,9 @@ impl<H: Host> Agent<H> {
         self.usable = usable;
         self.notices.push_back(Notice::Usable(usable));
         if usable {
+            if let Some(name) = self.name.clone() {
+                self.set("Alias", Variant::from(name));
+            }
             self.apply();
         } else {
             self.open = false;
