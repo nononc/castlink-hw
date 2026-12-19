@@ -1,23 +1,23 @@
 //! 监督：端点之上的编排。不含任何协议的名字。
 //!
 //! - [`Usher`]：把端点的去留转告给负责邀请对端的状态机。
-//! - [`Alternate`]：两个接收端之中，由先有对端的一方接收投屏。
+//! - [`Together`]：两个接收端同时接收投屏，其中一方决定计划，另一方观看同一路画面。
 //! - [`Supervisor`]：位于会话之上，自上电起决定何时投屏，并汇总转接盒此刻的状态。
 
 #![no_std]
 
 extern crate alloc;
 
-pub mod alternate;
 pub mod supervisor;
+pub mod together;
 pub mod usher;
 
 use box_model::endpoint::{SinkEnd, SourceEnd};
 use box_session::Assembled;
 use box_types::{Machine, Stack};
 
-pub use alternate::Alternate;
 pub use supervisor::{Policy, Supervisor};
+pub use together::Together;
 pub use usher::{Endpoint, Usher};
 
 /// 组装在一起的内容源、接收端与会话，其上是监督器。它的下方是两个端点下方边界的合并，

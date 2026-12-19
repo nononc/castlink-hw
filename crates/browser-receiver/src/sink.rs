@@ -17,7 +17,8 @@
 //!
 //! 观众发来的第一条消息（[`Inbound::Ready`]）给出它解码的途径与窗口的大小。此前没有观众时，向上层
 //! 报告一次能力（[`SinkNotice::Offer`]）：画面的大小取该观众的窗口，按比例缩小到设定的大小之内；
-//! 其后到来的观众沿用已定的大小，由页面缩放。会话下达计划与内容之后：
+//! 其后到来的观众沿用已定的大小，由页面缩放。计划中画面的大小不是报告的大小时（计划由另一个接收端
+//! 决定）同样由页面缩放。会话下达计划与内容之后：
 //!
 //! - 画面的配置到达时，向每个观众告知格式；以分片的 MP4 播放的观众另得到初始化段（见 [`crate::fmp4`]）。
 //! - 每个观众自一个关键帧起接收画面。观众到来时、它需要关键帧时，向上层请求一个关键帧。
@@ -27,6 +28,8 @@
 //!   待发送的数据减少之后，它自下一个关键帧起继续接收。
 //! - 声音逐段发给各个观众。接收端没有麦克风。
 //! - 观众的触控按画面内的比例交给上层；各个观众的触点合用一组编号。观众离开时，它尚未抬起的触点被取消。
+//! - 投屏期间会话下达新的计划时，画面没有变化的，配置与各个观众接收的进度均保留；有变化的，各个观众
+//!   待新的配置到达时重新被告知格式。某一路声音的格式有变化时，该路停止。
 //!
 //! 观众的页面每秒发来一条消息；超过 [`SILENCE`] 没有任何消息的观众被关闭。观众的探询（页面的 `ping`
 //! 与协议中的 Ping）只在它待发送的数据没有超过 [`MOST_UNSENT`]、且没有被告知结束时应答：探询由对端发起，
@@ -371,6 +374,24 @@ impl Browser {
                 rotary: false,
             },
         }
+    }
+
+    /// 按计划开始，或在投屏期间按新的计划继续。
+    ///
+    /// 计划中的画面没有变化时，内容源不再给出配置：已有的配置、时间线与各个观众接收的进度均保留，
+    /// 格式有变化的各路声音停止，待内容源按新的格式重新开始。画面有变化时，此前的内容一概作废。
+    fn start(&mut self, plan: Plan) {
+        match self.plan.take() {
+            Some(before) if before.video == plan.video => {
+                for lane in Lane::ALL {
+                    if before.audio.get(lane) != plan.audio.get(lane) {
+                        *self.sounding.get_mut(lane) = None;
+                    }
+                }
+            }
+            _ => self.forget(),
+        }
+        self.plan = Some(plan);
     }
 
     /// 本次投屏的内容作废：计划、配置、时间线与各路声音。
@@ -907,10 +928,7 @@ impl Machine for Browser {
                 }
             }
             Input::Below(Notice::Closed { conn }) => self.gone(now, conn),
-            Input::Above(SinkRequest::Start(plan)) => {
-                self.forget();
-                self.plan = Some(plan);
-            }
+            Input::Above(SinkRequest::Start(plan)) => self.start(plan),
             Input::Above(SinkRequest::Content(content)) => self.content(content),
             Input::Above(SinkRequest::Stop(_)) => self.stop(now),
             Input::Below(Notice::Connected { .. } | Notice::ConnectFailed { .. }) | Input::Tick => {

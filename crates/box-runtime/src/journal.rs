@@ -81,6 +81,7 @@ fn why(reason: EndReason, origin: Origin) -> String {
         (EndReason::NegotiationFailed, _) => "手机与车机可用的内容没有交集".to_string(),
         (EndReason::Requested, Origin::Session) => "按要求停止".to_string(),
         (EndReason::Requested, _) => format!("{who}要求停止"),
+        (EndReason::Superseded, _) => "车机接入，改按车机的要求重新开始".to_string(),
         (EndReason::PeerClosed, _) => format!("{who}断开了连接"),
         (EndReason::Timeout, _) => format!("{who}不再应答"),
         (EndReason::AuthenticationFailed, _) => format!("{who}未通过认证"),

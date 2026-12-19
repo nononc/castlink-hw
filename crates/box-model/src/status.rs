@@ -32,6 +32,8 @@ pub enum EndReason {
     AuthenticationFailed,
     /// 用户要求停止。此后不自动重连。
     Requested,
+    /// 另一个接收端取代了正在接收的一方：投屏随即按它的要求重新开始。
+    Superseded,
     /// 转接盒自身出错。
     Internal,
 }

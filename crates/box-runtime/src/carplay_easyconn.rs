@@ -76,7 +76,8 @@ pub fn seeking(
 /// 同 [`Inviting`]，朝车机的一侧之外另设浏览器接收端。内容源 `S` 是朝手机的一侧。
 pub type InvitingShared<S> = Assembled<S, Shared<Invited>>;
 
-/// 同 [`inviting`]，另设浏览器接收端（见 [`crate::browser`]）：车机与浏览器之中先有对端的一方接收投屏。
+/// 同 [`inviting`]，另设浏览器接收端（见 [`crate::browser`]）：投屏按车机的要求进行，浏览器观看同一路画面；
+/// 车机不在场时浏览器独自接收。
 /// 下方在朝车机的各处边界之后多出浏览器接收端的字节流。
 ///
 /// `source` 是朝手机的一侧：手机经网络自行接入时是 [`carplay::direct`] 给出的状态机，
@@ -98,7 +99,8 @@ where
 /// 同 [`Seeking`]，朝车机的一侧之外另设浏览器接收端。内容源 `S` 是朝手机的一侧。
 pub type SeekingShared<S> = Assembled<S, Shared<Sought>>;
 
-/// 同 [`seeking`]，另设浏览器接收端（见 [`crate::browser`]）：车机与浏览器之中先有对端的一方接收投屏。
+/// 同 [`seeking`]，另设浏览器接收端（见 [`crate::browser`]）：投屏按车机的要求进行，浏览器观看同一路画面；
+/// 车机不在场时浏览器独自接收。
 /// 下方在朝车机的各处边界之后多出浏览器接收端的字节流。`source` 同 [`inviting_shared`]。
 pub fn seeking_shared<S>(
     source: S,

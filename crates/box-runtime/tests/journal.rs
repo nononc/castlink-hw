@@ -110,6 +110,11 @@ fn why_the_last_projection_ended_is_told_in_words() {
         (EndReason::Requested, phone, "最近一次结束：手机要求停止"),
         (EndReason::Requested, car, "最近一次结束：车机要求停止"),
         (
+            EndReason::Superseded,
+            car,
+            "最近一次结束：车机接入，改按车机的要求重新开始",
+        ),
+        (
             EndReason::Requested,
             Origin::Session,
             "最近一次结束：按要求停止",

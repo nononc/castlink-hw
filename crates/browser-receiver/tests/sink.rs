@@ -74,6 +74,20 @@ fn plan() -> Plan {
     }
 }
 
+/// 同 [`plan`]，画面的大小不同。
+fn resized() -> Plan {
+    let mut plan = plan();
+    plan.video = Some(VideoPlan {
+        codec: Codec::H264,
+        size: Size {
+            width: 1904,
+            height: 672,
+        },
+        frame_rate: 30,
+    });
+    plan
+}
+
 fn close(conn: ConnId) -> Request {
     Request::Close { conn }
 }
@@ -229,6 +243,11 @@ impl Driven {
     /// 会话下达计划与画面的配置。
     fn start(&mut self) {
         self.command(SinkRequest::Start(plan()));
+        self.configure();
+    }
+
+    /// 会话下达画面的配置。
+    fn configure(&mut self) {
         self.content(Content::VideoConfig(VideoConfig {
             codec: Codec::H264,
             parameter_sets: Bytes::from_static(SETS),
@@ -892,6 +911,102 @@ fn a_new_configuration_is_told_to_every_viewer_and_restarts_them_at_a_keyframe()
     assert_eq!(driven.reported(), [keyframe_needed()]);
     driven.frame(true);
     assert_eq!(watcher.media(&mut driven).len(), 1);
+}
+
+#[test]
+fn a_new_plan_with_the_same_picture_leaves_the_viewers_where_they_are() {
+    for decoder in ["webcodecs", "mse"] {
+        let (mut driven, mut watcher) = showing(decoder);
+        driven.frame(true);
+        watcher.media(&mut driven);
+        driven.reported();
+
+        // 只有声音与输入有变化：不再告知格式，也不请求关键帧，其后的一帧按此前的进度送达。
+        let mut changed = plan();
+        changed.audio.guidance = None;
+        changed.inputs.touch = false;
+        driven.command(SinkRequest::Start(changed));
+        assert_eq!(watcher.messages(&mut driven), [], "{decoder}");
+        driven.frame(false);
+        assert_eq!(watcher.media(&mut driven).len(), 1, "{decoder}");
+        assert_eq!(driven.reported(), [], "{decoder}");
+
+        // 此后到来的观众得到的仍是此前的配置。
+        let mut late = Watcher::join(&mut driven, decoder, None);
+        let told = late.messages(&mut driven);
+        let format: Value = match &told[0] {
+            Message::Text(text) => serde_json::from_str(text).expect("是 JSON"),
+            other => panic!("不是文本：{other:?}"),
+        };
+        assert_eq!(format["type"], "format", "{decoder}");
+    }
+}
+
+#[test]
+fn a_new_plan_with_another_picture_makes_the_viewers_wait_for_its_configuration() {
+    let (mut driven, mut watcher) = showing("webcodecs");
+    driven.frame(true);
+    watcher.media(&mut driven);
+    driven.reported();
+
+    driven.command(SinkRequest::Start(resized()));
+
+    // 新的配置到达之前，画面不发给观众，也不为它请求关键帧。
+    driven.frame(true);
+    assert_eq!(watcher.messages(&mut driven), []);
+    assert_eq!(driven.reported(), []);
+    // 新的配置到达：告知新的格式，画面的大小是新的计划中的大小；自下一个关键帧起接收。
+    driven.configure();
+    let told = watcher.texts(&mut driven);
+    assert_eq!(told.len(), 1);
+    assert_eq!(told[0]["type"], "format");
+    assert_eq!(
+        (&told[0]["width"], &told[0]["height"]),
+        (&json!(1904), &json!(672))
+    );
+    driven.frame(true);
+    assert_eq!(watcher.media(&mut driven).len(), 1);
+}
+
+#[test]
+fn a_new_plan_stops_the_lanes_whose_format_changed_and_no_others() {
+    let (mut driven, mut watcher) = showing("webcodecs");
+    let stereo = Format {
+        sample_rate: 48_000,
+        channels: 2,
+    };
+    let piece = |lane| {
+        Content::Audio(AudioFrame {
+            lane,
+            data: Bytes::from_static(&[1, 2, 3, 4]),
+            received: Instant::ORIGIN,
+        })
+    };
+    for lane in [Lane::Media, Lane::Guidance] {
+        driven.content(Content::AudioStart {
+            lane,
+            format: stereo,
+        });
+    }
+
+    // 播报一路的格式有变化：该路停止，媒体一路继续。
+    let mut changed = plan();
+    changed.audio.guidance = Some(Format {
+        sample_rate: 44_100,
+        channels: 2,
+    });
+    driven.command(SinkRequest::Start(changed));
+    driven.content(piece(Lane::Guidance));
+    assert_eq!(watcher.messages(&mut driven), []);
+    driven.content(piece(Lane::Media));
+    assert_eq!(watcher.media(&mut driven).len(), 1);
+
+    // 画面有变化的计划使各路一概停止。
+    let mut resized = plan();
+    resized.video = None;
+    driven.command(SinkRequest::Start(resized));
+    driven.content(piece(Lane::Media));
+    assert_eq!(watcher.messages(&mut driven), []);
 }
 
 #[test]
@@ -1693,12 +1808,12 @@ fn a_new_plan_starts_the_timeline_and_the_formats_afresh() {
     watcher.media(&mut driven);
     driven.reported();
 
-    // 新的计划：先前的配置作废，配置到达之前的画面不发。
-    driven.command(SinkRequest::Start(plan()));
+    // 画面有变化的新计划：先前的配置作废，配置到达之前的画面不发。
+    driven.command(SinkRequest::Start(resized()));
     driven.frame(true);
     assert_eq!(watcher.messages(&mut driven), []);
 
-    driven.start();
+    driven.configure();
     driven.frame(true);
     let messages = watcher.messages(&mut driven);
     assert_eq!(messages.len(), 3, "格式、初始化段、片段");
@@ -1743,7 +1858,9 @@ fn a_new_plan_forgets_what_the_viewers_and_the_lanes_were_told() {
     assert_eq!(driven.reported().len(), 3, "进展与两次请求");
     watcher.messages(&mut driven);
 
-    driven.start();
+    // 画面有变化的新计划及其配置。
+    driven.command(SinkRequest::Start(resized()));
+    driven.configure();
 
     assert_eq!(watcher.messages(&mut driven).len(), 2, "格式与初始化段");
     // 声音须重新开始。
@@ -1766,8 +1883,8 @@ fn a_new_plan_whose_sets_cannot_be_muxed_leaves_segment_viewers_untold() {
     driven.frame(true);
     watcher.messages(&mut driven);
 
-    // 新的计划之下只有序列参数集：无从告知格式，画面不发给它。
-    driven.command(SinkRequest::Start(plan()));
+    // 画面有变化的新计划之下只有序列参数集：无从告知格式，画面不发给它。
+    driven.command(SinkRequest::Start(resized()));
     driven.content(Content::VideoConfig(VideoConfig {
         codec: Codec::H264,
         parameter_sets: Bytes::from_static(&SETS[..28]),

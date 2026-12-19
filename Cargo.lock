@@ -201,6 +201,7 @@ dependencies = [
  "box-session",
  "box-sim",
  "box-types",
+ "bytes",
 ]
 
 [[package]]
