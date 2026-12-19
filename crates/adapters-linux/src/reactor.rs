@@ -56,7 +56,8 @@ impl Outlet {
     }
 
     /// 把 `socket` 登记到等待中：它可读或可写时，反应器的等待结束。套接字须不阻塞；
-    /// 它被关闭时登记随之失效。同一个套接字只登记一次。
+    /// 指向它的描述符全部关闭时登记随之失效，其中包括交来该套接字的进程所持有的描述符。
+    /// 同一个套接字只登记一次。
     pub fn watch(&self, socket: BorrowedFd<'_>) -> io::Result<()> {
         let raw = socket.as_raw_fd();
         let interests = Interest::READABLE | Interest::WRITABLE;

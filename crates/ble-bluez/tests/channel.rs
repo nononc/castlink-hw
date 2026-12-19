@@ -1,5 +1,6 @@
 //! 配件通道的端口的场景。总线与 `bluetoothd` 由用例扮演，时刻由用例拨动；交来的连接是一对相连的套接字的一端，
-//! 另一端由用例扮演手机。两端在同一个线程中交替进行，没有等待。
+//! 另一端由用例扮演手机。`bluetoothd` 交出连接之后仍持有该套接字，用例同样保留它。
+//! 两端在同一个线程中交替进行，没有等待。
 
 mod support;
 
@@ -87,6 +88,8 @@ struct Scene {
     world: Rc<RefCell<World>>,
     /// 端口已交出而用例尚未核对的一项报告。
     held: Option<Notice>,
+    /// `bluetoothd` 交出的各条连接的套接字：交出之后它仍持有，端口关闭自身的描述符时连接依然存在。
+    kept: Vec<UnixStream>,
 }
 
 impl Scene {
@@ -105,6 +108,7 @@ impl Scene {
             channel,
             world,
             held: None,
+            kept: Vec::new(),
         }
     }
 
@@ -224,7 +228,7 @@ impl Scene {
         let properties: HashMap<String, OwnedVariant> = HashMap::new();
         let body = (device, Fd::from(given.as_fd()), properties);
         self.bus(|bus| bus.calls(path, PROFILE, "NewConnection", &body));
-        drop(given);
+        self.kept.push(given);
         (phone, self.receives_after_poll())
     }
 
@@ -256,6 +260,12 @@ fn accepted(conn: u32) -> Notice {
 
 fn closed(conn: u32) -> Notice {
     Notice::Closed { conn: ConnId(conn) }
+}
+
+/// 连接在手机一端已在两个方向上结束：读取到达末尾，写入出错。
+fn ended(phone: &mut UnixStream) -> bool {
+    let finished = matches!(phone.read(&mut [0; 1]), Ok(0));
+    finished && phone.write_all(b"x").is_err()
 }
 
 /// 登记的调用的内容：对象、服务、各项设定。
@@ -385,7 +395,8 @@ fn a_connection_the_machine_closes_is_closed_without_a_report() {
     scene.request(Request::Close { conn: ConnId(1) });
 
     assert_eq!(reports(&mut scene), []);
-    assert_eq!(phone.read(&mut [0; 1]).expect("连接已关闭"), 0);
+    // `bluetoothd` 仍持有该套接字：端口在两个方向上结束该连接，手机才得知。
+    assert!(ended(&mut phone));
     // 不存在的连接上的要求不处理。
     scene.request(Request::Close { conn: ConnId(9) });
     assert_eq!(reports(&mut scene), []);
@@ -394,8 +405,8 @@ fn a_connection_the_machine_closes_is_closed_without_a_report() {
 #[test]
 fn a_disconnection_bluetoothd_asks_for_closes_that_device_s_connections() {
     let mut scene = Scene::serving(false);
-    let (_phone, _) = scene.hands(SERVED, IPHONE);
-    let (_other, _) = scene.hands(SERVED, "/org/bluez/hci0/dev_BB");
+    let (mut phone, _) = scene.hands(SERVED, IPHONE);
+    let (mut other, _) = scene.hands(SERVED, "/org/bluez/hci0/dev_BB");
     reports(&mut scene);
 
     let device = ObjectPath::try_from(IPHONE).expect("路径合乎格式");
@@ -405,6 +416,10 @@ fn a_disconnection_bluetoothd_asks_for_closes_that_device_s_connections() {
     assert_eq!(answer.message_type(), Type::MethodReturn);
     assert_eq!(reports(&mut scene), [closed(1)]);
     assert_eq!(scene.channel.links(), 1);
+    assert!(ended(&mut phone));
+    // 另一台设备的连接仍可往来。
+    other.write_all(b"still here").expect("可以写入");
+    assert_eq!(reports(&mut scene).len(), 1);
 }
 
 #[test]
@@ -485,7 +500,7 @@ fn with_more_connections_than_are_kept_the_earliest_is_closed() {
 
     assert_eq!(reports(&mut scene), [closed(1), accepted(3)]);
     assert_eq!(scene.channel.links(), MOST_LINKS);
-    assert_eq!(phones[0].read(&mut [0; 1]).expect("连接已关闭"), 0);
+    assert!(ended(&mut phones[0]));
     assert_eq!(MOST_LINKS, 2);
 }
 

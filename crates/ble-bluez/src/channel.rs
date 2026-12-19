@@ -11,12 +11,14 @@
 //! - 任何差错（无法连接总线、总线关闭连接、调用没有应答或被拒绝、`bluetoothd` 退出或撤销登记）之后，
 //!   放弃与总线的连接，经过 [`REST`] 重新登记。已交来的连接不经总线，不受影响。
 //! - 同时保留的连接至多 [`MOST_LINKS`] 条：超出时关闭其中最早的一条。
+//! - 不再保留一条连接时，先结束该连接的两个方向，再关闭描述符：`bluetoothd` 交来连接之后仍持有该套接字，
+//!   只关闭本进程的描述符时连接依然存在，手机不知道它已结束，`bluetoothd` 也仍把该设备视为已连接。
 //!
 //! 本模块不读取时钟、不等待套接字：时刻、与总线的连接、对交来的套接字的等待均由环境（[`Host`]）给出。
 
 use std::collections::{HashMap, VecDeque};
 use std::io::{self, ErrorKind, Read, Write};
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Shutdown, SocketAddr};
 use std::num::NonZeroU32;
 use std::os::fd::OwnedFd;
 use std::time::Duration;
@@ -137,6 +139,13 @@ struct Link {
     socket: UnixStream,
     /// 已向状态机取得而尚未写入套接字的字节。
     unsent: Vec<u8>,
+}
+
+impl Drop for Link {
+    /// 结束该连接的两个方向。描述符随后关闭；`bluetoothd` 持有的描述符由它在得知连接结束之后关闭。
+    fn drop(&mut self) {
+        let _ = self.socket.shutdown(Shutdown::Both);
+    }
 }
 
 /// 配件通道的端口。
