@@ -95,6 +95,8 @@ pub struct Audio {
     pub microphone: Option<u16>,
     /// 手机明确声明不再在该路上请求麦克风的声音。
     pub withdraws_microphone: bool,
+    /// 手机指定的每包的采样帧数；未填写，或不是正整数时没有。
+    pub frames_per_packet: Option<u32>,
 }
 
 impl Audio {
@@ -198,7 +200,16 @@ fn stream(fields: &Value) -> Option<Stream> {
         format,
         microphone: port(fields.get("dataPort")).filter(|port| asks && *port != 0),
         withdraws_microphone: !wants_input,
+        frames_per_packet: frames_per_packet(fields),
     }))
+}
+
+/// 手机为一路声音指定的每包的采样帧数：两种写法中先取 `spf`，没有时取 `framesPerPacket`。
+fn frames_per_packet(fields: &Value) -> Option<u32> {
+    let stated = fields.get("spf").or_else(|| fields.get("framesPerPacket"));
+    u32::try_from(stated?.bits64()?)
+        .ok()
+        .filter(|frames| *frames != 0)
 }
 
 /// 本次会话启用的功能：分区显示；画面为 H.265 时在前面增加一项，手机据此按 H.265 输出画面；

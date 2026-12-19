@@ -3978,6 +3978,91 @@ fn the_microphone_is_given_up_when_the_phone_stops_asking_or_changes_the_format(
     assert_eq!(driven.reported(), []);
 }
 
+/// 手机请求麦克风的声音，并以名为 `key` 的一项指定每包的采样帧数。
+fn microphone_asked_in_packets(bit: u64, connection: u64, key: &str, frames: i64) -> Value {
+    let stream = Value::dict([
+        ("type", Value::integer(100)),
+        ("audioType", Value::string("telephony")),
+        ("audioFormat", Value::uint64(bit)),
+        ("streamConnectionID", Value::uint64(connection)),
+        ("dataPort", Value::integer(PHONE_VOICE)),
+        ("input", Value::Bool(true)),
+        (key, Value::integer(frames)),
+    ]);
+    Value::dict([("streams", Value::Array(vec![stream]))])
+}
+
+#[test]
+fn where_the_phone_names_the_frames_in_a_packet_the_uncompressed_voice_goes_in_packets_of_that_size(
+) {
+    let packet = |timestamp, payload: &[u8]| audio::Packet {
+        timestamp,
+        payload: payload.to_vec(),
+    };
+    // 手机以两种写法之一指定每包 4 个采样帧：16 千赫、单声道、16 位，每包 8 字节。
+    for key in ["spf", "framesPerPacket"] {
+        let (mut driven, mut phone) = sounding();
+        let asked = microphone_asked_in_packets(SPEECH_BIT, 9, key, 4);
+        phone.ask_about(&mut driven, "SETUP", "rtsp://box/1", &asked);
+        let mut listener = phone.listener(9);
+        let mut heard = |driven: &mut Driven| -> Vec<audio::Packet> {
+            let packets = spoken(driven, PHONE_VOICE);
+            let opened = packets.iter().map(|packet| listener.open(packet));
+            opened.map(|packet| packet.expect("可以打开")).collect()
+        };
+
+        // 车机的各段长短不一。不足一包时不发送。
+        driven.command(voice(&[1, 2, 3, 4, 5, 6]));
+        assert_eq!(heard(&mut driven), [], "{key}");
+        // 每满一包发送一次，各包转换为线上的字节序，时间戳按每包的采样帧数递增；余下的留待下一段。
+        driven.command(voice(&[
+            7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20,
+        ]));
+        assert_eq!(
+            heard(&mut driven),
+            [
+                packet(0, &[2, 1, 4, 3, 6, 5, 8, 7]),
+                packet(4, &[10, 9, 12, 11, 14, 13, 16, 15]),
+            ],
+            "{key}"
+        );
+        driven.command(voice(&[21, 22, 23, 24]));
+        assert_eq!(
+            heard(&mut driven),
+            [packet(8, &[18, 17, 20, 19, 22, 21, 24, 23])],
+            "{key}"
+        );
+        // 不是整数个采样帧的一段不采用，留待下一段的采样不受影响。
+        driven.command(voice(&[25]));
+        driven.command(voice(&[25, 26, 27, 28, 29, 30, 31, 32]));
+        assert_eq!(
+            heard(&mut driven),
+            [packet(12, &[26, 25, 28, 27, 30, 29, 32, 31])],
+            "{key}"
+        );
+    }
+
+    // 指定的帧数为零、或使一包超出上限：按没有指定处理，一段声音封装为一包。
+    for frames in [0, 40_000] {
+        let (mut driven, mut phone) = sounding();
+        let asked = microphone_asked_in_packets(SPEECH_BIT, 9, "spf", frames);
+        phone.ask_about(&mut driven, "SETUP", "rtsp://box/1", &asked);
+        driven.command(voice(&[1, 2]));
+        let packets = spoken(&mut driven, PHONE_VOICE);
+        let heard = phone.listener(9).open(&packets[0]).expect("可以打开");
+        assert_eq!(heard, packet(0, &[2, 1]), "{frames}");
+    }
+
+    // 手机指定的格式是 Opus 时该项不起作用：仍然每满 20 毫秒编码为一包。
+    let (mut driven, mut phone) = sounding();
+    let asked = microphone_asked_in_packets(OPUS[0].0, 9, "spf", 4);
+    phone.ask_about(&mut driven, "SETUP", "rtsp://box/1", &asked);
+    driven.command(voice(&[0; 320]));
+    assert_eq!(driven.datagrams().len(), 0);
+    driven.command(voice(&[0; 320]));
+    assert_eq!(driven.datagrams().len(), 1);
+}
+
 #[test]
 fn a_newer_call_closes_the_microphone_of_the_older_one() {
     let (mut driven, mut older) = Driven::started(knowing(&[owner()]), sounding_plan());
@@ -5024,6 +5109,206 @@ fn whatever_the_phone_does_the_machine_stays_within_its_rules() {
             }
         }
     }
+}
+
+/// 随机用例中手机为一路声音指定的格式：未压缩的三种，Opus 的三种，转接盒不解码的一种，以及无法识别的两种。
+const SOUND_BITS: [u64; 9] = [
+    STEREO_BIT,
+    WIDE_BIT,
+    SPEECH_BIT,
+    0x1000_0000,
+    0x2000_0000,
+    0x4000_0000,
+    0x40_0000,
+    0,
+    STEREO_BIT | SPEECH_BIT,
+];
+
+#[test]
+fn whatever_a_phone_does_with_its_sound_streams_what_is_told_and_what_can_be_looked_at_agree() {
+    // 各个种子合计：向上层交付的声音的段数，其中经过解码的段数，发送给手机的麦克风声音的包数，
+    // 以及请求未获接受的次数。各项均不为零时，用例确实到达了这些情形。
+    let mut reached = [0_usize; 4];
+    let coded: Vec<Vec<Vec<u8>>> = OPUS.iter().map(|(_, rate)| in_opus(*rate, 3)).collect();
+    let (mine, _) = sound_ports(Kind::Main);
+    for seed in 0..40 {
+        let mut rng = Rng::new(0x50_0000 + seed);
+        let (mut driven, mut phone) = sounding();
+        // 上层已知的状态：正在出声的各路，以及手机是否正在使用麦克风。
+        let mut sounding: Vec<Lane> = Vec::new();
+        let mut listening = false;
+        // 手机一侧各种流的发送端，按最近一次请求所用的编号。
+        let mut speakers: [Option<Speaker>; 3] = [None, None, None];
+        for step in 0..400 {
+            let kind = Kind::ALL[rng.below(3) as usize];
+            let slot = Kind::ALL.iter().position(|known| *known == kind);
+            let slot = slot.expect("是三种流之一");
+            match rng.below(12) {
+                0..=3 => {
+                    let purposes = [
+                        "media",
+                        "alert",
+                        "telephony",
+                        "speechRecognition",
+                        "default",
+                        "compatibility",
+                    ];
+                    let purpose = purposes[rng.below(6) as usize];
+                    let bit = SOUND_BITS[rng.below(9) as usize];
+                    let connection = 1 + rng.below(4);
+                    let mut fields = vec![
+                        ("type", Value::integer(kind.number())),
+                        ("audioType", Value::string(purpose)),
+                        ("audioFormat", Value::uint64(bit)),
+                        ("streamConnectionID", Value::uint64(connection)),
+                    ];
+                    if rng.below(2) == 0 {
+                        fields.push(("dataPort", Value::integer(PHONE_VOICE)));
+                    }
+                    match rng.below(4) {
+                        0 => fields.push(("input", Value::Bool(true))),
+                        1 => fields.push(("input", Value::Bool(false))),
+                        _ => {}
+                    }
+                    let frames = [0, 4, 320, 40_000][rng.below(4) as usize];
+                    match rng.below(4) {
+                        0 => fields.push(("spf", Value::integer(frames))),
+                        1 => fields.push(("framesPerPacket", Value::integer(frames))),
+                        _ => {}
+                    }
+                    let stream = fields
+                        .into_iter()
+                        .map(|(key, value)| (key.to_string(), value));
+                    let stream = Value::Dict(stream.collect());
+                    let asked = Value::dict([("streams", Value::Array(vec![stream]))]);
+                    phone.ask_about(&mut driven, "SETUP", "rtsp://box/1", &asked);
+                    speakers[slot] = Some(phone.speaker(kind, connection));
+                }
+                4 => {
+                    let kinds: [&[i64]; 4] = [&[100], &[101], &[102], &[100, 101, 102]];
+                    phone.tear_down(&mut driven, Some(kinds[rng.below(4) as usize]));
+                }
+                5..=8 => {
+                    let rate = rng.below(3) as usize;
+                    let (whole, odd) = (1 + rng.below(8) as usize, 1 + rng.below(60) as usize);
+                    let payload = match rng.below(5) {
+                        0 => coded[rate][rng.below(3) as usize].clone(),
+                        1 => rng.bytes(4 * whole),
+                        2 => rng.bytes(odd),
+                        3 => vec![0x48],
+                        _ => vec![0x4b, 0x00],
+                    };
+                    match &mut speakers[slot] {
+                        Some(speaker) => speaker.play(&mut driven, &payload, 320),
+                        // 该种流尚未请求过：数据报无从通过验证。
+                        None => {
+                            let (port, _) = sound_ports(kind);
+                            driven.datagram(port, SocketAddr::new(PHONE, 60_000), &payload);
+                        }
+                    }
+                }
+                9 | 10 => {
+                    let lengths = [0, 1, 2, 3, 8, 320, 640, 641, 1000];
+                    let length = lengths[rng.below(9) as usize];
+                    driven.command(voice(&rng.bytes(length)));
+                }
+                _ => {
+                    phone.feedback(&mut driven);
+                }
+            }
+            let at = format!("种子 {seed} 第 {step} 步");
+
+            // 向上层报告的内容前后一致：一路声音先开始、后有声音、再停止；麦克风的开始与停止使用交替出现，
+            // 索取的格式是计划中麦克风的格式。
+            let mut heard = Vec::new();
+            for notice in driven.reported() {
+                let SourceNotice::Content(content) = notice else {
+                    panic!("{at}：不应当报告该项：{notice:?}");
+                };
+                match content {
+                    Content::AudioStart { lane, .. } => {
+                        assert!(!sounding.contains(&lane), "{at}：{lane:?} 已在出声");
+                        sounding.push(lane);
+                    }
+                    Content::Audio(frame) => {
+                        assert!(sounding.contains(&frame.lane), "{at}：{:?}", frame.lane);
+                        heard.push(frame.lane);
+                    }
+                    Content::AudioStop { lane } => {
+                        assert!(sounding.contains(&lane), "{at}：{lane:?} 没有在出声");
+                        sounding.retain(|known| *known != lane);
+                    }
+                    Content::MicrophoneOpen { format } => {
+                        assert!(!listening, "{at}：麦克风已在使用");
+                        assert!(sounding_plan().microphone.contains(&format), "{at}");
+                        listening = true;
+                    }
+                    Content::MicrophoneClose => {
+                        assert!(listening, "{at}：麦克风没有在使用");
+                        listening = false;
+                    }
+                    other => panic!("{at}：不应当报告该项：{other:?}"),
+                }
+            }
+            // 麦克风的声音只在上层已知手机正在使用麦克风时发送，只发往手机的地址。
+            let mut spoken = 0;
+            for request in driven.datagrams() {
+                let datagram::Request::Send { port, to, .. } = request else {
+                    panic!("{at}：不应当提出该要求：{request:?}");
+                };
+                assert_eq!(to.ip(), PHONE, "{at}");
+                if port == mine {
+                    assert!(listening, "{at}：麦克风没有在使用，却发送了它的声音");
+                    spoken += 1;
+                }
+            }
+            reached[2] += spoken;
+
+            // 供运行环境查看的各路声音与上述内容一致。
+            let shown: Vec<Opened> = driven.receiver.inner().sounds().collect();
+            for (index, sound) in shown.iter().enumerate() {
+                let same = |other: &Opened| other.kind == sound.kind;
+                assert_eq!(
+                    shown.iter().position(same),
+                    Some(index),
+                    "{at}：同种流有两路"
+                );
+                let passed_on = sound.arrived && sound.forward.is_some();
+                assert!(!sound.delivered || passed_on, "{at}：{sound:?}");
+                assert_eq!(
+                    sound.delivered && sounding.contains(&sound.lane),
+                    sound.delivered,
+                    "{at}：{sound:?}"
+                );
+                let asked = matches!(sound.microphone, Microphone::Asked(_));
+                assert!(!sound.returned || asked, "{at}：{sound:?}");
+            }
+            for lane in &sounding {
+                let delivering = |sound: &&Opened| sound.delivered && sound.lane == *lane;
+                assert_eq!(shown.iter().filter(delivering).count(), 1, "{at}：{lane:?}");
+            }
+            let asking = |sound: &&Opened| matches!(sound.microphone, Microphone::Asked(_));
+            assert_eq!(
+                shown.iter().filter(asking).count(),
+                usize::from(listening),
+                "{at}"
+            );
+            // 本步发送过麦克风的声音时，请求它的一路记有已开始送回。
+            let returned = shown.iter().any(|sound| sound.returned);
+            assert!(spoken == 0 || returned, "{at}：发送了 {spoken} 包");
+
+            let opus = |lane: Lane| {
+                let delivering = |sound: &&Opened| sound.delivered && sound.lane == lane;
+                let by = shown.iter().find(delivering);
+                by.is_some_and(|sound| sound.wire.codec == audio::Codec::Opus)
+            };
+            reached[0] += heard.len();
+            reached[1] += heard.iter().filter(|lane| opus(**lane)).count();
+            let unusable = |sound: &&Opened| sound.microphone == Microphone::Unusable;
+            reached[3] += shown.iter().filter(unusable).count();
+        }
+    }
+    assert!(reached.iter().all(|count| *count > 0), "{reached:?}");
 }
 
 #[global_allocator]

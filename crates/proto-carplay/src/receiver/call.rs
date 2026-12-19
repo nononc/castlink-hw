@@ -120,8 +120,34 @@ pub(super) struct Uplink {
     pub(super) sender: audio::Sender,
     /// 手机指定的格式是 Opus 时：编码的一侧。
     pub(super) coding: Option<Coding>,
+    /// 手机指定的格式未经压缩、且指定了每包的采样帧数时：分包的一侧。
+    pub(super) packing: Option<Packing>,
     /// 已有麦克风的声音发送给手机。
     pub(super) sent: bool,
+}
+
+/// 把未压缩的麦克风声音按手机指定的每包采样帧数分包：上层交来的声音长短不一，每满一包发送一次。
+pub(super) struct Packing {
+    /// 一包的采样帧数。
+    frames: u32,
+    /// 一包的字节数。
+    each: usize,
+    /// 尚不足一包的采样。
+    pub(super) pending: Vec<u8>,
+}
+
+impl Packing {
+    /// 把 `format` 的声音分为每包 `frames` 个采样帧。一包超出 [`audio::MOST_PAYLOAD`] 时没有。
+    pub(super) fn new(format: Format, frames: u32) -> Option<Packing> {
+        let frame = 2 * usize::from(format.channels);
+        let each = usize::try_from(frames).ok()?.checked_mul(frame)?;
+        let fits = (1..=audio::MOST_PAYLOAD).contains(&each);
+        fits.then(|| Packing {
+            frames,
+            each,
+            pending: Vec::with_capacity(each),
+        })
+    }
 }
 
 /// 把麦克风的声音编码为 Opus：上层交来的声音长短不一，每满一包编码一次。
@@ -262,12 +288,15 @@ impl Call {
         if let Some((port, (format, coding))) = spoken {
             let mut to = self.phone;
             to.set_port(port);
+            // 每包的采样帧数只用于未压缩的声音：Opus 固定为每包 20 毫秒。
+            let stated = asked.frames_per_packet.filter(|_| coding.is_none());
             self.uplink = Some(Uplink {
                 kind: asked.kind,
                 to,
                 format,
                 sender: audio::Sender::microphone(self.shared.as_bytes(), connection),
                 coding,
+                packing: stated.and_then(|frames| Packing::new(format, frames)),
                 sent: false,
             });
         }
@@ -330,8 +359,8 @@ impl Call {
     /// 车机麦克风的一段声音（低字节在前）：封装为发送给手机的包，逐包交给 `send`。没有任何一路在请求，
     /// 或数据不是整数个采样帧时，不封装。
     ///
-    /// 手机指定的格式未经压缩时，一段声音封装为一包。手机指定的格式是 Opus 时，每满一包的采样编码为一包，
-    /// 余下的留待下一段到达。
+    /// 手机指定的格式未经压缩时，一段声音封装为一包；手机指定了每包的采样帧数时，每满一包封装一次，
+    /// 余下的留待下一段到达。手机指定的格式是 Opus 时，每满一包的采样编码为一包，余下的同样留待下一段。
     pub(super) fn speak(&mut self, voice: &[u8], mut send: impl FnMut(datagram::Request)) {
         let Some(uplink) = self.uplink.as_mut() else {
             return;
@@ -345,6 +374,7 @@ impl Call {
             format,
             sender,
             coding,
+            packing,
             sent,
             ..
         } = uplink;
@@ -356,10 +386,27 @@ impl Call {
             }
         };
         let Some(coding) = coding else {
-            let mut samples = voice.to_vec();
-            audio::swap_byte_order(&mut samples, format.channels);
-            let frames = u32::try_from(samples.len() / whole).unwrap_or(0);
-            return sealed(&samples, frames);
+            let Some(packing) = packing else {
+                let mut samples = voice.to_vec();
+                audio::swap_byte_order(&mut samples, format.channels);
+                let frames = u32::try_from(samples.len() / whole).unwrap_or(0);
+                return sealed(&samples, frames);
+            };
+            let Packing {
+                frames,
+                each,
+                pending,
+            } = packing;
+            pending.extend_from_slice(voice);
+            let mut packets = pending.chunks_exact_mut(*each);
+            for samples in &mut packets {
+                audio::swap_byte_order(samples, format.channels);
+                sealed(samples, *frames);
+            }
+            let kept = packets.into_remainder().len();
+            let packed = pending.len() - kept;
+            pending.drain(..packed);
+            return;
         };
         let Coding {
             encoder,
@@ -485,7 +532,8 @@ impl Call {
     }
 
     /// 一路声音有解码器，当且仅当手机指定的格式是 Opus 且该路向上层交付；麦克风有编码的一侧，当且仅当
-    /// 手机在其上请求麦克风的一路指定的格式是 Opus，此时留待下一段的采样不足一包。
+    /// 手机在其上请求麦克风的一路指定的格式是 Opus，此时留待下一段的采样不足一包。麦克风有分包的一侧时
+    /// 没有编码的一侧，留待下一段的采样同样不足一包。
     pub(super) fn coding_agrees(&self) -> bool {
         let opus = |sound: &Sound| sound.wire.codec == audio::Codec::Opus;
         let decoded =
@@ -494,7 +542,11 @@ impl Call {
             let asked = self.sounds.iter().find(|sound| sound.kind == uplink.kind);
             let coding = uplink.coding.as_ref();
             let short = |coding: &Coding| coding.pending.len() < coding.encoder.frame_bytes();
-            asked.is_none_or(|sound| opus(sound) == coding.is_some()) && coding.is_none_or(short)
+            let packed =
+                |packing: &Packing| coding.is_none() && packing.pending.len() < packing.each;
+            asked.is_none_or(|sound| opus(sound) == coding.is_some())
+                && coding.is_none_or(short)
+                && uplink.packing.as_ref().is_none_or(packed)
         };
         self.sounds.iter().all(decoded) && self.uplink.as_ref().is_none_or(coded)
     }

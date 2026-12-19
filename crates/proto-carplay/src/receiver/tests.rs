@@ -399,6 +399,7 @@ fn a_microphone_that_does_not_match_what_was_told_or_has_no_stream_does_not_pass
         format: speech,
         sender: audio::Sender::microphone(b"shared", 1),
         coding: None,
+        packing: None,
         sent: false,
     };
 
@@ -494,6 +495,7 @@ fn a_decoder_or_an_encoder_that_does_not_match_the_format_the_phone_named_does_n
             format: speech,
             sender: audio::Sender::microphone(b"shared", 1),
             coding,
+            packing: None,
             sent: false,
         });
     };
@@ -515,11 +517,27 @@ fn a_decoder_or_an_encoder_that_does_not_match_the_format_the_phone_named_does_n
         coding.pending.resize(638, 0);
         asking(receiver, compressed(true, true), Some(coding));
     });
+    // 一包没有采样帧、或超出一包载荷的上限时不分包。
+    assert!(call::Packing::new(speech, 0).is_none());
+    assert!(call::Packing::new(speech, 32_000).is_some());
+    assert!(call::Packing::new(speech, 32_001).is_none());
+    // 未压缩的麦克风声音按每包 4 个采样帧分包，`kept` 是留待下一段的字节数。
+    let packing = |kept: usize| {
+        let mut packing = call::Packing::new(speech, 4).expect("一包没有超出上限");
+        packing.pending.resize(kept, 0);
+        packing
+    };
+    let packed = broken(projecting(), |receiver| {
+        asking(receiver, main_sound(false), None);
+        let uplink = call_of(receiver).uplink.as_mut().expect("有麦克风的去向");
+        uplink.packing = Some(packing(6));
+    });
     assert_eq!(decoding, Ok(()));
     assert_eq!(not_passed_on, Ok(()));
     assert_eq!(coded, Ok(()));
     assert_eq!(plain, Ok(()));
     assert_eq!(short, Ok(()));
+    assert_eq!(packed, Ok(()));
 
     let no_decoder = broken(projecting(), |receiver| {
         call_of(receiver).sounds.push(compressed(true, false));
@@ -546,6 +564,17 @@ fn a_decoder_or_an_encoder_that_does_not_match_the_format_the_phone_named_does_n
         coding.pending.resize(640, 0);
         asking(receiver, compressed(true, true), Some(coding));
     });
+    // 分包的一侧与编码的一侧并存；分包的一侧留有一整包。
+    let packed_and_coded = broken(projecting(), |receiver| {
+        asking(receiver, compressed(true, true), Some(coding()));
+        let uplink = call_of(receiver).uplink.as_mut().expect("有麦克风的去向");
+        uplink.packing = Some(packing(0));
+    });
+    let whole_packet_unsent = broken(projecting(), |receiver| {
+        asking(receiver, main_sound(false), None);
+        let uplink = call_of(receiver).uplink.as_mut().expect("有麦克风的去向");
+        uplink.packing = Some(packing(8));
+    });
     let refused = [
         no_decoder,
         idle_decoder,
@@ -553,6 +582,8 @@ fn a_decoder_or_an_encoder_that_does_not_match_the_format_the_phone_named_does_n
         not_coded,
         coded_for_plain,
         whole_packet_kept,
+        packed_and_coded,
+        whole_packet_unsent,
     ];
     for refused in refused {
         assert_eq!(refused, unmatched);

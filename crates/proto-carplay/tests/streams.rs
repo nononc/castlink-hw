@@ -142,6 +142,7 @@ fn a_setup_with_streams_lists_the_screen_and_the_sounds_in_the_phone_s_order() {
                 }),
                 microphone: None,
                 withdraws_microphone: false,
+                frames_per_packet: None,
             }),
             Stream::Screen {
                 connection: 0x8000_0000_0000_0001
@@ -153,9 +154,42 @@ fn a_setup_with_streams_lists_the_screen_and_the_sounds_in_the_phone_s_order() {
                 format: None,
                 microphone: None,
                 withdraws_microphone: false,
+                frames_per_packet: None,
             }),
         ]))
     );
+}
+
+#[test]
+fn the_frames_in_a_packet_are_read_under_either_of_their_two_names() {
+    let stated = |fields: Vec<(&str, Value)>| audio(fields).frames_per_packet;
+    let kind = || ("type", Value::integer(100));
+
+    assert_eq!(stated(vec![kind()]), None);
+    assert_eq!(
+        stated(vec![kind(), ("spf", Value::integer(320))]),
+        Some(320)
+    );
+    assert_eq!(
+        stated(vec![kind(), ("framesPerPacket", Value::integer(480))]),
+        Some(480)
+    );
+    // 两种写法并存时取前一种。
+    let both = vec![
+        kind(),
+        ("framesPerPacket", Value::integer(480)),
+        ("spf", Value::integer(352)),
+    ];
+    assert_eq!(stated(both), Some(352));
+    // 不是正整数、超出 32 位的取值视为未填写。
+    for odd in [
+        Value::integer(0),
+        Value::integer(-1),
+        Value::Unsigned(1 << 32),
+        Value::string("320"),
+    ] {
+        assert_eq!(stated(vec![kind(), ("spf", odd.clone())]), None, "{odd:?}");
+    }
 }
 
 #[test]
