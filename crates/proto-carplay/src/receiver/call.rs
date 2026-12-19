@@ -7,6 +7,7 @@ use alloc::vec::Vec;
 use core::mem;
 use core::net::SocketAddr;
 
+use audio_coding::{Decoder, Encoder};
 use box_model::audio::{AudioFrame, Format, Lane, PerLane};
 use box_model::endpoint::{Content, Feedback};
 use box_model::input::{Input as Entered, Key, Ratio, Touch};
@@ -96,8 +97,11 @@ pub(super) struct Sound {
     pub(super) connection: u64,
     /// 手机指定的格式。
     pub(super) wire: audio::Format,
-    /// 该路声音向上层交付时所用的格式：手机指定的格式未经压缩，且与计划中该路的格式相同时才有。
+    /// 该路声音向上层交付时所用的格式，即计划中该路的格式：手机指定的格式未经压缩且与之相同，
+    /// 或手机指定的格式是 Opus 且可以解码为它时才有。
     pub(super) forward: Option<Format>,
+    /// 手机指定的格式是 Opus 且该路向上层交付时：把各包解码为 `forward` 的解码器。
+    pub(super) decoder: Option<Decoder>,
     pub(super) receiver: audio::Receiver,
     /// 最近接收的一包的时间戳。
     pub(super) heard: Option<u32>,
@@ -109,8 +113,36 @@ pub(super) struct Uplink {
     pub(super) kind: Kind,
     /// 手机接收麦克风声音的端口。
     pub(super) to: SocketAddr,
+    /// 向上层索取的麦克风声音的格式。
     pub(super) format: Format,
     pub(super) sender: audio::Sender,
+    /// 手机指定的格式是 Opus 时：编码的一侧。
+    pub(super) coding: Option<Coding>,
+}
+
+/// 把麦克风的声音编码为 Opus：上层交来的声音长短不一，每满一包编码一次。
+pub(super) struct Coding {
+    encoder: Encoder,
+    /// 尚不足一包的采样。
+    pub(super) pending: Vec<u8>,
+    /// 编码所得的一包的存放处。
+    packet: Vec<u8>,
+    /// 一包在时间戳上所占的采样帧数，按手机指定的采样率计。
+    step: u32,
+}
+
+impl Coding {
+    /// 把 `format` 的声音编码为手机指定的采样率为 `wire_rate` 的 Opus。没有接受该格式的编码器时没有。
+    pub(super) fn new(format: Format, wire_rate: u32) -> Option<Coding> {
+        let bitrate = audio::opus_bitrate(wire_rate);
+        let encoder = Encoder::new(format.sample_rate, format.channels, bitrate)?;
+        Some(Coding {
+            pending: Vec::with_capacity(encoder.frame_bytes()),
+            packet: Vec::with_capacity(audio_coding::MOST_PACKET),
+            step: audio_coding::frames_per_packet(wire_rate),
+            encoder,
+        })
+    }
 }
 
 /// 事件连接建立后首先发送的内容：车机当前的昼夜模式，以及是否持有主声音。
@@ -204,13 +236,22 @@ impl Call {
         let wire = asked.format?;
         self.close_sound(asked.kind, aftermath);
         let lane = asked.lane();
-        let plain = (wire.codec == audio::Codec::Pcm).then_some(Format {
+        let planned = *profile.audio.get(lane);
+        let plain = Format {
             sample_rate: wire.sample_rate,
             channels: wire.channels,
-        });
+        };
         let connection = asked.connection_id();
-        let spoken = plain.filter(|plain| profile.microphone.contains(plain));
-        if let (Some(port), Some(format)) = (asked.microphone, spoken) {
+        let spoken = asked.microphone.and_then(|port| {
+            let spoken = match wire.codec {
+                audio::Codec::Pcm => Some((plain, None)),
+                audio::Codec::Opus => speaking(planned, profile, wire),
+                audio::Codec::AacLc => None,
+            };
+            let usable = |(format, _): &(Format, _)| profile.microphone.contains(format);
+            Some((port, spoken.filter(usable)?))
+        });
+        if let Some((port, (format, coding))) = spoken {
             let mut to = self.phone;
             to.set_port(port);
             self.uplink = Some(Uplink {
@@ -218,14 +259,27 @@ impl Call {
                 to,
                 format,
                 sender: audio::Sender::microphone(self.shared.as_bytes(), connection),
+                coding,
             });
         }
+        let decoder = match (wire.codec, planned) {
+            (audio::Codec::Opus, Some(planned)) => {
+                Decoder::new(planned.sample_rate, planned.channels)
+            }
+            _ => None,
+        };
+        let forward = match wire.codec {
+            audio::Codec::Pcm => planned.filter(|planned| *planned == plain),
+            audio::Codec::Opus => planned.filter(|_| decoder.is_some()),
+            audio::Codec::AacLc => None,
+        };
         self.sounds.push(Sound {
             kind: asked.kind,
             lane,
             connection,
             wire,
-            forward: plain.filter(|plain| *profile.audio.get(lane) == Some(*plain)),
+            forward,
+            decoder,
             receiver: audio::Receiver::new(self.shared.as_bytes(), connection),
             heard: None,
         });
@@ -263,20 +317,49 @@ impl Call {
         self.listening = wanted;
     }
 
-    /// 车机麦克风的一段声音（低字节在前）：封装为发送给手机的一包。没有任何一路在请求，或数据不是整数个采样时，不封装。
-    pub(super) fn speak(&mut self, voice: &[u8]) -> Option<datagram::Request> {
-        let uplink = self.uplink.as_mut()?;
-        let mut samples = voice.to_vec();
-        if !audio::swap_byte_order(&mut samples, uplink.format.channels) {
-            return None;
+    /// 车机麦克风的一段声音（低字节在前）：封装为发送给手机的包，逐包交给 `send`。没有任何一路在请求，
+    /// 或数据不是整数个采样帧时，不封装。
+    ///
+    /// 手机指定的格式未经压缩时，一段声音封装为一包。手机指定的格式是 Opus 时，每满一包的采样编码为一包，
+    /// 余下的留待下一段到达。
+    pub(super) fn speak(&mut self, voice: &[u8], mut send: impl FnMut(datagram::Request)) {
+        let Some(uplink) = self.uplink.as_mut() else {
+            return;
+        };
+        let whole = 2 * usize::from(uplink.format.channels);
+        if whole == 0 || !voice.len().is_multiple_of(whole) {
+            return;
         }
-        let frames = samples.len() / (2 * usize::from(uplink.format.channels));
-        let packet = uplink.sender.seal(&samples, u32::try_from(frames).ok()?)?;
-        Some(datagram::Request::Send {
-            port: sound_ports(uplink.kind).0,
-            to: uplink.to,
-            payload: Bytes::from(packet),
-        })
+        let (port, to) = (sound_ports(uplink.kind).0, uplink.to);
+        let mut sealed = |sender: &mut audio::Sender, payload: &[u8], frames: u32| {
+            if let Some(packet) = sender.seal(payload, frames) {
+                let payload = Bytes::from(packet);
+                send(datagram::Request::Send { port, to, payload });
+            }
+        };
+        let Some(coding) = &mut uplink.coding else {
+            let mut samples = voice.to_vec();
+            audio::swap_byte_order(&mut samples, uplink.format.channels);
+            let frames = u32::try_from(samples.len() / whole).unwrap_or(0);
+            return sealed(&mut uplink.sender, &samples, frames);
+        };
+        let Coding {
+            encoder,
+            pending,
+            packet,
+            step,
+        } = coding;
+        pending.extend_from_slice(voice);
+        let each = encoder.frame_bytes().max(whole);
+        let mut packets = pending.chunks_exact(each);
+        for samples in &mut packets {
+            packet.clear();
+            if encoder.encode(samples, packet).is_some() {
+                sealed(&mut uplink.sender, packet, *step);
+            }
+        }
+        let coded = pending.len() - packets.remainder().len();
+        pending.drain(..coded);
     }
 
     /// 一种声音流的数据端口上收到一包：解密，需要向上层交付的交给 `report`。
@@ -300,21 +383,32 @@ impl Call {
             return;
         }
         sound.heard = Some(packet.timestamp);
-        let mut samples = packet.payload;
-        let Some(format) = sound.forward.filter(|_| !samples.is_empty()) else {
+        let Some(format) = sound.forward.filter(|_| !packet.payload.is_empty()) else {
             return;
         };
-        if !audio::swap_byte_order(&mut samples, format.channels) {
+        let lane = sound.lane;
+        let owner = self.sounding.get_mut(lane);
+        if owner.is_some_and(|owner| owner != kind) {
             return;
         }
-        let lane = sound.lane;
-        match self.sounding.get_mut(lane) {
-            Some(owner) if *owner != kind => return,
-            Some(_) => {}
-            owner @ None => {
-                *owner = Some(kind);
-                report(Content::AudioStart { lane, format });
+        let samples = match &mut sound.decoder {
+            Some(decoder) => {
+                let mut samples = Vec::new();
+                if decoder.decode(&packet.payload, &mut samples).is_err() {
+                    return;
+                }
+                samples
             }
+            None => {
+                let mut samples = packet.payload;
+                if !audio::swap_byte_order(&mut samples, format.channels) {
+                    return;
+                }
+                samples
+            }
+        };
+        if owner.replace(kind).is_none() {
+            report(Content::AudioStart { lane, format });
         }
         report(Content::Audio(AudioFrame {
             lane,
@@ -350,6 +444,21 @@ impl Call {
         let open = |uplink: &Uplink| self.sounds.iter().any(|sound| sound.kind == uplink.kind);
         let wanted = self.uplink.as_ref().map(|uplink| uplink.format);
         wanted == self.listening && self.uplink.as_ref().is_none_or(open)
+    }
+
+    /// 一路声音有解码器，当且仅当手机指定的格式是 Opus 且该路向上层交付；麦克风有编码的一侧，当且仅当
+    /// 手机在其上请求麦克风的一路指定的格式是 Opus，此时留待下一段的采样不足一包。
+    pub(super) fn coding_agrees(&self) -> bool {
+        let opus = |sound: &Sound| sound.wire.codec == audio::Codec::Opus;
+        let decoded =
+            |sound: &Sound| sound.decoder.is_some() == (opus(sound) && sound.forward.is_some());
+        let coded = |uplink: &Uplink| {
+            let asked = self.sounds.iter().find(|sound| sound.kind == uplink.kind);
+            let coding = uplink.coding.as_ref();
+            let short = |coding: &Coding| coding.pending.len() < coding.encoder.frame_bytes();
+            asked.is_none_or(|sound| opus(sound) == coding.is_some()) && coding.is_none_or(short)
+        };
+        self.sounds.iter().all(decoded) && self.uplink.as_ref().is_none_or(coded)
     }
 
     /// 呼叫结束时需要向上层报告的内容：正在出声的各路停止，手机正在使用麦克风时报告停止使用。
@@ -641,6 +750,21 @@ impl Call {
             }
         }
     }
+}
+
+/// 手机指定的格式是 Opus 时，向上层索取的麦克风声音的格式及其编码的一侧：计划中该路的格式是麦克风可用的
+/// 格式之一时取该格式，否则取麦克风可用的各种格式中的第一种；声道数须与手机指定的相同，且须有接受它的编码器。
+fn speaking(
+    planned: Option<Format>,
+    profile: &Profile,
+    wire: audio::Format,
+) -> Option<(Format, Option<Coding>)> {
+    let preferred = planned.filter(|planned| profile.microphone.contains(planned));
+    let offered = preferred
+        .into_iter()
+        .chain(profile.microphone.iter().copied());
+    let mut fitting = offered.filter(|format| format.channels == wire.channels);
+    fitting.find_map(|format| Some((format, Some(Coding::new(format, wire.sample_rate)?))))
 }
 
 /// 能力表中报告的屏幕所用的编码方式。

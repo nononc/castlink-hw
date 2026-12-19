@@ -6,6 +6,7 @@ publish.workspace = true
 
 [dependencies]
 aes.workspace = true
+audio-coding.workspace = true
 box-model.workspace = true
 box-types.workspace = true
 bytes.workspace = true

@@ -7,7 +7,7 @@ use box_model::video::Size;
 use box_types::Top;
 use bytes::Bytes;
 
-use super::call::{Picture, Sound, Uplink};
+use super::call::{self, Picture, Sound, Uplink};
 use super::desk::Link;
 use super::*;
 use crate::audio;
@@ -345,6 +345,7 @@ fn main_sound(forwarded: bool) -> Sound {
             channels: format.channels,
         },
         forward: forwarded.then_some(format),
+        decoder: None,
         receiver: audio::Receiver::new(b"shared", 1),
         heard: None,
     }
@@ -396,6 +397,7 @@ fn a_microphone_that_does_not_match_what_was_told_or_has_no_stream_does_not_pass
         to: phone(),
         format: speech,
         sender: audio::Sender::microphone(b"shared", 1),
+        coding: None,
     };
 
     let matched = broken(projecting(), |receiver| {
@@ -429,6 +431,103 @@ fn a_microphone_that_does_not_match_what_was_told_or_has_no_stream_does_not_pass
 
     assert_eq!(matched, Ok(()));
     for refused in [untold, told_too_much, without_stream, told_another_format] {
+        assert_eq!(refused, unmatched);
+    }
+}
+
+#[test]
+fn a_decoder_or_an_encoder_that_does_not_match_the_format_the_phone_named_does_not_pass() {
+    let unmatched = Err(String::from(
+        "声音的解码器或麦克风的编码器与手机指定的格式不一致",
+    ));
+    let speech = Format {
+        sample_rate: 16_000,
+        channels: 1,
+    };
+    // 手机以 Opus 打开的一路通话声音；`forwarded` 指出它是否向上层交付，`decoded` 指出它是否有解码器。
+    let compressed = |forwarded: bool, decoded: bool| Sound {
+        lane: Lane::Call,
+        wire: audio::Format {
+            codec: audio::Codec::Opus,
+            sample_rate: 24_000,
+            channels: 1,
+        },
+        forward: forwarded.then_some(speech),
+        decoder: decoded.then(|| audio_coding::Decoder::new(16_000, 1).expect("有解码器")),
+        ..main_sound(false)
+    };
+    let coding = || call::Coding::new(speech, 24_000).expect("有编码器");
+    // 手机在主声音流上请求麦克风的声音，`coding` 是编码的一侧。
+    let asking = |receiver: &mut Receiver, sound: Sound, coding: Option<call::Coding>| {
+        let call = call_of(receiver);
+        call.sounds.push(sound);
+        call.listening = Some(speech);
+        call.uplink = Some(Uplink {
+            kind: Kind::Main,
+            to: phone(),
+            format: speech,
+            sender: audio::Sender::microphone(b"shared", 1),
+            coding,
+        });
+    };
+
+    let decoding = broken(projecting(), |receiver| {
+        call_of(receiver).sounds.push(compressed(true, true));
+    });
+    let not_passed_on = broken(projecting(), |receiver| {
+        call_of(receiver).sounds.push(compressed(false, false));
+    });
+    let coded = broken(projecting(), |receiver| {
+        asking(receiver, compressed(true, true), Some(coding()));
+    });
+    let plain = broken(projecting(), |receiver| {
+        asking(receiver, main_sound(false), None);
+    });
+    let short = broken(projecting(), |receiver| {
+        let mut coding = coding();
+        coding.pending.resize(638, 0);
+        asking(receiver, compressed(true, true), Some(coding));
+    });
+    assert_eq!(decoding, Ok(()));
+    assert_eq!(not_passed_on, Ok(()));
+    assert_eq!(coded, Ok(()));
+    assert_eq!(plain, Ok(()));
+    assert_eq!(short, Ok(()));
+
+    let no_decoder = broken(projecting(), |receiver| {
+        call_of(receiver).sounds.push(compressed(true, false));
+    });
+    let idle_decoder = broken(projecting(), |receiver| {
+        call_of(receiver).sounds.push(compressed(false, true));
+    });
+    let decoder_for_plain = broken(projecting(), |receiver| {
+        let decoder = audio_coding::Decoder::new(48_000, 2);
+        let sound = Sound {
+            decoder,
+            ..main_sound(true)
+        };
+        call_of(receiver).sounds.push(sound);
+    });
+    let not_coded = broken(projecting(), |receiver| {
+        asking(receiver, compressed(true, true), None);
+    });
+    let coded_for_plain = broken(projecting(), |receiver| {
+        asking(receiver, main_sound(false), Some(coding()));
+    });
+    let whole_packet_kept = broken(projecting(), |receiver| {
+        let mut coding = coding();
+        coding.pending.resize(640, 0);
+        asking(receiver, compressed(true, true), Some(coding));
+    });
+    let refused = [
+        no_decoder,
+        idle_decoder,
+        decoder_for_plain,
+        not_coded,
+        coded_for_plain,
+        whole_packet_kept,
+    ];
+    for refused in refused {
         assert_eq!(refused, unmatched);
     }
 }

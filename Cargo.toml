@@ -12,6 +12,7 @@ members = [
     "crates/box-session",
     "crates/box-supervisor",
     "crates/video-framing",
+    "crates/audio-coding",
     "crates/proto-carplay",
     "crates/proto-easyconn",
     "crates/link-iap2",
@@ -49,6 +50,7 @@ box-supervisor = { path = "crates/box-supervisor" }
 box-types = { path = "crates/box-types" }
 browser-receiver = { path = "crates/browser-receiver" }
 aes = { version = "0.9", default-features = false }
+audio-coding = { path = "crates/audio-coding" }
 bytes = { version = "1", default-features = false }
 castlink-box = { path = "crates/castlink-box" }
 chacha20poly1305 = { version = "0.11", default-features = false }
@@ -63,6 +65,7 @@ link-mdns = { path = "crates/link-mdns" }
 link-usbmux = { path = "crates/link-usbmux" }
 mfi-identity = { path = "crates/mfi-identity" }
 mio = { version = "1", features = ["net", "os-ext", "os-poll"] }
+opus-rs = { version = "=0.1.42", default-features = false }
 proto-carplay = { path = "crates/proto-carplay" }
 proto-easyconn = { path = "crates/proto-easyconn" }
 serde_json = { version = "1", default-features = false, features = ["alloc"] }

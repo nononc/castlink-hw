@@ -1,9 +1,12 @@
 //! 配件的能力表：手机通过 `GET /info` 取得，据此决定画面的尺寸、输出哪些声音、识别哪些输入设备。
 //!
-//! 声音只报告未压缩的格式：转接盒不解码。表中按流的种类与用途逐项列出，每一项只有一种格式，即该用途的声音
-//! 在中间模型中对应的一路（见 [`streams::lane`]）的格式。手机会请求车机麦克风的各项另带输入格式：
-//! 输入与输出同属一路流、格式相同，因此该项的格式是麦克风可用的格式之一时，输入格式即为该格式，否则填写
-//! [`SPEECH`]。
+//! 声音在表中按流的种类与用途逐项列出。每一项有一种未压缩的格式，即该用途的声音在中间模型中对应的一路
+//! （见 [`streams::lane`]）的格式；若干项另有 Opus 的几种格式：手机采用其中一种时，
+//! 转接盒把它解码为该路的格式。解码器无法给出该路的格式时，该项不列出 Opus；计划中没有该路时仍然列出，
+//! 手机以它打开的一路只接收、不交付，与该项的未压缩格式相同。
+//! 手机会请求车机麦克风的声音的各项另带输入格式：输入与输出同属一路流、格式相同，因此该项的未压缩格式是
+//! 麦克风可用的格式之一时，输入的未压缩格式即为该格式，否则填写 [`SPEECH`]；该项列出的 Opus 的格式同样
+//! 列为输入格式，手机采用时麦克风的声音由转接盒编码。
 //! 先缓冲后播放的流（102）不列出。
 //!
 //! 参照 CastLink 的 `Sources/Protocols/CarPlayReceiverControl/CarPlayReceiverInfo.swift` 写成，其中各种用途的
@@ -50,6 +53,10 @@ pub const SPEECH: Format = Format {
 };
 /// 表示 [`SPEECH`] 的标志位。
 const SPEECH_BIT: u64 = 0x10;
+/// 表示 Opus 的各种格式的标志位：16 kHz、24 kHz、48 kHz，均为单声道。
+const OPUS_16: u64 = 0x1000_0000;
+const OPUS_24: u64 = 0x2000_0000;
+const OPUS_48: u64 = 0x4000_0000;
 
 const DISPLAY_UUID: &str = "b7e6c5a0-1111-4000-8000-000000000001";
 const SOURCE_VERSION: &str = "509.11";
@@ -260,18 +267,20 @@ fn hid_device(device: Device, size: Size) -> Value {
     ])
 }
 
-/// 各种用途的声音：流的种类、用途，以及手机在该项上是否会请求车机麦克风的声音。
+/// 各种用途的声音：流的种类、用途、手机在该项上是否会请求车机麦克风的声音，以及该项在未压缩的格式之外
+/// 列出的 Opus 的格式。
 ///
 /// 通话与语音识别两种用途都必须列出，且都必须带有输入格式；缺少任何一个时，手机认为整张表无效，不打开任何一路声音。
-const AUDIO_USES: [(Kind, &str, bool); 8] = [
-    (Kind::Main, "compatibility", true),
-    (Kind::Alternate, "compatibility", false),
-    (Kind::Main, "default", true),
-    (Kind::Main, "media", false),
-    (Kind::Main, "alert", false),
-    (Kind::Main, "telephony", true),
-    (Kind::Main, "speechRecognition", true),
-    (Kind::Alternate, "default", false),
+/// 通话一项的格式全部未经压缩时同样如此。
+const AUDIO_USES: [(Kind, &str, bool, u64); 8] = [
+    (Kind::Main, "compatibility", true, 0),
+    (Kind::Alternate, "compatibility", false, 0),
+    (Kind::Main, "default", true, OPUS_16 | OPUS_24),
+    (Kind::Main, "media", false, 0),
+    (Kind::Main, "alert", false, OPUS_48),
+    (Kind::Main, "telephony", true, OPUS_16 | OPUS_24 | OPUS_48),
+    (Kind::Main, "speechRecognition", true, OPUS_24),
+    (Kind::Alternate, "default", false, OPUS_48),
 ];
 
 /// 表示该未压缩格式的标志位。没有该项，或协商中没有该格式时，取 [`SPEECH`] 的标志位。
@@ -286,18 +295,26 @@ fn bit(format: Option<Format>) -> u64 {
 }
 
 fn audio_formats(profile: &Profile) -> Value {
-    let entry = |(kind, purpose, input): (Kind, &str, bool)| {
+    let entry = |(kind, purpose, input, opus): (Kind, &str, bool, u64)| {
         let lane = streams::lane(kind, Purpose::named(purpose));
-        let output = bit(*profile.audio.get(lane));
+        let planned = *profile.audio.get(lane);
+        // 计划中有该路而解码器无法给出它的格式时，只列出未压缩的格式：手机采用它，该路仍可交付。
+        let decodable =
+            |format: Format| audio_coding::supports(format.sample_rate, format.channels);
+        let opus = if planned.is_none_or(decodable) {
+            opus
+        } else {
+            0
+        };
+        let output = bit(planned) | opus;
         let mut entry = BTreeMap::from([
             (String::from("type"), Value::integer(kind.number())),
             (String::from("audioType"), Value::string(purpose)),
             (String::from("audioOutputFormats"), Value::uint64(output)),
         ]);
         if input {
-            let spoken = profile.audio.get(lane);
-            let spoken = spoken.filter(|format| profile.microphone.contains(format));
-            let input = Value::uint64(bit(spoken));
+            let spoken = planned.filter(|format| profile.microphone.contains(format));
+            let input = Value::uint64(bit(spoken) | opus);
             entry.insert(String::from("audioInputFormats"), input);
         }
         Value::Dict(entry)
@@ -308,7 +325,7 @@ fn audio_formats(profile: &Profile) -> Value {
 /// 各种流出声的时延，单位为微秒。先按种类与用途逐项列出，再按种类各列一项，供未指明用途的请求使用。
 fn audio_latencies() -> Value {
     const OUTPUT: i64 = 50_000;
-    let listed = AUDIO_USES.into_iter().map(|(kind, purpose, _)| {
+    let listed = AUDIO_USES.into_iter().map(|(kind, purpose, ..)| {
         Value::dict([
             ("type", Value::integer(kind.number())),
             ("audioType", Value::string(purpose)),
@@ -341,5 +358,18 @@ mod tests {
         assert_eq!(speech.bit(), Some(SPEECH_BIT));
         assert_eq!(bit(None), SPEECH_BIT);
         assert_eq!(bit(Some(SPEECH)), SPEECH_BIT);
+    }
+
+    #[test]
+    fn the_bits_written_for_opus_are_those_of_its_three_formats() {
+        for (bit, sample_rate) in [(OPUS_16, 16_000), (OPUS_24, 24_000), (OPUS_48, 48_000)] {
+            let opus = audio::Format {
+                codec: audio::Codec::Opus,
+                sample_rate,
+                channels: 1,
+            };
+
+            assert_eq!(opus.bit(), Some(bit));
+        }
     }
 }

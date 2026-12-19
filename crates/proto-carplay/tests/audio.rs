@@ -5,8 +5,8 @@
 mod support;
 
 use proto_carplay::audio::{
-    swap_byte_order, Codec, Error, Format, Packet, Receiver, Sender, LARGEST, MOST_PAYLOAD,
-    SMALLEST,
+    opus_bitrate, swap_byte_order, Codec, Error, Format, Packet, Receiver, Sender, LARGEST,
+    MOST_PAYLOAD, SMALLEST,
 };
 use support::hex;
 
@@ -26,6 +26,16 @@ fn the_limits_are_fixed() {
     assert_eq!(SMALLEST, 36);
     assert_eq!(LARGEST, 65507);
     assert_eq!(MOST_PAYLOAD, 64000);
+}
+
+#[test]
+fn opus_is_coded_at_a_higher_rate_only_from_forty_eight_kilohertz_up() {
+    let rates = [8_000, 16_000, 24_000, 47_999, 48_000, 96_000];
+
+    assert_eq!(
+        rates.map(opus_bitrate),
+        [32_000, 32_000, 32_000, 32_000, 64_000, 64_000]
+    );
 }
 
 #[test]

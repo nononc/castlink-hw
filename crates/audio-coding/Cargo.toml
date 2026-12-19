@@ -1,0 +1,20 @@
+[package]
+name = "audio-coding"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+# 有标准库的目标上，编解码器的状态位于堆上；没有标准库的目标上，状态内联在各个对象之中。
+[target.'cfg(not(target_os = "none"))'.dependencies]
+opus-rs = { workspace = true, features = ["std", "heap"] }
+
+[target.'cfg(target_os = "none")'.dependencies]
+opus-rs = { workspace = true, features = ["libm"] }
+
+[dev-dependencies]
+box-budget.workspace = true
+box-conformance.workspace = true
+box-sim.workspace = true
+
+[lints]
+workspace = true

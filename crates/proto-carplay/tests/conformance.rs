@@ -11,7 +11,8 @@ use support::{knowing, known, owner, settings, Shelf, ALL_INPUTS, SPEECH, STEREO
 #[test]
 fn the_receiver_keeps_to_the_agreement_of_a_source_before_the_virtual_phone() {
     let plan = suite::source(
-        |boxed| Stack::new(Phone::new(boxed, known()), Interpreter::new()),
+        // 场景逐字节核对声音：手机只采用未压缩的格式。
+        |boxed| Stack::new(Phone::new(boxed, known()), Interpreter::uncompressed()),
         |_phone| {
             let lower = Beside::new(Passthrough::new(), Shelf::default());
             Stack::new(lower, Receiver::new(settings(), knowing(&[owner()])))

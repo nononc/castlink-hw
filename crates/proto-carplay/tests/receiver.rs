@@ -40,10 +40,10 @@ use proto_carplay::secure::Channel;
 use proto_carplay::streams::{self, Heard, Kind};
 use proto_carplay::timing::{self, Clock, Stamp};
 use support::{
-    accessory, annex_b, avc_record, capabilities, counting, force_keyframe, hevc_record, knowing,
-    length_prefixed, night_mode, owner, passenger, plan, plan_of, plist_of, report, request_siri,
-    response, settings, sounding_plan, written, Sealed, ALL_INPUTS, EPOCH, IDR, PIN, PPS, SIZE,
-    SLICE, SPEECH, SPS, STEREO, WIDE,
+    accessory, annex_b, assert_tone, avc_record, capabilities, counting, force_keyframe,
+    hevc_record, knowing, length_prefixed, night_mode, owner, passenger, plan, plan_of, plist_of,
+    report, request_siri, response, settings, sounding_plan, tone, written, Sealed, ALL_INPUTS,
+    EPOCH, IDR, PIN, PPS, SIZE, SLICE, SPEECH, SPS, STEREO, WIDE,
 };
 
 /// 手机的地址。
@@ -3785,8 +3785,8 @@ fn the_microphone_is_opened_only_for_a_stream_in_one_of_the_planned_microphone_f
     let unsuitable = [
         // 计划中麦克风只有 16 kHz：24 kHz 不相符。
         microphone_asked("speechRecognition", WIDE_BIT, 9, PHONE_VOICE),
-        // 压缩格式。
-        microphone_asked("telephony", 0x1000_0000, 9, PHONE_VOICE),
+        // 转接盒不编码的压缩格式。
+        microphone_asked("telephony", 0x80_0000, 9, PHONE_VOICE),
         // 未给出接收声音的端口：不视为请求。
         sound_asked(Kind::Main, "telephony", SPEECH_BIT, 9),
     ];
@@ -3989,6 +3989,396 @@ fn a_newer_call_closes_the_microphone_of_the_older_one() {
 
     assert_eq!(driven.reported(), [microphone_closed()]);
     driven.command(voice(&[1, 2]));
+    assert_eq!(driven.datagrams(), []);
+}
+
+/// 表示 Opus 的三种格式的标志位，及其采样率：均为单声道。
+const OPUS: [(u64, u32); 3] = [
+    (0x1000_0000, 16_000),
+    (0x2000_0000, 24_000),
+    (0x4000_0000, 48_000),
+];
+
+/// 手机一侧：把一段正弦波按 `sample_rate` 编码为 Opus，给出各个包，每包 20 毫秒。
+fn in_opus(sample_rate: u32, packets: usize) -> Vec<Vec<u8>> {
+    let bitrate = audio::opus_bitrate(sample_rate);
+    let mut encoder = audio_coding::Encoder::new(sample_rate, 1, bitrate).expect("有编码器");
+    let each = usize::try_from(sample_rate / 50).expect("在范围之内");
+    let packet = |index: usize| {
+        let mut packet = Vec::new();
+        encoder
+            .encode(&tone(sample_rate, index * each, each), &mut packet)
+            .expect("可以编码");
+        packet
+    };
+    (0..packets).map(packet).collect()
+}
+
+/// 向上层报告的内容：该路开始出声一次，其后全部是该路的声音。给出各段声音相接的结果。
+fn sounded_on(reported: Vec<SourceNotice>, lane: Lane, format: Format) -> Vec<u8> {
+    let mut reported = reported.into_iter();
+    assert_eq!(reported.next(), Some(sound_started(lane, format)));
+    let each = usize::try_from(format.sample_rate / 50).expect("在范围之内");
+    let mut heard = Vec::new();
+    for notice in reported {
+        let SourceNotice::Content(Content::Audio(frame)) = notice else {
+            panic!("不是一段声音：{notice:?}");
+        };
+        assert_eq!(frame.lane, lane);
+        assert_eq!(
+            frame.data.len(),
+            each * usize::from(format.channels) * 2,
+            "每包解出 20 毫秒"
+        );
+        heard.extend_from_slice(&frame.data);
+    }
+    heard
+}
+
+#[test]
+fn sound_in_opus_reaches_the_layer_above_decoded_into_the_format_of_its_lane() {
+    let uses = [
+        (Kind::Main, "telephony", Lane::Call, SPEECH),
+        (Kind::Main, "speechRecognition", Lane::Voice, WIDE),
+        (Kind::Main, "default", Lane::Media, STEREO),
+        (Kind::Main, "alert", Lane::Guidance, STEREO),
+        (Kind::Alternate, "default", Lane::Guidance, STEREO),
+    ];
+    for (kind, purpose, lane, format) in uses {
+        // 手机编码时的采样率与该路的格式无关。
+        for (bit, sample_rate) in OPUS {
+            let (mut driven, mut phone) = sounding();
+            let mut speaker = phone.open_sound(&mut driven, kind, purpose, bit, 3);
+            assert_eq!(driven.reported(), [], "尚未收到声音，不视为开始");
+
+            for packet in in_opus(sample_rate, 25) {
+                speaker.play(&mut driven, &packet, sample_rate / 50);
+            }
+
+            let heard = sounded_on(driven.reported(), lane, format);
+            let each = usize::try_from(format.sample_rate / 50).expect("在范围之内");
+            assert_eq!(heard.len(), 25 * each * usize::from(format.channels) * 2);
+            assert_tone(&heard, format.sample_rate, format.channels);
+            if format.channels == 2 {
+                // 手机的声音是单声道的：两个声道相同。
+                let (frames, _) = heard.as_chunks::<4>();
+                assert!(frames.iter().all(|frame| frame[..2] == frame[2..]));
+            }
+            // 近况中的时间戳按手机指定的采样率计。
+            let told = plist_of(&phone.feedback(&mut driven));
+            let entry = &told.get("streams").and_then(Value::as_array).expect("一路")[0];
+            assert_eq!(
+                entry.get("sampleTime"),
+                Some(&Value::integer(24 * (sample_rate / 50)))
+            );
+            assert_eq!(entry.get("sampleRate"), Some(&Value::integer(sample_rate)));
+        }
+    }
+}
+
+#[test]
+fn an_opus_packet_that_cannot_be_decoded_is_dropped_and_what_follows_is_passed_on() {
+    let (mut driven, mut phone) = sounding();
+    let mut speaker = phone.open_sound(&mut driven, Kind::Main, "telephony", OPUS[0].0, 3);
+    // 帧数为零的包、第一帧的长度超出余下字节数的包：不符合 Opus 的规定。
+    let broken: [&[u8]; 2] = [&[0x4b, 0x00], &[0x4a, 200, 1, 2]];
+
+    // 无法解码的包不使该路开始出声。
+    for packet in broken {
+        speaker.play(&mut driven, packet, 320);
+    }
+    assert_eq!(driven.reported(), []);
+    // 包仍然被接收：近况中有它的时间戳。
+    let told = plist_of(&phone.feedback(&mut driven));
+    let entry = &told.get("streams").and_then(Value::as_array).expect("一路")[0];
+    assert_eq!(entry.get("sampleTime"), Some(&Value::integer(320)));
+
+    let packets = in_opus(16_000, 30);
+    for (index, packet) in packets.iter().enumerate() {
+        speaker.play(&mut driven, packet, 320);
+        if index == 4 {
+            // 已在出声时同样如此。
+            speaker.play(&mut driven, broken[0], 320);
+        }
+    }
+
+    let heard = sounded_on(driven.reported(), Lane::Call, SPEECH);
+    assert_eq!(heard.len(), 30 * 640);
+    assert_tone(&heard, 16_000, 1);
+}
+
+#[test]
+fn a_packet_of_one_byte_in_an_opus_stream_is_passed_on_as_the_silence_it_stands_for() {
+    let (mut driven, mut phone) = sounding();
+    let mut speaker = phone.open_sound(&mut driven, Kind::Main, "telephony", OPUS[0].0, 3);
+
+    // 该字节指明一帧 20 毫秒：手机在该段时间内没有声音需要传送。
+    speaker.play(&mut driven, &[0x48], 320);
+
+    let heard = sounded_on(driven.reported(), Lane::Call, SPEECH);
+    assert_eq!(heard, [0; 640]);
+}
+
+#[test]
+fn sound_in_opus_is_not_passed_on_where_the_lane_is_missing_or_no_decoder_gives_its_format() {
+    let other = Format {
+        sample_rate: 44_100,
+        channels: 2,
+    };
+    let plans = [
+        // 计划中没有通话一路。
+        (
+            "telephony",
+            PerLane {
+                call: None,
+                ..sounding_plan().audio
+            },
+        ),
+        // 解码器无法给出 44.1 kHz。
+        (
+            "alert",
+            PerLane {
+                guidance: Some(other),
+                ..sounding_plan().audio
+            },
+        ),
+    ];
+    for (purpose, audio) in plans {
+        let plan = Plan {
+            audio,
+            ..sounding_plan()
+        };
+        let (mut driven, mut phone) = Driven::started(knowing(&[owner()]), plan);
+        let mut speaker = phone.open_sound(&mut driven, Kind::Main, purpose, OPUS[2].0, 3);
+
+        for packet in in_opus(48_000, 3) {
+            speaker.play(&mut driven, &packet, 960);
+        }
+
+        assert_eq!(driven.reported(), [], "{purpose}");
+        let told = plist_of(&phone.feedback(&mut driven));
+        let entry = &told.get("streams").and_then(Value::as_array).expect("一路")[0];
+        assert_eq!(entry.get("sampleTime"), Some(&Value::integer(1920)));
+    }
+}
+
+#[test]
+fn an_opus_stream_that_replaces_an_uncompressed_one_of_its_kind_is_decoded_and_the_other_way() {
+    let (mut driven, mut phone) = sounding();
+    let mut plain = phone.open_sound(&mut driven, Kind::Main, "telephony", SPEECH_BIT, 3);
+    plain.play(&mut driven, &WIRE[..4], 2);
+    assert_eq!(driven.reported().len(), 2);
+
+    // 同种流再次打开，格式更换为 Opus：先前的一路停止，新的一路解码之后交付。
+    let mut compressed = phone.open_sound(&mut driven, Kind::Main, "telephony", OPUS[1].0, 4);
+    assert_eq!(driven.reported(), [sound_stopped(Lane::Call)]);
+    for packet in in_opus(24_000, 25) {
+        compressed.play(&mut driven, &packet, 480);
+    }
+    let heard = sounded_on(driven.reported(), Lane::Call, SPEECH);
+    assert_tone(&heard, 16_000, 1);
+
+    // 再换回未压缩的格式：各包不经解码。
+    let mut plain = phone.open_sound(&mut driven, Kind::Main, "telephony", SPEECH_BIT, 5);
+    assert_eq!(driven.reported(), [sound_stopped(Lane::Call)]);
+    let now = driven.now;
+    plain.play(&mut driven, &WIRE[..4], 2);
+    assert_eq!(
+        driven.reported(),
+        [
+            sound_started(Lane::Call, SPEECH),
+            sound(Lane::Call, &HEARD[..4], now)
+        ]
+    );
+}
+
+/// 手机一侧：解密配件发来的各包麦克风声音，给出各包的时间戳，以及按 `sample_rate` 解码所得的声音。
+fn voice_heard(
+    listener: &mut audio::Receiver,
+    packets: &[Bytes],
+    sample_rate: u32,
+) -> (Vec<u32>, Vec<u8>) {
+    let mut decoder = audio_coding::Decoder::new(sample_rate, 1).expect("有解码器");
+    let each = usize::try_from(sample_rate / 50).expect("在范围之内");
+    let (mut stamps, mut heard) = (Vec::new(), Vec::new());
+    for packet in packets {
+        let packet = listener.open(packet).expect("手机可以解密");
+        stamps.push(packet.timestamp);
+        assert_eq!(decoder.decode(&packet.payload, &mut heard), Ok(each));
+    }
+    (stamps, heard)
+}
+
+#[test]
+fn for_a_stream_in_opus_the_car_s_voice_is_coded_a_packet_at_a_time_however_it_arrives() {
+    for (bit, sample_rate) in OPUS {
+        let (mut driven, mut phone) = sounding();
+        let reply = phone.open_microphone(&mut driven, "telephony", bit, 9, PHONE_VOICE);
+        assert_eq!(
+            reply,
+            streams::streams_reply(vec![sound_answered(Kind::Main, 9)])
+        );
+        // 向车机索取的是计划中通话一路的格式，与手机编码时的采样率无关。
+        assert_eq!(driven.reported(), [microphone_opened(SPEECH)]);
+
+        // 车机的声音每段 7 毫秒（112 个采样帧）：每满 20 毫秒发送一包。
+        let spoken_pcm = tone(16_000, 0, 25 * 320);
+        let mut packets = Vec::new();
+        for (index, piece) in spoken_pcm.chunks(224).enumerate() {
+            driven.command(voice(piece));
+            packets.extend(spoken(&mut driven, PHONE_VOICE));
+            assert_eq!(packets.len(), (index + 1) * 112 / 320, "第 {index} 段之后");
+        }
+        // 一段之中有若干包时，各包依次发送。
+        driven.command(voice(&tone(16_000, 25 * 320, 3 * 320)));
+        packets.extend(spoken(&mut driven, PHONE_VOICE));
+        assert_eq!(packets.len(), 28);
+
+        let (stamps, heard) = voice_heard(&mut phone.listener(9), &packets, 16_000);
+        // 时间戳按手机指定的采样率计，每包 20 毫秒。
+        let step = sample_rate / 50;
+        assert_eq!(stamps, (0..28).map(|at| at * step).collect::<Vec<u32>>());
+        assert_tone(&heard, 16_000, 1);
+        assert_eq!(driven.reported(), []);
+        // 码率按手机指定的采样率取：各包连同封装的 36 个字节，合计与之相符。
+        let bits = 8 * packets
+            .iter()
+            .map(|packet| packet.len() - 36)
+            .sum::<usize>();
+        let aimed =
+            usize::try_from(audio::opus_bitrate(sample_rate)).expect("在范围之内") * 28 / 50;
+        assert!(
+            (aimed * 3 / 4..aimed * 5 / 4).contains(&bits),
+            "{sample_rate}：{bits} 与 {aimed}"
+        );
+    }
+}
+
+#[test]
+fn for_a_stream_in_opus_voice_that_is_not_whole_samples_is_dropped_and_a_new_stream_starts_over() {
+    let (mut driven, mut phone) = sounding();
+    phone.open_microphone(&mut driven, "telephony", OPUS[0].0, 9, PHONE_VOICE);
+    let spoken_pcm = tone(16_000, 0, 320);
+
+    // 不是整数个采样的一段不计入：其后的声音仍然满一包才发送。
+    driven.command(voice(&spoken_pcm[..600]));
+    driven.command(voice(&[1, 2, 3]));
+    driven.command(voice(&[]));
+    assert_eq!(driven.datagrams(), []);
+    driven.command(voice(&spoken_pcm[600..638]));
+    assert_eq!(driven.datagrams(), []);
+    driven.command(voice(&spoken_pcm[638..]));
+    assert_eq!(spoken(&mut driven, PHONE_VOICE).len(), 1);
+
+    // 留下不足一包的采样之后，同种流再次打开：留下的采样作废，时间戳从头开始。
+    driven.command(voice(&spoken_pcm[..600]));
+    phone.open_microphone(&mut driven, "telephony", OPUS[0].0, 10, PHONE_VOICE);
+    driven.command(voice(&spoken_pcm[..40]));
+    assert_eq!(driven.datagrams(), []);
+    driven.command(voice(&spoken_pcm[40..]));
+    let packets = spoken(&mut driven, PHONE_VOICE);
+    let (stamps, _) = voice_heard(&mut phone.listener(10), &packets, 16_000);
+    assert_eq!(stamps, [0]);
+    assert_eq!(
+        driven.reported(),
+        [microphone_opened(SPEECH)],
+        "格式未变，只报告一次"
+    );
+}
+
+#[test]
+fn the_voice_asked_of_the_car_for_an_opus_stream_is_in_the_format_of_the_lane_or_the_first_usable()
+{
+    let narrow = Format {
+        sample_rate: 8_000,
+        channels: 1,
+    };
+    let planned = |call: Format, microphone: Vec<Format>| {
+        let audio = PerLane {
+            call: Some(call),
+            ..sounding_plan().audio
+        };
+        Plan {
+            audio,
+            microphone,
+            ..sounding_plan()
+        }
+    };
+    // 计划中语音助手是 24 kHz、媒体是 48 kHz 双声道；通话与麦克风可用的格式逐项给出。
+    let cases = [
+        // 该路的格式是麦克风可用的格式之一：取该路的格式，不论它在其中的位置。
+        (
+            planned(SPEECH, vec![WIDE, SPEECH]),
+            "telephony",
+            Some(SPEECH),
+        ),
+        (
+            planned(SPEECH, vec![SPEECH, WIDE]),
+            "speechRecognition",
+            Some(WIDE),
+        ),
+        (
+            planned(narrow, vec![SPEECH, narrow]),
+            "telephony",
+            Some(narrow),
+        ),
+        // 该路的格式不是麦克风可用的格式：取麦克风可用的第一种。
+        (
+            planned(SPEECH, vec![SPEECH]),
+            "speechRecognition",
+            Some(SPEECH),
+        ),
+        (planned(SPEECH, vec![WIDE, SPEECH]), "default", Some(WIDE)),
+        // 双声道的格式与手机指定的单声道不符，没有编码器接受 44.1 kHz：均不取。
+        (
+            planned(SPEECH, vec![STEREO, pcm(44_100, 1), SPEECH]),
+            "default",
+            Some(SPEECH),
+        ),
+        (
+            planned(SPEECH, vec![STEREO, pcm(44_100, 1)]),
+            "telephony",
+            None,
+        ),
+        // 计划中没有麦克风。
+        (planned(SPEECH, Vec::new()), "telephony", None),
+    ];
+    for (plan, purpose, format) in cases {
+        let (mut driven, mut phone) = Driven::started(knowing(&[owner()]), plan.clone());
+
+        phone.open_microphone(&mut driven, purpose, OPUS[1].0, 9, PHONE_VOICE);
+
+        let opened: Vec<SourceNotice> = format.map(microphone_opened).into_iter().collect();
+        assert_eq!(driven.reported(), opened, "{purpose} {:?}", plan.microphone);
+        // 按该格式交来的一包声音：编码之后发送给手机。
+        let rate = format.map_or(16_000, |format| format.sample_rate);
+        let each = usize::try_from(rate / 50).expect("在范围之内");
+        driven.command(voice(&tone(rate, 0, each)));
+        let sent = driven.datagrams().len();
+        assert_eq!(sent, usize::from(format.is_some()), "{purpose}");
+    }
+}
+
+#[test]
+fn the_microphone_of_an_opus_stream_is_closed_and_reopened_like_that_of_an_uncompressed_one() {
+    let (mut driven, mut phone) = sounding();
+    phone.open_microphone(&mut driven, "telephony", OPUS[0].0, 9, PHONE_VOICE);
+    assert_eq!(driven.reported(), [microphone_opened(SPEECH)]);
+
+    // 同种流再次打开，格式由 Opus 更换为未压缩的同一种：上层已知的状态未变，此后的声音不再编码。
+    phone.open_microphone(&mut driven, "telephony", SPEECH_BIT, 10, PHONE_VOICE);
+    assert_eq!(driven.reported(), []);
+    driven.command(voice(&[1, 2]));
+    let packets = spoken(&mut driven, PHONE_VOICE);
+    let heard = phone.listener(10).open(&packets[0]).expect("按新的编号");
+    assert_eq!(heard.payload, [2, 1]);
+
+    // 再更换为 Opus，其后关闭该路：报告停止使用。
+    phone.open_microphone(&mut driven, "telephony", OPUS[2].0, 11, PHONE_VOICE);
+    assert_eq!(driven.reported(), []);
+    phone.tear_down(&mut driven, Some(&[100]));
+    assert_eq!(driven.reported(), [microphone_closed()]);
+    driven.command(voice(&tone(16_000, 0, 320)));
     assert_eq!(driven.datagrams(), []);
 }
 

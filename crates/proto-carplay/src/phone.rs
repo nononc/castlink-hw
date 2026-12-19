@@ -136,7 +136,7 @@ pub enum Command {
     Picture(Bytes),
     /// 打开一路声音。格式没有对应的标志位时不提出请求。
     OpenSound(Sound),
-    /// 在已打开的一路声音上发送一段：采样，及其帧数。
+    /// 在已打开的一路声音上发送一包：载荷（未压缩的格式是采样，Opus 是一个包），及其占的采样帧数。
     Play {
         kind: Kind,
         samples: Bytes,

@@ -1,8 +1,9 @@
 //! 能力表：与按参考的能力表另行编写的内容逐项对照；帧率、物理尺寸与画面大小的界限；声音的格式。
 //!
 //! 对照的文本不是由此处的实现生成的，与 CastLink 的用例出自同一批：每个顶层键一行，整数、布尔值、文字、字节
-//! 各有各的写法，类型不符时同样无法匹配。声音的两行（`audioFormats`、`audioLatencies`）除外：参考文本报告了
-//! 压缩格式，此处只报告未压缩的格式，这两行按此处的规则另行编写。
+//! 各有各的写法，类型不符时同样无法匹配。声音的两行（`audioFormats`、`audioLatencies`）除外：参考文本中各项的
+//! 未压缩格式是固定的若干种，压缩格式另有 AAC；此处各项的未压缩格式随计划而定，压缩格式只有 Opus，
+//! 这两行按此处的规则另行编写。
 
 use box_model::audio::{Format, Lane, PerLane};
 use box_model::video::Size;
@@ -92,7 +93,7 @@ fn lines(value: &Value) -> Vec<String> {
 }
 
 const WITH_SOUND_AND_H264: [&str; 17] = [
-    r#"audioFormats = [{audioInputFormats:16,audioOutputFormats:32768,audioType:"compatibility",type:100},{audioOutputFormats:32768,audioType:"compatibility",type:101},{audioInputFormats:16,audioOutputFormats:32768,audioType:"default",type:100},{audioOutputFormats:32768,audioType:"media",type:100},{audioOutputFormats:32768,audioType:"alert",type:100},{audioInputFormats:16,audioOutputFormats:16,audioType:"telephony",type:100},{audioInputFormats:16,audioOutputFormats:64,audioType:"speechRecognition",type:100},{audioOutputFormats:32768,audioType:"default",type:101}]"#,
+    r#"audioFormats = [{audioInputFormats:16,audioOutputFormats:32768,audioType:"compatibility",type:100},{audioOutputFormats:32768,audioType:"compatibility",type:101},{audioInputFormats:805306384,audioOutputFormats:805339136,audioType:"default",type:100},{audioOutputFormats:32768,audioType:"media",type:100},{audioOutputFormats:1073774592,audioType:"alert",type:100},{audioInputFormats:1879048208,audioOutputFormats:1879048208,audioType:"telephony",type:100},{audioInputFormats:536870928,audioOutputFormats:536870976,audioType:"speechRecognition",type:100},{audioOutputFormats:1073774592,audioType:"default",type:101}]"#,
     r#"audioLatencies = [{audioType:"compatibility",inputLatencyMicros:0,outputLatencyMicros:50000,type:100},{audioType:"compatibility",inputLatencyMicros:0,outputLatencyMicros:50000,type:101},{audioType:"default",inputLatencyMicros:0,outputLatencyMicros:50000,type:100},{audioType:"media",inputLatencyMicros:0,outputLatencyMicros:50000,type:100},{audioType:"alert",inputLatencyMicros:0,outputLatencyMicros:50000,type:100},{audioType:"telephony",inputLatencyMicros:0,outputLatencyMicros:50000,type:100},{audioType:"speechRecognition",inputLatencyMicros:0,outputLatencyMicros:50000,type:100},{audioType:"default",inputLatencyMicros:0,outputLatencyMicros:50000,type:101},{inputLatencyMicros:0,outputLatencyMicros:50000,type:100},{inputLatencyMicros:0,outputLatencyMicros:50000,type:101}]"#,
     r#"bluetoothIDs = ["02:43:4C:53:44:01"]"#,
     r#"deviceID = "02:43:4C:53:44:01""#,
@@ -152,6 +153,12 @@ fn without_sound_and_with_h265_only_these_keys_differ() {
     assert!(!other.iter().any(|line| line.starts_with("audio")));
 }
 
+/// 表示 Opus 的三种格式（16 kHz、24 kHz、48 kHz，均为单声道）的标志位。
+const OPUS_16: i64 = 0x1000_0000;
+const OPUS_24: i64 = 0x2000_0000;
+const OPUS_48: i64 = 0x4000_0000;
+const OPUS: i64 = OPUS_16 | OPUS_24 | OPUS_48;
+
 /// 能力表中声音的各项：流的种类、用途、输出格式的标志位、输入格式的标志位。
 fn sound_entries(given: &Profile) -> Vec<(i64, String, i64, Option<i64>)> {
     let told = info(given);
@@ -204,11 +211,95 @@ fn each_use_of_sound_is_told_in_the_format_of_the_lane_it_belongs_to() {
     }
 }
 
+/// 各项在未压缩的格式之外列出的 Opus 的格式：输出格式中的，以及输入格式中的。
+fn in_opus(given: &Profile) -> Vec<(i64, Option<i64>)> {
+    let opus = |entry: (i64, String, i64, Option<i64>)| {
+        (entry.2 & OPUS, entry.3.map(|input| input & OPUS))
+    };
+    sound_entries(given).into_iter().map(opus).collect()
+}
+
+/// 各项的未压缩格式：输出格式中的，以及输入格式中的。
+fn uncompressed(given: &Profile) -> Vec<(i64, Option<i64>)> {
+    let plain = |entry: (i64, String, i64, Option<i64>)| {
+        (entry.2 & !OPUS, entry.3.map(|input| input & !OPUS))
+    };
+    sound_entries(given).into_iter().map(plain).collect()
+}
+
+/// 计划中各路的格式均可由解码器给出时，各项列出的 Opus 的格式。
+const IN_OPUS: [(i64, Option<i64>); 8] = [
+    (0, Some(0)),
+    (0, None),
+    (OPUS_16 | OPUS_24, Some(OPUS_16 | OPUS_24)),
+    (0, None),
+    (OPUS_48, None),
+    (OPUS, Some(OPUS)),
+    (OPUS_24, Some(OPUS_24)),
+    (OPUS_48, None),
+];
+
+#[test]
+fn some_uses_are_told_in_opus_as_well_for_the_input_as_for_the_output() {
+    assert_eq!(in_opus(&profile(true, false)), IN_OPUS);
+
+    // 麦克风可用的格式不影响列出的 Opus：没有麦克风时同样列出。
+    let mut given = profile(true, false);
+    given.microphone = Vec::new();
+    assert_eq!(in_opus(&given), IN_OPUS);
+}
+
+#[test]
+fn opus_is_left_out_of_the_uses_of_a_lane_whose_format_no_decoder_gives() {
+    // 解码器给出 8、12、16、24、48 kHz 的单声道或双声道。
+    let beyond = [(44_100, 2), (32_000, 1), (48_000, 3), (22_050, 2)];
+    // 各路对应的各项。
+    let uses: [(Lane, &[usize]); 4] = [
+        (Lane::Media, &[0, 2, 3]),
+        (Lane::Guidance, &[1, 4, 7]),
+        (Lane::Call, &[5]),
+        (Lane::Voice, &[6]),
+    ];
+    for (lane, entries) in uses {
+        for (sample_rate, channels) in beyond {
+            let mut given = profile(true, false);
+            *given.audio.get_mut(lane) = Some(Format {
+                sample_rate,
+                channels,
+            });
+
+            let told = in_opus(&given);
+
+            for (at, (told, usual)) in told.into_iter().zip(IN_OPUS).enumerate() {
+                let expected = if entries.contains(&at) {
+                    (0, usual.1.map(|_| 0))
+                } else {
+                    usual
+                };
+                assert_eq!(
+                    told, expected,
+                    "{lane:?} {sample_rate} {channels}，第 {at} 项"
+                );
+            }
+        }
+        // 解码器可以给出的其他格式、计划中没有该路时：仍然列出。
+        for other in [Some((8_000, 1)), Some((12_000, 2)), Some((48_000, 1)), None] {
+            let mut given = profile(true, false);
+            *given.audio.get_mut(lane) = other.map(|(sample_rate, channels)| Format {
+                sample_rate,
+                channels,
+            });
+
+            assert_eq!(in_opus(&given), IN_OPUS, "{lane:?} {other:?}");
+        }
+    }
+}
+
 #[test]
 fn the_input_of_a_use_is_its_own_format_when_the_microphone_can_use_that_format() {
     let inputs = |given: &Profile| -> Vec<Option<i64>> {
-        let entries = sound_entries(given);
-        entries.into_iter().map(|entry| entry.3).collect()
+        let entries = uncompressed(given);
+        entries.into_iter().map(|entry| entry.1).collect()
     };
     let (speech, wide) = (Some(0x10), Some(0x40));
 
@@ -252,17 +343,17 @@ fn a_lane_or_a_microphone_that_is_missing_is_told_as_sixteen_kilohertz_mono() {
         channels: 2,
     });
 
-    let told = sound_entries(&given);
+    let told = uncompressed(&given);
 
     let speech = 0x10;
-    let outputs: Vec<i64> = told.iter().map(|entry| entry.2).collect();
+    let outputs: Vec<i64> = told.iter().map(|entry| entry.0).collect();
     assert_eq!(
         outputs,
         [0x8000, speech, 0x8000, 0x8000, speech, speech, speech, speech]
     );
     assert!(told
         .iter()
-        .all(|entry| entry.3.is_none_or(|input| input == speech)));
+        .all(|entry| entry.1.is_none_or(|input| input == speech)));
     assert_eq!(
         SPEECH,
         Format {

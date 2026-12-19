@@ -15,6 +15,7 @@ use box_conformance::model::audio::{Format, Lane};
 use box_conformance::model::peer::{CarCommand, CarEvent, PhoneCommand, PhoneEvent};
 use box_conformance::model::video::Size;
 use box_conformance::suite::{self, Joined};
+use box_conformance::tone::{is_tone, tone};
 use box_runtime::carplay::{self, service, Wireless, IDENTITY, PHONES};
 use box_runtime::carplay_easyconn::{converter, hosting, inviting, seeking, Converter, Radios};
 use box_runtime::discovery::{self, discoverable, Discoverable, Responder};
@@ -77,19 +78,29 @@ fn passenger() -> Identity {
 
 /// 虚拟 iPhone，使用各协议的虚拟对端共用的命令与事件。`paired` 为假时它尚未与转接盒配对，接入时先按口令配对。
 fn phone_that(paired: bool, boxed: IpAddr) -> Stack<Phone, phone::Interpreter> {
-    let manner = phone::Manner {
+    Stack::new(Phone::new(boxed, manner(paired)), phone::Interpreter::new())
+}
+
+/// 车主的手机的身份，以及它是否已与转接盒配对。
+fn manner(paired: bool) -> phone::Manner {
+    phone::Manner {
         identity: owner(),
         accessory: paired.then(|| accessory().public()),
         pin: PIN.to_string(),
         seed: counting(0x70),
         epoch: EPOCH,
-    };
-    Stack::new(Phone::new(boxed, manner), phone::Interpreter::new())
+    }
 }
 
 /// 已与转接盒配对的虚拟 iPhone。
 fn phone(boxed: IpAddr) -> Stack<Phone, phone::Interpreter> {
     phone_that(true, boxed)
+}
+
+/// 已与转接盒配对、只采用未压缩格式的虚拟 iPhone：成对端点的一致性场景逐字节核对两个方向的声音。
+fn plain_phone(boxed: IpAddr) -> Stack<Phone, phone::Interpreter> {
+    let interpreter = phone::Interpreter::uncompressed();
+    Stack::new(Phone::new(boxed, manner(true)), interpreter)
 }
 
 /// 虚拟亿连车机，使用各协议的虚拟对端共用的命令与事件。
@@ -148,7 +159,7 @@ fn boxed(_phone: IpAddr, _car: IpAddr) -> Stack<Ports, Converter> {
 
 #[test]
 fn a_phone_and_a_car_are_joined_through_the_box() {
-    let joined = suite::pair(phone, car, boxed);
+    let joined = suite::pair(plain_phone, car, boxed);
 
     // 车机的屏区为 1908×672，亿连采用按宏块对齐的码流尺寸；手机的媒体声音到达车机；
     // 通话一路与车机的麦克风采用同一种格式，麦克风因此可用。
@@ -385,6 +396,83 @@ fn a_phone_that_joins_after_the_car_went_dark_learns_of_it_when_the_projection_s
     let planned = |event: &PhoneEvent| matches!(event, PhoneEvent::Planned { .. });
     assert!(told.iter().any(planned), "{told:?}");
     assert!(!told.contains(&PhoneEvent::Night(true)), "{told:?}");
+}
+
+#[test]
+fn on_a_call_the_voices_pass_both_ways_between_the_phone_in_opus_and_the_car() {
+    let mut scene = Projecting::begin(37, false);
+    let speech = Format {
+        sample_rate: 16_000,
+        channels: 1,
+    };
+
+    scene.sim.take_events(scene.car);
+
+    // 手机以通话的用途打开主声音流并请求麦克风：格式是 Opus。车机随即被要求打开麦克风。
+    scene.sim.command(scene.phone, PhoneCommand::Listen(true));
+    scene.sim.run_for(Duration::from_millis(200));
+    assert_eq!(
+        scene.sim.take_events(scene.car),
+        [CarEvent::Listening(true)]
+    );
+    scene.sim.take_events(scene.phone);
+
+    // 两个方向各持续一秒：手机每 20 毫秒送出一段对方的声音，车机的麦克风每 10 毫秒送出一段。
+    for index in 0..50 {
+        let far = PhoneCommand::Sound(tone(16_000, 1, index * 320, 320));
+        scene.sim.command(scene.phone, far);
+        for half in 0..2 {
+            let near = tone(16_000, 1, (2 * index + half) * 160, 160);
+            scene.sim.command(scene.car, CarCommand::Speak(near));
+            scene.sim.run_for(Duration::from_millis(10));
+        }
+    }
+    scene.sim.run_for(Duration::from_millis(200));
+
+    // 车机：通话的声音按通话一路的格式开始出声一次（亿连的车机在播放音乐的通道上播放它），
+    // 收到的是手机送出的声音。
+    let seen = scene.sim.take_events(scene.car);
+    let started = CarEvent::SoundStarted {
+        lane: Lane::Media,
+        format: speech,
+    };
+    assert_eq!(seen.first(), Some(&started));
+    let mut far = Vec::new();
+    for event in &seen[1..] {
+        let CarEvent::Sound {
+            lane: Lane::Media,
+            data,
+        } = event
+        else {
+            panic!("不是通话的声音：{event:?}");
+        };
+        far.extend_from_slice(data);
+    }
+    assert_eq!(far.len(), 50 * 640, "五十包，每包 20 毫秒");
+    assert!(is_tone(&far, 16_000, 1));
+
+    // 手机：收到的是车机麦克风的声音，每包 20 毫秒。
+    let mut near = Vec::new();
+    for event in scene.sim.take_events(scene.phone) {
+        let PhoneEvent::Voice(data) = event else {
+            panic!("不是麦克风的声音：{event:?}");
+        };
+        assert_eq!(data.len(), 640);
+        near.extend(data);
+    }
+    assert_eq!(near.len(), 50 * 640);
+    assert!(is_tone(&near, 16_000, 1));
+
+    // 通话结束：该路声音停止，车机被要求关闭麦克风。
+    scene.sim.command(scene.phone, PhoneCommand::Listen(false));
+    scene.sim.run_for(Duration::from_millis(200));
+    let seen = scene.sim.take_events(scene.car);
+    assert!(
+        seen.contains(&CarEvent::SoundStopped { lane: Lane::Media }),
+        "{seen:?}"
+    );
+    assert!(seen.contains(&CarEvent::Listening(false)), "{seen:?}");
+    assert_eq!(suite::session_events(&mut scene.sim, scene.boxed), []);
 }
 
 #[global_allocator]
@@ -1195,10 +1283,10 @@ fn plugged(boxed: IpAddr) -> Stack<Host, Stack<Car, head_unit::Interpreter>> {
 
 #[test]
 fn a_phone_and_a_car_on_a_usb_cable_are_joined_through_the_box() {
-    let joined = suite::pair(phone, plugged, wired);
+    let joined = suite::pair(plain_phone, plugged, wired);
 
     // 协商的结果与车机经网络接入时相同：传输方式不改变两侧的能力。
-    assert_eq!(joined, suite::pair(phone, car, boxed));
+    assert_eq!(joined, suite::pair(plain_phone, car, boxed));
     assert_eq!(
         joined.size,
         Size {

@@ -382,3 +382,14 @@ pub fn sounding_plan() -> Plan {
 
 /// 接收端下方属于配件自身的两处：配对记录的存放处（把交来的记录保存在内存中），以及仿真的配件身份。
 pub type Shelf = box_types::Beside<box_sim::Shelf<Records>, box_sim::Signer>;
+
+/// 一段单声道的正弦波（16 位、低字节在前）：自第 `from` 个采样帧起的 `frames` 个采样帧。
+pub fn tone(sample_rate: u32, from: usize, frames: usize) -> Vec<u8> {
+    box_conformance::tone::tone(sample_rate, 1, from, frames)
+}
+
+/// 一段声音（16 位、低字节在前、各声道交错）是 [`tone`] 给出的正弦波，每个声道均如此。
+pub fn assert_tone(sound: &[u8], sample_rate: u32, channels: u8) {
+    let heard = box_conformance::tone::is_tone(sound, sample_rate, channels);
+    assert!(heard, "不是送出的正弦波");
+}

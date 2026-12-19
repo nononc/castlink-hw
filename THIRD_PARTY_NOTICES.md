@@ -65,11 +65,13 @@ tools/toolchain.sh cargo run --package xtask -- notices --table
 | `itoa` | 1.0.19 | MIT OR Apache-2.0 |
 | `js-sys` | 0.3.107 | MIT OR Apache-2.0 |
 | `libc` | 0.2.191 | MIT OR Apache-2.0 |
+| `libm` | 0.2.16 | MIT |
 | `linux-raw-sys` | 0.12.1 | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT |
 | `log` | 0.4.35 | MIT OR Apache-2.0 |
 | `memchr` | 2.8.4 | Unlicense OR MIT |
 | `mio` | 1.2.6 | MIT |
 | `num-traits` | 0.2.19 | MIT OR Apache-2.0 |
+| `opus-rs` | 0.1.42 | BSD-3-Clause |
 | `p256` | 0.13.2 | Apache-2.0 OR MIT |
 | `pin-project-lite` | 0.2.19 | Apache-2.0 OR MIT |
 | `poly1305` | 0.9.1 | Apache-2.0 OR MIT |
@@ -193,7 +195,7 @@ tools/toolchain.sh cargo run --package xtask -- notices --table
 - `crates/proto-carplay/src/info.rs` 参照 CastLink（<https://github.com/nononc/castlink>，AGPL-3.0）的
   `Sources/Protocols/CarPlayReceiverControl/CarPlayReceiverInfo.swift` 写成。该文件注明其中的音频格式表改写自
   CarWithin（<https://github.com/xmz28/CarWithin>）的 `App/CarPlayInfo.swift`，后者的文件头原文见上文
-  `hid.rs` 条目；此处沿用的是该表中各种用途的清单，格式改为只报告未压缩的格式。
+  `hid.rs` 条目；此处沿用的是该表中各种用途的清单，以及各项所列的 Opus 的格式，未压缩的格式改为按计划填写。
   `crates/proto-carplay/tests/info.rs` 中对照的文本取自 CastLink 的
   `Tests/CarPlayReceiverControlTests/CarPlayReceiverInfoReferenceTests.swift`，声音的两行除外。
 
@@ -210,7 +212,8 @@ tools/toolchain.sh cargo run --package xtask -- notices --table
 
 - `crates/proto-carplay/src/receiver.rs` 与同名目录中的各个文件参照 CastLink（<https://github.com/nononc/castlink>，AGPL-3.0）的
   `Sources/MediaSources/CarPlayLoopback/CarPlayLoopbackSource.swift` 与同目录的 `CallDesk.swift`、
-  `MicrophoneDesk.swift` 写成。`crates/proto-carplay/src/phone.rs` 是按手机一侧的行为实现的虚拟 iPhone，
+  `MicrophoneDesk.swift` 写成；麦克风的声音编码为 Opus 时每包的时长与码率参照 CastLink 的
+  `Sources/Experimental/CarPlaySameDeviceApple/AppleCarPlayAudioEncoder.swift`。`crates/proto-carplay/src/phone.rs` 是按手机一侧的行为实现的虚拟 iPhone，
   供仿真与用例使用，其中各步的先后、建立会话时携带的各项与提议的功能参照 CastLink 的
   `Sources/Simulation/VirtualCarPlayPhone.swift`。这些文件没有改写自其他项目的声明。
 
@@ -341,3 +344,6 @@ tools/toolchain.sh cargo run --package xtask -- notices --table
   Copyright (C) 2014 Mikkel Kamstrup Erlandsen <mikkel.kamstrup@xamarin.com>
   SPDX-License-Identifier: GPL-2.0-only OR GPL-3.0-only
   ```
+
+- `crates/audio-coding/tests/support/reference.rs` 中的各个包与对照的采样由 libopus
+  （<https://opus-codec.org>，BSD-3-Clause）经 FFmpeg 对一段正弦波编码、解码生成。

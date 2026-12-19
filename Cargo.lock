@@ -36,6 +36,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "audio-coding"
+version = "0.1.0"
+dependencies = [
+ "box-budget",
+ "box-conformance",
+ "box-sim",
+ "opus-rs",
+]
+
+[[package]]
 name = "autocfg"
 version = "1.5.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -664,6 +674,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
 
 [[package]]
+name = "libm"
+version = "0.2.16"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b6d2cec3eae94f9f509c767b45932f1ada8350c4bdb85af2fcab4a3c14807981"
+
+[[package]]
 name = "link-http"
 version = "0.1.0"
 dependencies = [
@@ -752,6 +768,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "opus-rs"
+version = "0.1.42"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "bafbcaf2ed381cdf68ced4ed8d16517de90ffd7424e36f0b9e45d67fbe30b1f9"
+dependencies = [
+ "libm",
+]
+
+[[package]]
 name = "p256"
 version = "0.13.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -802,6 +827,7 @@ name = "proto-carplay"
 version = "0.1.0"
 dependencies = [
  "aes",
+ "audio-coding",
  "box-budget",
  "box-conformance",
  "box-model",

@@ -101,8 +101,13 @@ pub const RULES: &[Rule] = &[
     core("box-types", &[]),
     neutral("box-model", &["box-types"]),
     parser("video-framing", &["box-types", "box-model"]),
+    // 声音的编解码：解码对端发来的包，不依赖工作区内的其他 crate。
+    parser("audio-coding", &[]),
     // 协议之间互不依赖；协议与链路互不依赖。
-    parser("proto-*", &["box-types", "box-model", "video-framing"]),
+    parser(
+        "proto-*",
+        &["box-types", "box-model", "video-framing", "audio-coding"],
+    ),
     parser("link-*", &["box-types"]),
     // 配置页是 HTTP 之上的应用：使用它的请求与应答，不依赖其他链路，也不依赖任何协议。
     parser("box-console", &["box-types", "link-http"]),

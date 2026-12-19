@@ -10,10 +10,13 @@
 //! 数据报可能乱序、重复。接收一侧记录已见到的最大计数，以及其前 64 个计数中哪些已见到：已见到的包不再接收，
 //! 更早的包同样不接收。
 //!
-//! 未压缩的声音在线上是 16 位、高字节在前、各声道交错。
+//! 未压缩的声音在线上是 16 位、高字节在前、各声道交错。Opus 的声音每包的载荷是一个 Opus 包；
+//! 时间戳同样以采样帧计，按协商的格式的采样率。此处只负责封包与解包，不编码也不解码。
 //!
 //! 参照 CastLink 的 `Sources/Protocols/CarPlayScreenStream/AudioStream.swift` 写成，该文件的一部分在
-//! CastLink 中改写自 CarWithin。出处见仓库根目录的 `THIRD_PARTY_NOTICES.md`。
+//! CastLink 中改写自 CarWithin；Opus 的码率参照 CastLink 的
+//! `Sources/Experimental/CarPlaySameDeviceApple/AppleCarPlayAudioEncoder.swift`。出处见仓库根目录的
+//! `THIRD_PARTY_NOTICES.md`。
 
 use alloc::vec::Vec;
 
@@ -72,6 +75,15 @@ const FORMATS: [(u64, Codec, u32, u8); 17] = [
     (0x2000_0000, Codec::Opus, 24000, 1),
     (0x4000_0000, Codec::Opus, 48000, 1),
 ];
+
+/// 一路声音以 Opus 传送时，编码一侧所用的码率，以比特每秒计：`sample_rate` 是协商的格式的采样率。
+pub const fn opus_bitrate(sample_rate: u32) -> u32 {
+    if sample_rate < 48_000 {
+        32_000
+    } else {
+        64_000
+    }
+}
 
 impl Format {
     /// 该标志位表示的格式。不是恰好一个可识别的标志位时没有。
