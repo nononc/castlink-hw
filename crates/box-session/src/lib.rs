@@ -107,11 +107,18 @@ pub struct Session {
     state: State,
     source: Option<SourceOffer>,
     sink: Option<SinkOffer>,
+    /// 至今开始过的投屏的次数。
+    projections: u32,
 }
 
 impl Session {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// 至今开始过的投屏的次数，溢出时从零重新计起：供运行环境分辨相继的两次投屏，不改变状态。
+    pub fn projections(&self) -> u32 {
+        self.projections
     }
 
     fn ask_source(&mut self, request: SourceRequest) {
@@ -150,7 +157,10 @@ impl Session {
         let event = match current {
             Some(current) if *current == plan => return,
             Some(_) => Event::Replanned(plan.clone()),
-            None => Event::Started(plan.clone()),
+            None => {
+                self.projections = self.projections.wrapping_add(1);
+                Event::Started(plan.clone())
+            }
         };
         self.ask_sink(SinkRequest::Start(plan.clone()));
         self.ask_source(SourceRequest::Start(plan.clone()));
@@ -272,6 +282,7 @@ impl Default for Session {
             state: State::Idle,
             source: None,
             sink: None,
+            projections: 0,
         }
     }
 }
@@ -332,6 +343,7 @@ mod tests {
             state,
             source: source.then(SourceOffer::default),
             sink: sink.then(SinkOffer::default),
+            projections: 0,
         }
     }
 

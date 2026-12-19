@@ -891,16 +891,83 @@ fn a_sound_the_phone_opens_is_told_for_the_run_log_once_however_often_it_is_open
         looks.sum::<usize>()
     });
     assert_eq!((lines, usage.allocations), (0, 0));
-    // 此前未曾查看时，关于车机的各行与已打开的各路声音一并给出，车机在前。
-    let whole = Noticed::default().notice(watched);
-    let concluded = whole.iter().position(|line| line.starts_with("结论："));
+    // 此前未曾查看时：第一次查看给出关于车机的各行，并得知投屏已经开始；已打开的各路声音自下一次查看起
+    // 给出，其时投屏开始的一行已经写出。
+    let mut fresh = Noticed::default();
+    let first = fresh.notice(watched);
     assert!(
-        concluded.is_some_and(|at| at + 3 == whole.len()),
-        "{whole:?}"
+        first.last().is_some_and(|line| line.starts_with("结论：")),
+        "{first:?}"
     );
-    assert_eq!(about_sound(&whole), [MEDIA_OPENED, MEDIA_ARRIVED]);
+    assert_eq!(fresh.notice(watched), [MEDIA_OPENED, MEDIA_ARRIVED]);
+    assert_eq!(fresh.notice(watched), [] as [&str; 0]);
     // 其间投屏没有结束。
     assert_eq!(phases(&sim.take_events(boxed)), []);
+
+    // 手机离开之后再来，投屏重新开始：关于车机的各行不再给出；此前说明过的各路声音在新的一次投屏之内
+    // 重新说明，仍然各一次。
+    sim.command(phone, PhoneCommand::Leave);
+    assert_eq!(noting(&mut sim, boxed, &mut noticed, 500), [] as [&str; 0]);
+    sim.command(phone, PhoneCommand::Join);
+    assert_eq!(
+        noting(&mut sim, boxed, &mut noticed, 4_000),
+        [] as [&str; 0]
+    );
+    assert_eq!(
+        phases(&sim.take_events(boxed)).last(),
+        Some(&Phase::Projecting)
+    );
+    let again = [
+        (PhoneCommand::SoundStart, &[MEDIA_OPENED][..]),
+        (PhoneCommand::Sound(vec![0x11; 3_840]), &[MEDIA_ARRIVED]),
+        (PhoneCommand::SoundStop, &[]),
+        (PhoneCommand::SoundStart, &[]),
+        (PhoneCommand::Sound(vec![0x22; 3_840]), &[]),
+    ];
+    for (step, (command, lines)) in again.into_iter().enumerate() {
+        sim.command(phone, command);
+        let told = noting(&mut sim, boxed, &mut noticed, 200);
+        assert_eq!(told, owned(lines), "第 {step} 步");
+    }
+    // 上一次投屏期间查看过、此后未曾查看的一方：此刻已打开的各路声音与它上一次查看时相同，
+    // 其间投屏重新开始过，各行同样重新给出。
+    let watched = sim.machine(boxed).upper();
+    assert_eq!(fresh.notice(watched), [] as [&str; 0]);
+    assert_eq!(fresh.notice(watched), [MEDIA_OPENED, MEDIA_ARRIVED]);
+}
+
+#[test]
+fn what_is_learned_of_the_car_and_of_the_sounds_between_two_looks_is_told_together() {
+    let mut sim = Sim::new(31);
+    let (box_at, car_at) = (Sim::nth_address(1), Sim::nth_address(2));
+    let phone = sim.add_node("phone", phone(box_at));
+    let boxed = sim.add_node("box", powered(paired(), car_at));
+    // 直接操作亿连的虚拟车机：由用例决定它何时再次报告自身。
+    let car = sim.add_node("car", Car::new(box_at, head_unit::Manner::default()));
+    sim.command(phone, PhoneCommand::Join);
+    let mut noticed = Noticed::default();
+    noting(&mut sim, boxed, &mut noticed, 4_000);
+    assert_eq!(
+        phases(&sim.take_events(boxed)).last(),
+        Some(&Phase::Projecting)
+    );
+
+    // 两次查看之间，车机再次报告自身（触控由有变无），手机打开一路声音：一次查看给出二者，车机在前。
+    let body = br#"{"HUID":"HU-TEST","supportScreenTouch":false}"#;
+    let again = Packet::new(CLIENT_INFO, bytes::Bytes::from_static(body));
+    sim.command(car, head_unit::Command::Ask(again));
+    sim.command(phone, PhoneCommand::SoundStart);
+    sim.run_for(Duration::from_millis(200));
+    let told = noticed.notice(sim.machine(boxed).upper());
+
+    let untouched = |line: &String| line.starts_with("结论：") && line.contains("触控无");
+    assert_eq!(
+        told.iter().filter(|line| untouched(line)).count(),
+        1,
+        "{told:?}"
+    );
+    assert_eq!(about_sound(&told), [MEDIA_OPENED]);
+    assert_eq!(told.last().map(String::as_str), Some(MEDIA_OPENED));
 }
 
 #[test]

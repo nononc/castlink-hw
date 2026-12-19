@@ -379,6 +379,34 @@ fn after_an_end_a_new_start_waits_for_both_sides_to_offer_again() {
 }
 
 #[test]
+fn the_projections_begun_so_far_are_counted() {
+    let begun = |driven: &Driven| driven.session.inner().projections();
+    let mut driven = Driven::new();
+    assert_eq!(begun(&driven), 0);
+
+    // 已被要求开始而只有一侧报告了能力：尚未开始。
+    driven.feed(Input::Above(Command::Start));
+    driven.feed(from_sink(SinkNotice::Offer(car(WIDE))));
+    assert_eq!(begun(&driven), 0);
+    driven.feed(from_source(SourceNotice::Offer(phone())));
+    assert_eq!(begun(&driven), 1);
+
+    // 计划随一侧的能力改变：仍是同一次投屏。
+    let replanned = driven.feed(from_sink(SinkNotice::Offer(car(SQUARE))));
+    assert!(replanned.contains(&event(Event::Replanned(plan(SQUARE)))));
+    assert_eq!(begun(&driven), 1);
+
+    // 结束之后再次开始：另一次投屏。
+    driven.feed(Input::Above(Command::Stop));
+    assert_eq!(begun(&driven), 1);
+    driven.feed(Input::Above(Command::Start));
+    driven.feed(from_sink(SinkNotice::Offer(car(WIDE))));
+    assert_eq!(begun(&driven), 1);
+    driven.feed(from_source(SourceNotice::Offer(phone())));
+    assert_eq!(begun(&driven), 2);
+}
+
+#[test]
 fn a_changed_offer_while_running_restarts_both_sides_on_the_new_plan() {
     let mut driven = Driven::running();
 

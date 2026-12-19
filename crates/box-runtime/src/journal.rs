@@ -35,7 +35,7 @@ pub enum Seen<'a> {
     Event(&'a Event),
     /// 转接盒的状态有变化：新的状态。
     Status(&'a Status),
-    /// 新得知的内容，逐行说明。此前给出过的行不再给出。
+    /// 新得知的内容，逐行说明。内容相同的行何时不重复给出，见 [`Noticed::notice`]。
     Told(&'a [String]),
     /// 使用者在配置页上提出了一项更改：运行环境保存更改的内容并重新组装转接盒。
     Asked(&'a Change),
@@ -382,32 +382,55 @@ fn learned(facing: &Sink, known: &Car) -> Vec<String> {
 #[derive(Default)]
 pub struct Noticed {
     known: Car,
-    heard: Vec<Opened>,
-    /// 已经给出的各行。
+    /// 关于车机已经给出的各行。
     told: Vec<String>,
+    /// 至今开始过的投屏的次数。
+    projections: u32,
+    heard: Vec<Opened>,
+    /// 本次投屏之内关于声音已经给出的各行。
+    voiced: Vec<String>,
 }
 
 impl Noticed {
-    /// 自上一次查看以来，关于车机新得知的内容（见 [`describe`]）与手机新打开的各路声音（见 [`sounds`]），
-    /// 逐行说明；内容相同的一行只给出一次。
+    /// 自上一次查看以来，关于车机新得知的内容（见 [`describe`]）与手机已打开的各路声音的变化
+    /// （见 [`sounds`]），逐行说明。关于车机的一行，内容相同的只给出一次；关于声音的一行，内容相同的在
+    /// 一次投屏之内只给出一次。
     ///
-    /// 二者均没有变化时没有任何一行：只是逐项比较，不分配内存。
+    /// 得知新的一次投屏已经开始时，该次查看不说明声音：已打开的各路声音自下一次查看起重新说明，
+    /// 其时投屏开始的事件已经交给调用方。二者均没有变化时没有任何一行：只是逐项比较，不分配内存。
     pub fn notice<M: Watched>(&mut self, machine: &M) -> Vec<String> {
         let assembled: &Assembled<M::Source, M::Car> = machine.supervised().lower();
-        let mut news = Vec::new();
-        let facing = assembled.lower().right().sink();
-        if *facing.car() != self.known {
-            self.known = facing.car().clone();
-            news = learned(facing, &self.known);
-        }
-        let heard = &self.heard;
-        let changed = |receiver: &&Receiver| !receiver.sounds().eq(heard.iter().copied());
-        if let Some(receiver) = assembled.lower().left().receiver().filter(changed) {
+        let mut news = self.car(assembled.lower().right().sink());
+        let projections = assembled.upper().projections();
+        if projections != self.projections {
+            self.projections = projections;
             self.heard.clear();
-            self.heard.extend(receiver.sounds());
-            news.extend(sounds(&self.heard));
+            self.voiced.clear();
+            return news;
         }
-        unsaid(news, &mut self.told)
+        if let Some(receiver) = assembled.lower().left().receiver() {
+            news.extend(self.sounds(receiver));
+        }
+        news
+    }
+
+    /// 车机的报告有变化时，关于车机尚未给出的各行。
+    fn car(&mut self, facing: &Sink) -> Vec<String> {
+        if *facing.car() == self.known {
+            return Vec::new();
+        }
+        self.known = facing.car().clone();
+        unsaid(learned(facing, &self.known), &mut self.told)
+    }
+
+    /// 手机已打开的各路声音有变化时，关于声音在本次投屏之内尚未给出的各行。
+    fn sounds(&mut self, receiver: &Receiver) -> Vec<String> {
+        if receiver.sounds().eq(self.heard.iter().copied()) {
+            return Vec::new();
+        }
+        self.heard.clear();
+        self.heard.extend(receiver.sounds());
+        unsaid(sounds(&self.heard), &mut self.voiced)
     }
 }
 
