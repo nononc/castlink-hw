@@ -12,7 +12,7 @@
 //!   转接盒不提供其他服务，手机把通话或媒体的声音经蓝牙交给本机时，声音便不再经投屏送出。
 //! - 一台设备由未配对变为已配对时，向上报告与它完成了配对，及它的名称；名称无法取得时以它的地址代替。
 //! - 给出了名称时（[`Agent::named`]），每次成为可用时把适配器在蓝牙上显示的名称设为该名称：
-//!   使用者在对方的设备上按它找到本机。没有给出时沿用系统设定的名称。
+//!   使用者在对方的设备上按它找到本机。没有给出、或适配器不接受该名称时，沿用系统设定的名称。
 //! - 每次成为可用时，首先按窗口此刻的状态设置适配器：上一次运行留下的「可被发现」由此清除。
 //!   本模块被丢弃时无法再与总线往来，适配器的设置由 `bluetoothd` 保留到下一次运行。
 //! - 只有 `bluetoothd` 可以调用配对代理：登记的调用由哪一方应答，其后只认该方的调用与信号，
@@ -97,6 +97,8 @@ enum Role {
     Listed,
     /// 设置适配器的一项属性。
     Set,
+    /// 设置适配器在蓝牙上显示的名称。
+    Aliased,
     /// 要求适配器上电。
     Powered,
     /// 取一台刚完成配对的设备的名称；其中是该设备的对象路径。
@@ -246,7 +248,7 @@ impl<H: Host> Agent<H> {
         self.notices.push_back(Notice::Usable(usable));
         if usable {
             if let Some(name) = self.name.clone() {
-                self.set("Alias", Variant::from(name));
+                self.put("Alias", Variant::from(name), Role::Aliased);
             }
             self.apply();
         } else {
@@ -254,13 +256,18 @@ impl<H: Host> Agent<H> {
         }
     }
 
-    /// 设置适配器的一项属性。
-    fn set(&mut self, name: &str, value: Variant<'_>) {
+    /// 设置适配器的一项属性，应答按 `role` 处理。
+    fn put(&mut self, name: &str, value: Variant<'_>, role: Role) {
         let Some(adapter) = self.adapter.clone() else {
             return;
         };
         let body = (ADAPTER, name, value);
-        self.call(BLUEZ, &adapter, PROPERTIES, "Set", &body, Role::Set);
+        self.call(BLUEZ, &adapter, PROPERTIES, "Set", &body, role);
+    }
+
+    /// 设置适配器的一项属性。适配器不接受时重新开始。
+    fn set(&mut self, name: &str, value: Variant<'_>) {
+        self.put(name, value, Role::Set);
     }
 
     /// 按配对窗口此刻的状态设置适配器：开启时可被发现、可以配对，二者的时限不限；关闭时二者均否。
@@ -285,12 +292,14 @@ impl<H: Host> Agent<H> {
                 Role::Named(device) => self.bonded(address(&device)),
                 // 适配器无法上电：按不可用处理，等待它上电。
                 Role::Powered => {}
+                // 适配器不接受给出的名称：沿用系统设定的名称，配对不受影响。
+                Role::Aliased => {}
                 _ => self.rest(),
             };
         }
         match role {
             // 适配器上电之后，`bluetoothd` 以信号告知。
-            Role::Matched | Role::Set | Role::Powered => {}
+            Role::Matched | Role::Set | Role::Powered | Role::Aliased => {}
             Role::Registered => {
                 let sender = reply.header().sender().map(|name| name.to_string());
                 self.daemon = sender;

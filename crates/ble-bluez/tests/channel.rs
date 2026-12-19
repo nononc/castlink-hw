@@ -889,6 +889,35 @@ fn a_connection_that_fails_while_writing_is_reported_closed() {
 }
 
 #[test]
+fn after_a_connection_fails_while_writing_the_phone_is_dialed_as_after_any_other_loss() {
+    let mut scene = Scene::serving(true);
+    let (phone, _) = scene.hands(SERVED, IPHONE);
+    reports(&mut scene);
+    assert_eq!(scene.recalled_in(), None, "有连接时不连接手机");
+    drop(phone);
+
+    // 状态机有待发送的字节：连接的失效在写入时发现，先于读取。
+    let mut supply = |_: ConnId, _: usize, out: &mut Segments| out.push(Bytes::from_static(b"x"));
+    scene.channel.pull(&mut supply);
+    scene.channel.pull(&mut supply);
+    assert_eq!(scene.recalled_in(), Some(DIAL_AFTER), "写入失败时即约定");
+    assert_eq!(reports(&mut scene), [closed(1)]);
+
+    // 其间没有连接失效的拉取不改变约定的时刻。
+    assert_eq!(scene.recalled_in(), Some(DIAL_AFTER));
+    let soon = Duration::from_secs(1);
+    scene.pass(soon);
+    scene.channel.pull(&mut supply);
+    scene.quiet();
+    assert_eq!(scene.recalled_in(), Some(DIAL_AFTER - soon));
+
+    // 到约定的时刻，由本机连接手机一侧的服务。
+    scene.pass(DIAL_AFTER - soon);
+    let dialing = lists(&mut scene, &[]);
+    scene.answers(&dialing);
+}
+
+#[test]
 fn an_outbound_connection_cannot_be_made_and_unlistening_withdraws_the_registration() {
     let mut scene = Scene::serving(true);
     let (mut phone, _) = scene.hands(SERVED, IPHONE);

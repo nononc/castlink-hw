@@ -439,6 +439,25 @@ fn a_port_given_a_name_gives_it_to_the_adapter_each_time_it_becomes_usable() {
 }
 
 #[test]
+fn a_name_the_adapter_does_not_take_leaves_the_port_usable() {
+    let mut scene = Scene::with(|agent| agent.named("前排的屏"));
+    let listed = scene.registers();
+    scene.returns(&listed, &adapters(&[(HCI0, true)]));
+
+    // 适配器不接受给出的名称：其后的设置不受影响，端口可用，与总线的连接没有重新建立。
+    let named = scene.receives();
+    scene.refuses(&named);
+    assert_eq!(scene.sets(2), [off("Discoverable"), off("Pairable")]);
+    assert_eq!(scene.reports(), [Notice::Usable(true)]);
+    assert_eq!(scene.world.borrow().connects, 1);
+
+    // 配对窗口同样可以开启。
+    scene.request(Request::Open);
+    assert_eq!(scene.sets(4).len(), 4);
+    assert_eq!(scene.reports(), []);
+}
+
+#[test]
 fn opening_the_window_makes_the_adapter_discoverable_and_pairable_without_a_time_limit() {
     let mut scene = Scene::usable();
 

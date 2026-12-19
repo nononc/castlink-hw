@@ -633,9 +633,15 @@ impl<H: Host> Port<Streams> for Channel<H> {
                 lost.push(link.conn);
             }
         }
+        let failed = !lost.is_empty();
         for conn in lost {
             self.links.retain(|link| link.conn != conn);
             self.notices.push_back(Notice::Closed { conn });
+        }
+        // 连接的失效在写入时发现，与读取时发现的相同：约定由本机连接手机一侧的服务的时刻。
+        if failed {
+            self.appoint(DIAL_AFTER);
+            self.arm();
         }
         pulled
     }
