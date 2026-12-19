@@ -19,6 +19,7 @@ tools/toolchain.sh cargo run --package xtask -- notices --table
 | `aes` | 0.9.4 | MIT OR Apache-2.0 |
 | `autocfg` | 1.5.2 | Apache-2.0 OR MIT |
 | `base16ct` | 0.2.0 | Apache-2.0 OR MIT |
+| `base16ct` | 1.0.0 | Apache-2.0 OR MIT |
 | `bitflags` | 2.13.2 | MIT OR Apache-2.0 |
 | `block-buffer` | 0.10.4 | MIT OR Apache-2.0 |
 | `block-buffer` | 0.12.2 | MIT OR Apache-2.0 |
@@ -68,6 +69,7 @@ tools/toolchain.sh cargo run --package xtask -- notices --table
 | `libm` | 0.2.16 | MIT |
 | `linux-raw-sys` | 0.12.1 | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT |
 | `log` | 0.4.35 | MIT OR Apache-2.0 |
+| `md-5` | 0.11.0 | MIT OR Apache-2.0 |
 | `memchr` | 2.8.4 | Unlicense OR MIT |
 | `mio` | 1.2.6 | MIT |
 | `num-traits` | 0.2.19 | MIT OR Apache-2.0 |
@@ -91,6 +93,7 @@ tools/toolchain.sh cargo run --package xtask -- notices --table
 | `serde_derive` | 1.0.230 | MIT OR Apache-2.0 |
 | `serde_json` | 1.0.157 | MIT OR Apache-2.0 |
 | `serde_repr` | 0.1.21 | MIT OR Apache-2.0 |
+| `serdect` | 0.4.3 | Apache-2.0 OR MIT |
 | `sha1` | 0.11.0 | MIT OR Apache-2.0 |
 | `sha2` | 0.10.9 | MIT OR Apache-2.0 |
 | `sha2` | 0.11.3 | MIT OR Apache-2.0 |
@@ -333,6 +336,35 @@ tools/toolchain.sh cargo run --package xtask -- notices --table
   `crates/proto-easyconn/tests/touch.rs` 中的取值取自 CastLink 的
   `Tests/EasyConnProtocolTests/EasyConnTouchTests.swift`。CastLink 的该文件注明其中两处（业务端口命令 `0x40010`
   的解码、坐标反映射）改写自 DashCast.Ford，此处未使用这两部分。
+
+- `crates/proto-carlife/src/` 之下的 `wire.rs`、`proto.rs`、`message.rs` 分别参照 CastLink
+  （<https://github.com/nononc/castlink>，AGPL-3.0）的 `Sources/Protocols/CarLifeProtocol/` 之下的
+  `CarLifeFraming.swift`、`CarLifeProto.swift`、`CarLifeSession.swift` 写成。其中第一个与第三个文件的开头注明
+  其做法对照 CarWithin 与 OpenXPlay 的实现；CastLink 的 `THIRD_PARTY_NOTICES.md` 记载这三个文件改写自
+  CarWithin（<https://github.com/xmz28/CarWithin>）的 `App/CarLifeOutput.swift`，后者的文件头原文如下：
+
+  ```text
+  // SPDX-FileCopyrightText: 2026 OpenXPlay.org
+  // SPDX-License-Identifier: AGPL-3.0-only
+  // Swift port of OpenXPlay-Stream kotlin/carlife (CarlifeFraming, Proto, CarlifeCrypto, CarlifeInput,
+  // CarlifeSession, CarlifeOutput, ReceiverProfile). Experimental; see THIRD_PARTY_NOTICES.txt.
+  ```
+
+  同一目录之下的 `cipher.rs`、`key.rs`、`auth.rs` 分别参照 CastLink 的 `CarLifeContentCipher.swift`、
+  `CarLifeKeyExchange.swift`、`CarLifeAuth.swift` 写成，`crates/proto-carlife/tests/auth.rs` 中的一组对照值取自
+  CastLink 的 `Tests/CarLifeProtocolTests/CarLifeProtocolTests.swift`。这几个文件没有改写自其他项目的声明，
+  CastLink 的 `THIRD_PARTY_NOTICES.md` 中也没有相应的记载。
+
+- `crates/proto-carlife/src/` 之下的 `wire.rs`（12 字节的包头中的时间戳、消息号中表示发送一方的一位）、
+  `message.rs`（各个消息号、正文中各字段的编号、车机各项功能的名称、按键的键码）、`cipher.rs`（加密所及的范围）
+  与 `key.rs`（车机保存密钥的方式）另参照 Apollo-DuerOS（<https://github.com/ApolloAuto/apollo-DuerOS>，
+  Apache-2.0）中的 `CarLife-Android-Vehicle` 与 `CarLife-Vehicle-Lib` 写成。该项目实现的是车机一侧；
+  此处实现的是与之相对的手机一侧。其源文件的文件头中的版权与许可声明如下，年份因文件而异：
+
+  ```text
+  Copyright 2017 The Baidu Authors. All Rights Reserved.
+  Licensed under the Apache License, Version 2.0 (the "License");
+  ```
 
 - `crates/link-usbmux/src/packet.rs`、`wire.rs`、`device.rs`、`host.rs` 参照 usbmuxd
   （<https://github.com/libimobiledevice/usbmuxd>）的 `src/device.c` 写成。usbmuxd 实现的是主机一侧；
