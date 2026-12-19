@@ -70,6 +70,11 @@ fn owner() -> Identity {
     Identity::new(b"9A6F1C0E-7B2D-4F3A-8E15-0D4C6B7A2E91", counting(0x60))
 }
 
+/// 乘客的手机，同样已与转接盒配对。
+fn passenger() -> Identity {
+    Identity::new(b"3C8E5D1A-6F4B-4A2C-9D70-1E5B8A3F6C24", counting(0xA0))
+}
+
 /// 虚拟 iPhone，使用各协议的虚拟对端共用的命令与事件。`paired` 为假时它尚未与转接盒配对，接入时先按口令配对。
 fn phone_that(paired: bool, boxed: IpAddr) -> Stack<Phone, phone::Interpreter> {
     let manner = phone::Manner {
@@ -164,6 +169,69 @@ fn a_phone_and_a_car_are_joined_through_the_box() {
             microphone: true,
         }
     );
+}
+
+#[test]
+fn a_second_paired_phone_that_keeps_coming_does_not_disturb_the_projection() {
+    let size = Size {
+        width: 1904,
+        height: 672,
+    };
+    // 两部手机放映的码流各有一帧是对方没有的。
+    let clip = |units: &[&[u8]]| Clip::new(size, 25, &stream(units)).expect("码流可用");
+    let (owned, ridden) = (
+        clip(&[SPS, PPS, KEY, SECOND]),
+        clip(&[SPS, PPS, KEY, THIRD]),
+    );
+    let mut sim = Sim::new(47);
+    let at = Sim::nth_address(0);
+    let mut phones = paired();
+    phones.remember(passenger().id(), passenger().public());
+    let ports = Beside::new(
+        Beside::new(Passthrough::new(), shelved()),
+        Passthrough::new(),
+    );
+    let converter = converter(carplay(), phones, easyconn());
+    let boxed = sim.add_node("box", Stack::new(ports, converter));
+    let car = sim.add_node("car", car(at));
+    sim.command(boxed, Command::Start);
+    sim.command(car, CarCommand::Arrive);
+
+    // 车主的手机放映一段码流。
+    let showing = Stack::new(phone(at), Presenter::new(owned, None));
+    sim.add_node("owner", showing);
+    sim.run_for(Duration::from_secs(5));
+    assert!(pictures(&sim.take_events(car)) > 50);
+    suite::session_events(&mut sim, boxed);
+
+    // 乘客的手机随后接入：它的连接被关闭之后，每隔一秒再来。
+    let riding = phone::Manner {
+        identity: passenger(),
+        accessory: Some(accessory().public()),
+        pin: PIN.to_string(),
+        seed: counting(0xB0),
+        epoch: EPOCH,
+    };
+    let riding = Stack::new(Phone::new(at, riding), phone::Interpreter::new());
+    sim.add_node(
+        "passenger",
+        Stack::new(riding, Presenter::new(ridden, None)),
+    );
+    sim.run_for(Duration::from_secs(60));
+
+    assert_eq!(
+        suite::session_events(&mut sim, boxed),
+        [],
+        "投屏没有中断，也没有重新开始"
+    );
+    let shown = shown(sim.take_events(car));
+    assert!(
+        shown.len() > 25 * 55,
+        "车机在一分钟之内收到 {} 帧",
+        shown.len()
+    );
+    let from_the_passenger = shown.iter().filter(|data| data.ends_with(THIRD)).count();
+    assert_eq!(from_the_passenger, 0, "车机收到的画面全部来自车主的手机");
 }
 
 #[test]
