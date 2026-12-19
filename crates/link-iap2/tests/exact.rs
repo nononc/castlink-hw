@@ -788,3 +788,68 @@ fn the_limit_is_counted_anew_for_each_connection() {
     driven.now = Instant::ORIGIN + SETUP_LIMIT;
     assert!(driven.feed(Input::Tick).is_empty());
 }
+
+fn listen() -> OutputOf<Accessory> {
+    Output::Below(Either::Left(Request::Listen { port: PORT }))
+}
+
+fn unlisten() -> OutputOf<Accessory> {
+    Output::Below(Either::Left(Request::Unlisten { port: PORT }))
+}
+
+fn closed() -> InputOf<Accessory> {
+    Input::Below(Either::Left(Notice::Closed { conn: CONN }))
+}
+
+#[test]
+fn once_the_phone_has_joined_a_connection_that_ends_is_not_waited_for_again() {
+    let mut driven = Driven::identified();
+
+    // 手机已接入，已有的连接仍在：继续监听。
+    assert!(driven.feed(Input::Above(Command::Joined)).is_empty());
+
+    // 手机断开配件通道上的连接：不再监听。
+    assert_eq!(
+        driven.feed(closed()),
+        [event(Event::Ended(Reason::PeerClosed)), unlisten()]
+    );
+    driven.now = driven.now + Duration::from_secs(600);
+    assert!(driven.feed(Input::Tick).is_empty());
+
+    // 手机离开：重新监听，此后的连接得以建立。
+    assert_eq!(driven.feed(Input::Above(Command::Left)), [listen()]);
+    let again = accepted(PORT, ConnId(6));
+    assert!(driven.feed(Input::Below(Either::Left(again))).is_empty());
+    assert_eq!(
+        driven.accessory.next_wake(),
+        Some(driven.now + SYN_DELAY),
+        "新的连接上先发出在线标记，随后是 SYN"
+    );
+}
+
+#[test]
+fn a_phone_that_joins_when_no_connection_is_left_stops_the_listening() {
+    let mut driven = Driven::identified();
+
+    // 手机尚未接入：连接结束之后继续监听。
+    assert_eq!(
+        driven.feed(closed()),
+        [event(Event::Ended(Reason::PeerClosed))]
+    );
+
+    assert_eq!(driven.feed(Input::Above(Command::Joined)), [unlisten()]);
+    assert!(driven.feed(Input::Above(Command::Joined)).is_empty());
+    assert_eq!(driven.feed(Input::Above(Command::Left)), [listen()]);
+    assert!(driven.feed(Input::Above(Command::Left)).is_empty());
+}
+
+#[test]
+fn a_connection_the_accessory_gives_up_while_the_phone_is_joined_stops_the_listening_too() {
+    let mut driven = Driven::linked();
+    assert!(driven.feed(Input::Above(Command::Joined)).is_empty());
+
+    driven.now = Instant::ORIGIN + SETUP_LIMIT;
+    let mut expected = ended(Reason::Stalled);
+    expected.push(unlisten());
+    assert_eq!(driven.feed(Input::Tick), expected);
+}

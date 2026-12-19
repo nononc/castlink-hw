@@ -12,6 +12,10 @@
 //!    手机接入之前，每隔 [`INVITE_AGAIN`] 重新请求。手机接入之后又离开时，隔 [`INVITE_AFTER_LEAVING`] 才再次请求：
 //!    手机接连几次接入之后随即离开时，这段间隔逐次加长，请求因此不会接连不断。
 //!
+//! 6. 手机接入之后（[`Command::Joined`]）不再需要配件通道：它在投屏开始时要求配件停用蓝牙，过后自行断开
+//!    配件通道上的连接。手机接入期间该连接结束之后，配件不再监听，下层因此不再为手机建立连接；
+//!    手机离开（[`Command::Left`]）之后重新监听。
+//!
 //! 任何一步不符合协议时，该连接到此结束（[`Event::Ended`]）并被关闭；状态机继续等待下一条连接。
 //! 连接建立之后 [`SETUP_LIMIT`] 之内认证与识别没有完成时同样如此：手机保持连接而不再应答时，
 //! 配件不会一直等待这条连接。此后的各步没有时限：手机在用户同意之前可以不告知无线 CarPlay 可用。
@@ -264,6 +268,8 @@ pub struct Accessory {
     brief: usize,
     /// 下一次重新请求的时刻。
     again: VecDeque<Instant>,
+    /// 正在监听。手机已接入、又没有连接时不监听。
+    listening: bool,
 }
 
 impl Accessory {
@@ -282,7 +288,29 @@ impl Accessory {
             joined_at: None,
             brief: 0,
             again: VecDeque::new(),
+            listening: true,
         }
+    }
+
+    /// 是否需要监听：手机尚未接入，或已有的连接仍在。
+    fn attends(&self) -> bool {
+        !self.joined || self.link.is_some()
+    }
+
+    /// 按是否需要监听，要求下层开始或停止监听。
+    fn attend(&mut self) {
+        let wanted = self.attends();
+        if wanted == self.listening {
+            return;
+        }
+        self.listening = wanted;
+        let port = self.settings.port;
+        let request = if wanted {
+            Request::Listen { port }
+        } else {
+            Request::Unlisten { port }
+        };
+        self.outputs.push_back(Output::Below(Either::Left(request)));
     }
 
     fn report(&mut self, event: Event) {
@@ -539,6 +567,7 @@ impl Machine for Accessory {
             Input::Above(Command::Left) => self.left(now),
             Input::Tick => self.tick(now),
         }
+        self.attend();
     }
 
     fn poll_output(&mut self, _now: Instant) -> Option<OutputOf<Self>> {
@@ -570,9 +599,12 @@ impl Machine for Accessory {
         [syn, setup, again].into_iter().flatten().min()
     }
 
-    /// 没有连接时不会安排重新请求的时刻；一条连接上，认证、识别、可用各步都发生在链路建立之后，
-    /// 可用又发生在认证与识别之后。
+    /// 手机已接入、又没有连接时不监听，其余时候监听。没有连接时不会安排重新请求的时刻；
+    /// 一条连接上，认证、识别、可用各步都发生在链路建立之后，可用又发生在认证与识别之后。
     fn check(&self) -> Result<(), String> {
+        if self.listening != self.attends() {
+            return Err(String::from("监听与否与手机是否接入、有无连接不相符"));
+        }
         let Some(link) = &self.link else {
             return if self.again.is_empty() {
                 Ok(())
@@ -651,6 +683,21 @@ mod tests {
                 "声明的长度为 {claimed} 字节"
             );
             assert_eq!(link.next_message(), Ok(None), "声明的长度为 {claimed} 字节");
+        }
+    }
+
+    #[test]
+    fn listening_that_does_not_match_the_phone_and_the_connection_does_not_pass() {
+        let mut deaf = accessory();
+        deaf.listening = false;
+        let mut needless = accessory();
+        needless.joined = true;
+
+        for broken in [deaf, needless] {
+            assert_eq!(
+                broken.check(),
+                Err(String::from("监听与否与手机是否接入、有无连接不相符"))
+            );
         }
     }
 
