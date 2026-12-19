@@ -16,6 +16,8 @@
 //!    手机的接入只在它构成呼叫时记入配对记录：被关闭的连接不改变记录。
 //!    未通过验证的连接至多保留 [`MOST_UNVERIFIED`] 条，超出时关闭其中最早的一条。
 //!    配对与验证中的公钥运算交给运行环境执行（[`Task`]）。已配对的手机有变化时，把整份记录交给下层保存。
+//!    配对的第 1 步不需要口令即可提出，却要配件作两次大数的幂运算：[`SETUP_WINDOW`] 之内至多开始
+//!    [`MOST_SETUPS`] 次配对，超出时关闭提出配对的连接。验证不受此限。
 //! 2. 事件端口（[`EVENTS`]）：呼叫建立会话（不带流的 `SETUP`）时，配件在应答中给出该端口；手机随后建立连接，
 //!    配件在该连接上发送命令（见 [`crate::events`]）。
 //! 3. 画面端口（[`SCREEN`]）：手机在带流的 `SETUP` 中请求打开画面流，配件在应答中给出该端口；手机随后建立
@@ -174,6 +176,10 @@ pub fn sound_ports(kind: Kind) -> (u16, u16) {
 pub const MOST_UNVERIFIED: usize = 4;
 /// 一条控制连接上手机尚未取走的应答的字节数上限。
 pub const MOST_UNSENT: usize = 1024 * 1024;
+/// [`SETUP_WINDOW`] 之内开始配对的次数上限。
+pub const MOST_SETUPS: usize = 4;
+/// 计算配对次数的时间范围。
+pub const SETUP_WINDOW: Duration = Duration::from_secs(20);
 /// 同时等待配件身份答复的认证的个数上限。超出时不再向配件身份提出要求，按配件身份无法给出答复处理。
 pub const MOST_ATTESTING: usize = 4;
 /// 计划变更、当前呼叫被关闭之后，等待手机重新接入并构成新的呼叫的最长时间。
@@ -310,6 +316,8 @@ pub struct Receiver {
     desk: Desk,
     /// 已向配件身份提出要求、尚未得到全部答复的各次认证，按提出的先后。
     attesting: VecDeque<Attesting>,
+    /// 最近几次配对开始的时刻，至多 [`MOST_SETUPS`] 个，早的在前。
+    setups: VecDeque<Instant>,
 }
 
 /// 一次等待配件身份答复的认证：每次先后提出两项要求，证书与签名。
@@ -335,6 +343,7 @@ impl Receiver {
             hold: Hold::Not,
             desk: Desk::default(),
             attesting: VecDeque::new(),
+            setups: VecDeque::new(),
         };
         for port in PORTS {
             receiver.below(Request::Listen { port });
@@ -617,7 +626,12 @@ impl Receiver {
                         return self.broke(conn);
                     }
                 }
-                Event::Work(work) => self.outputs.push_back(Output::Job(Task { conn, work })),
+                Event::Work(work) => {
+                    if matches!(*work, Work::Challenge { .. }) && !self.may_set_up(now) {
+                        return self.dismiss(conn);
+                    }
+                    self.outputs.push_back(Output::Job(Task { conn, work }));
+                }
                 Event::Paired(paired) => {
                     self.record(|phones| phones.remember(&paired.id, paired.key));
                 }
@@ -679,6 +693,22 @@ impl Receiver {
             link.control.attested(proof);
             self.serve(now, conn);
         }
+    }
+
+    /// 此刻可否再开始一次配对；可以时把此刻计入。
+    fn may_set_up(&mut self, now: Instant) -> bool {
+        while self
+            .setups
+            .front()
+            .is_some_and(|earliest| now >= *earliest + SETUP_WINDOW)
+        {
+            self.setups.pop_front();
+        }
+        if self.setups.len() >= MOST_SETUPS {
+            return false;
+        }
+        self.setups.push_back(now);
+        true
     }
 
     /// 关闭一条不属于任何呼叫的控制连接。
@@ -888,6 +918,9 @@ impl Machine for Receiver {
         }
         if self.desk.doubled() {
             return Err(String::from("同一条连接被记录了两次"));
+        }
+        if self.setups.len() > MOST_SETUPS {
+            return Err(String::from("记录的配对开始的时刻超过了上限"));
         }
         let broken = match (&self.desk.call, &self.profile, &self.returning) {
             (_, None, _) if self.hold.taken() => "没有计划，却持有主声音",

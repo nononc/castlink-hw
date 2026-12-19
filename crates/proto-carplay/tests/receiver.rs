@@ -30,8 +30,9 @@ use proto_carplay::modes::{self, Entity};
 use proto_carplay::pairing::{phone, Identity, Phones};
 use proto_carplay::plist::{self, Value};
 use proto_carplay::receiver::{
-    sound_ports, Receiver, Task, ALIVE, CONTROL, EVENTS, MOST_ATTESTING, MOST_UNSENT,
-    MOST_UNVERIFIED, QUIET_LIMIT, RECORD_LIMIT, RETURN_LIMIT, SCREEN, SCREEN_LIMIT, TENURE, TIMING,
+    sound_ports, Receiver, Task, ALIVE, CONTROL, EVENTS, MOST_ATTESTING, MOST_SETUPS, MOST_UNSENT,
+    MOST_UNVERIFIED, QUIET_LIMIT, RECORD_LIMIT, RETURN_LIMIT, SCREEN, SCREEN_LIMIT, SETUP_WINDOW,
+    TENURE, TIMING,
 };
 use proto_carplay::rtsp::{self, Response, Version};
 use proto_carplay::screen::{self, Writer};
@@ -1354,6 +1355,74 @@ fn a_phone_seen_again_moves_to_the_end_of_the_record() {
     assert!(second.verify(&mut driven));
     assert_eq!(driven.kept.len(), 2);
     assert_eq!(driven.kept[1], knowing(&[owner(), passenger()]));
+}
+
+/// 一部没有配对的手机在一条新的连接上提出配对的第 1 步。给出该连接，以及应答的状态码；连接被关闭时没有应答。
+fn setting_up(driven: &mut Driven) -> (ConnId, Option<u16>) {
+    let mut stranger = Phone::connect(driven, passenger());
+    let pairing = phone::Setup::new(stranger.identity.clone(), PIN, counting(0x30));
+    stranger.send(driven, "POST", "/pair-setup", &pairing.first());
+    let replies = support::responses(&driven.sent(stranger.conn));
+    (stranger.conn, replies.first().map(|reply| reply.status))
+}
+
+#[test]
+fn pairing_can_be_started_only_so_many_times_in_a_while() {
+    let mut driven = Driven::new(knowing(&[owner()]));
+
+    // 相隔 4 秒的四次均得到应答。每次之后手机断开，未通过验证的连接因此不会超出上限。
+    for _ in 0..MOST_SETUPS {
+        let (conn, status) = setting_up(&mut driven);
+        assert_eq!(status, Some(200));
+        driven.hang_up(conn);
+        driven.pass(Duration::from_secs(4));
+    }
+    assert_eq!(driven.asked(), []);
+
+    // 第一次开始之后不足 `SETUP_WINDOW`：提出配对的连接被关闭，没有应答。
+    driven.pass(SETUP_WINDOW - Duration::from_secs(16) - Duration::from_millis(1));
+    let (conn, status) = setting_up(&mut driven);
+    assert_eq!(status, None);
+    assert_eq!(driven.asked(), [close(conn)]);
+
+    // 已配对的手机的验证不受此限。
+    let mut known = Phone::connect(&mut driven, owner());
+    assert!(known.verify(&mut driven));
+    driven.hang_up(known.conn);
+    driven.reported();
+
+    // 满 `SETUP_WINDOW`：最早的一次不再计入，可以再开始一次；其后的一次仍被关闭。
+    driven.pass(Duration::from_millis(1));
+    let (conn, status) = setting_up(&mut driven);
+    assert_eq!(status, Some(200));
+    driven.hang_up(conn);
+    let (conn, status) = setting_up(&mut driven);
+    assert_eq!(status, None);
+    assert_eq!(driven.asked(), [close(conn)]);
+
+    assert_eq!(MOST_SETUPS, 4);
+    assert_eq!(SETUP_WINDOW, Duration::from_secs(20));
+}
+
+#[test]
+fn a_pairing_that_was_refused_for_being_one_too_many_does_not_count() {
+    let mut driven = Driven::new(knowing(&[owner()]));
+    for _ in 0..MOST_SETUPS {
+        let (conn, status) = setting_up(&mut driven);
+        assert_eq!(status, Some(200));
+        driven.hang_up(conn);
+    }
+
+    // 被关闭的各次不推迟下一次可以开始的时刻。
+    for _ in 0..3 {
+        driven.pass(Duration::from_secs(5));
+        let (conn, status) = setting_up(&mut driven);
+        assert_eq!(status, None);
+        assert_eq!(driven.asked(), [close(conn)]);
+    }
+    driven.pass(Duration::from_secs(5));
+    let (_, status) = setting_up(&mut driven);
+    assert_eq!(status, Some(200));
 }
 
 #[test]
