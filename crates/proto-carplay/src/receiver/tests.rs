@@ -348,6 +348,7 @@ fn main_sound(forwarded: bool) -> Sound {
         decoder: None,
         receiver: audio::Receiver::new(b"shared", 1),
         heard: None,
+        refused: false,
     }
 }
 
@@ -428,9 +429,33 @@ fn a_microphone_that_does_not_match_what_was_told_or_has_no_stream_does_not_pass
             channels: 1,
         });
     });
+    // 该路上的请求记为未获接受，却有麦克风的去向。
+    let served_though_refused = broken(projecting(), |receiver| {
+        let call = call_of(receiver);
+        call.sounds.push(Sound {
+            refused: true,
+            ..main_sound(false)
+        });
+        call.uplink = Some(uplink());
+        call.listening = Some(speech);
+    });
+    // 请求未获接受而没有去向：符合。
+    let only_refused = broken(projecting(), |receiver| {
+        call_of(receiver).sounds.push(Sound {
+            refused: true,
+            ..main_sound(false)
+        });
+    });
 
-    assert_eq!(matched, Ok(()));
-    for refused in [untold, told_too_much, without_stream, told_another_format] {
+    assert_eq!((matched, only_refused), (Ok(()), Ok(())));
+    let broken = [
+        untold,
+        told_too_much,
+        without_stream,
+        told_another_format,
+        served_though_refused,
+    ];
+    for refused in broken {
         assert_eq!(refused, unmatched);
     }
 }

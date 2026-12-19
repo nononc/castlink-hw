@@ -37,7 +37,7 @@ use proto_carplay::receiver::{
 use proto_carplay::rtsp::{self, Response, Version};
 use proto_carplay::screen::{self, Writer};
 use proto_carplay::secure::Channel;
-use proto_carplay::streams::{self, Heard, Kind, Opened};
+use proto_carplay::streams::{self, Heard, Kind, Microphone, Opened};
 use proto_carplay::timing::{self, Clock, Stamp};
 use support::{
     accessory, annex_b, assert_tone, avc_record, capabilities, counting, force_keyframe,
@@ -4402,21 +4402,27 @@ fn the_sound_streams_the_phone_has_opened_can_be_looked_at() {
         lane: Lane::Guidance,
         wire: wire(audio::Codec::Pcm, 48_000, 2),
         forward: Some(STEREO),
-        microphone: None,
+        microphone: Microphone::Unasked,
+        arrived: false,
+        delivered: false,
     };
     let call = Opened {
         kind: Kind::Main,
         lane: Lane::Call,
         wire: wire(audio::Codec::Opus, 24_000, 1),
         forward: Some(SPEECH),
-        microphone: Some(SPEECH),
+        microphone: Microphone::Asked(SPEECH),
+        arrived: false,
+        delivered: false,
     };
     let buffered = Opened {
         kind: Kind::MainHigh,
         lane: Lane::Media,
         wire: wire(audio::Codec::AacLc, 44_100, 2),
         forward: None,
-        microphone: None,
+        microphone: Microphone::Unasked,
+        arrived: false,
+        delivered: false,
     };
     let opened: Vec<Opened> = driven.receiver.inner().sounds().collect();
     assert_eq!(opened, [prompt, call, buffered], "按打开的顺序");
@@ -4428,8 +4434,38 @@ fn the_sound_streams_the_phone_has_opened_can_be_looked_at() {
         lane: Lane::Voice,
         wire: wire(audio::Codec::Pcm, 24_000, 1),
         forward: Some(WIDE),
-        microphone: None,
+        microphone: Microphone::Unasked,
+        arrived: false,
+        delivered: false,
     };
+    let opened: Vec<Opened> = driven.receiver.inner().sounds().collect();
+    assert_eq!(opened, [prompt, buffered, spoken]);
+
+    // 再次打开并请求麦克风，而手机指定的格式不是车机麦克风的格式：该路仍然打开，其上的请求未获接受。
+    phone.open_microphone(&mut driven, "speechRecognition", WIDE_BIT, 11, PHONE_VOICE);
+    let unheard = Opened {
+        microphone: Microphone::Unusable,
+        ..spoken
+    };
+    let opened: Vec<Opened> = driven.receiver.inner().sounds().collect();
+    assert_eq!(opened, [prompt, buffered, unheard]);
+    // 手机明确撤回请求，而本次的格式无法识别、流无法打开：原来的一路保留。撤回的是另一种流时，
+    // 该路上未获接受的请求不受影响；撤回的是该种流时，其上不再有请求。
+    let withdrawn = |kind: i64| {
+        let stream = Value::dict([
+            ("type", Value::integer(kind)),
+            ("audioType", Value::string("speechRecognition")),
+            ("audioFormat", Value::uint64(SPEECH_BIT | WIDE_BIT)),
+            ("input", Value::Bool(false)),
+        ]);
+        Value::dict([("streams", Value::Array(vec![stream]))])
+    };
+    let reply = phone.ask_about(&mut driven, "SETUP", "rtsp://box/1", &withdrawn(101));
+    assert_eq!(reply, streams::streams_reply(Vec::new()));
+    let opened: Vec<Opened> = driven.receiver.inner().sounds().collect();
+    assert_eq!(opened, [prompt, buffered, unheard]);
+    let reply = phone.ask_about(&mut driven, "SETUP", "rtsp://box/1", &withdrawn(100));
+    assert_eq!(reply, streams::streams_reply(Vec::new()));
     let opened: Vec<Opened> = driven.receiver.inner().sounds().collect();
     assert_eq!(opened, [prompt, buffered, spoken]);
 
@@ -4439,6 +4475,74 @@ fn the_sound_streams_the_phone_has_opened_can_be_looked_at() {
     assert_eq!(opened, [buffered, spoken]);
     driven.hang_up(phone.conn);
     assert_eq!(driven.receiver.inner().sounds().count(), 0);
+}
+
+#[test]
+fn whether_sound_has_arrived_on_a_stream_and_is_passed_on_can_be_looked_at() {
+    let (mut driven, mut phone) = sounding();
+    // 依次为：未压缩并向上层交付的一路；Opus 的一路；转接盒不解码的一路。
+    let mut prompt = phone.open_sound(&mut driven, Kind::Alternate, "default", STEREO_BIT, 3);
+    let mut call = phone.open_sound(&mut driven, Kind::Main, "telephony", OPUS[0].0, 9);
+    let mut media = phone.open_sound(&mut driven, Kind::MainHigh, "media", 0x40_0000, 5);
+    // 各路依次为：是否已有包到达，是否已开始向上层交付。
+    let progress = |driven: &Driven| -> Vec<(bool, bool)> {
+        let sounds = driven.receiver.inner().sounds();
+        sounds
+            .map(|sound| (sound.arrived, sound.delivered))
+            .collect()
+    };
+    assert_eq!(progress(&driven), [(false, false); 3]);
+
+    // 未通过验证的包不计为到达。
+    let forged = [
+        0x80, 0x60, 0, 1, 0, 0, 0, 1, 0, 0, 0, 0, 9, 9, 9, 9, 9, 9, 9, 9,
+    ];
+    let (port, _) = sound_ports(Kind::Alternate);
+    driven.datagram(port, SocketAddr::new(PHONE, 60_000), &forged);
+    assert_eq!(progress(&driven), [(false, false); 3]);
+
+    // 未压缩的一路：第一包到达即交付。
+    prompt.play(&mut driven, &WIRE[..4], 1);
+    assert_eq!(
+        progress(&driven),
+        [(true, true), (false, false), (false, false)]
+    );
+    // Opus 的一路：无法解码的包到达而不交付，此后可以解码的包交付。
+    call.play(&mut driven, &[0x4b, 0x00], 320);
+    assert_eq!(
+        progress(&driven),
+        [(true, true), (true, false), (false, false)]
+    );
+    call.play(&mut driven, &in_opus(16_000, 1)[0], 320);
+    assert_eq!(
+        progress(&driven),
+        [(true, true), (true, true), (false, false)]
+    );
+    // 转接盒不解码的一路：到达而不交付。
+    media.play(&mut driven, &[1, 2, 3], 1024);
+    assert_eq!(
+        progress(&driven),
+        [(true, true), (true, true), (true, false)]
+    );
+
+    // 与另一种流对应同一路声音、而该路已由另一种流占用的一路：到达而不交付。它排在最后。
+    let mut alert = phone.open_sound(&mut driven, Kind::Main, "alert", STEREO_BIT, 10);
+    alert.play(&mut driven, &WIRE[..4], 1);
+    assert_eq!(
+        progress(&driven),
+        [(true, true), (true, false), (true, false)]
+    );
+    // 占用该路的一种流再次打开：新的一路排在最后，重新计起；此后到达的包由先到的一种流交付。
+    let _ = phone.open_sound(&mut driven, Kind::Alternate, "default", STEREO_BIT, 4);
+    assert_eq!(
+        progress(&driven),
+        [(true, false), (true, false), (false, false)]
+    );
+    alert.play(&mut driven, &WIRE[..4], 1);
+    assert_eq!(
+        progress(&driven),
+        [(true, false), (true, true), (false, false)]
+    );
 }
 
 /// 车机能否播放媒体声音。

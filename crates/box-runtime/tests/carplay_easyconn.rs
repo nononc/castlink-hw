@@ -804,15 +804,16 @@ where
     told
 }
 
-/// 各行中说明手机打开声音的几行。
-fn opened(told: &[String]) -> Vec<&str> {
+/// 各行中说明手机的声音的几行。
+fn about_sound(told: &[String]) -> Vec<&str> {
     let lines = told.iter().map(String::as_str);
     lines
-        .filter(|line| line.starts_with("手机打开声音："))
+        .filter(|line| line.starts_with("手机打开声音：") || line.starts_with("手机的声音"))
         .collect()
 }
 
 const MEDIA_OPENED: &str = "手机打开声音：媒体（流 100），未压缩 48000 Hz 双声道";
+const MEDIA_ARRIVED: &str = "手机的声音开始到达并交给车机：媒体（流 100）";
 
 fn owned(lines: &[&str]) -> Vec<String> {
     lines.iter().map(|line| line.to_string()).collect()
@@ -838,7 +839,7 @@ fn a_sound_the_phone_opens_is_told_for_the_run_log_once_however_often_it_is_open
         told.iter().any(|line| line.starts_with("结论：")),
         "{told:?}"
     );
-    assert_eq!(opened(&told), [] as [&str; 0]);
+    assert_eq!(about_sound(&told), [] as [&str; 0]);
 
     // 手机以媒体的用途打开主声音流：打开时说明，关闭时没有说明。改以通话的用途打开并请求麦克风：
     // 手机采用 Opus，另说明向车机索取的麦克风的格式。此后以同样的格式再次打开的各路不再说明。
@@ -865,9 +866,14 @@ fn a_sound_the_phone_opens_is_told_for_the_run_log_once_however_often_it_is_open
             "第 {step} 步"
         );
     }
-    // 一路声音已打开而没有变化时，每一轮的查看没有任何一行，也不分配内存。
+    // 该路上的第一段声音到达并交给车机时说明一次，此后的各段不再说明。
     sim.command(phone, PhoneCommand::SoundStart);
     assert_eq!(noting(&mut sim, boxed, &mut noticed, 200), [] as [&str; 0]);
+    sim.command(phone, PhoneCommand::Sound(vec![0x11; 3_840]));
+    assert_eq!(noting(&mut sim, boxed, &mut noticed, 200), [MEDIA_ARRIVED]);
+    sim.command(phone, PhoneCommand::Sound(vec![0x22; 3_840]));
+    assert_eq!(noting(&mut sim, boxed, &mut noticed, 200), [] as [&str; 0]);
+    // 一路声音已打开而没有变化时，每一轮的查看没有任何一行，也不分配内存。
     let watched = sim.machine(boxed).upper();
     assert_eq!(watched.lower().lower().left().sounds().count(), 1);
     let (lines, usage) = box_budget::measure(|| {
@@ -879,10 +885,10 @@ fn a_sound_the_phone_opens_is_told_for_the_run_log_once_however_often_it_is_open
     let whole = Noticed::default().notice(watched);
     let concluded = whole.iter().position(|line| line.starts_with("结论："));
     assert!(
-        concluded.is_some_and(|at| at + 2 == whole.len()),
+        concluded.is_some_and(|at| at + 3 == whole.len()),
         "{whole:?}"
     );
-    assert_eq!(whole.last().map(String::as_str), Some(MEDIA_OPENED));
+    assert_eq!(about_sound(&whole), [MEDIA_OPENED, MEDIA_ARRIVED]);
     // 其间投屏没有结束。
     assert_eq!(phases(&sim.take_events(boxed)), []);
 }
@@ -1131,14 +1137,14 @@ fn a_sound_opened_by_a_phone_invited_over_the_accessory_channel_is_told_for_the_
     sim.add_node("phone", courted_with(box_at, clip, Some(soundtrack)));
     let mut noticed = Noticed::default();
 
-    // 手机在配件通道上被邀请，配对并接入，投屏开始之后放映：它打开的一路声音说明一次。
+    // 手机在配件通道上被邀请，配对并接入，投屏开始之后放映：它打开的一路声音、该路上声音的到达各说明一次。
     let told = noting(&mut sim, boxed, &mut noticed, 6_000);
 
     assert_eq!(
         wireless_phases(&mut sim, boxed).last(),
         Some(&Phase::Projecting)
     );
-    assert_eq!(opened(&told), [MEDIA_OPENED]);
+    assert_eq!(about_sound(&told), [MEDIA_OPENED, MEDIA_ARRIVED]);
 }
 
 #[test]

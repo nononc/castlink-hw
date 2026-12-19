@@ -265,8 +265,22 @@ pub struct Opened {
     pub wire: Format,
     /// 该路声音向上层交付时所用的格式；不交付时没有。
     pub forward: Option<box_model::audio::Format>,
-    /// 手机在该路上请求车机麦克风的声音时，向上层索取的格式。
-    pub microphone: Option<box_model::audio::Format>,
+    pub microphone: Microphone,
+    /// 该路上已有通过验证的包到达。
+    pub arrived: bool,
+    /// 该路的声音已开始向上层交付。
+    pub delivered: bool,
+}
+
+/// 手机在一路声音上对车机麦克风的请求。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Microphone {
+    /// 手机没有在该路上请求麦克风的声音。
+    Unasked,
+    /// 手机请求麦克风的声音：向上层索取的格式。
+    Asked(box_model::audio::Format),
+    /// 手机请求麦克风的声音，而车机的麦克风没有可以按手机指定的格式送回的声音：不向上层索取。
+    Unusable,
 }
 
 /// 一路声音的近况。

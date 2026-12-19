@@ -16,7 +16,7 @@ use box_types::bonding::Bonding;
 use box_types::{Both, Boundary, Control, Either, Instant, Machine, Never, NoticeOf, RequestOf};
 use proto_carplay::audio::Codec as Coding;
 use proto_carplay::receiver::Receiver;
-use proto_carplay::streams::Opened;
+use proto_carplay::streams::{Microphone, Opened};
 use proto_easyconn::car::Car;
 use proto_easyconn::sink::Sink;
 
@@ -123,8 +123,8 @@ fn stream(opened: &Opened) -> String {
     format!("{lane}（流 {}）", opened.kind.number())
 }
 
-/// 手机打开的一路声音，写成一行文字：手机指定的格式，是否交给车机、解码为何种格式；它在该路上使用车机的麦克风时，
-/// 另说明向车机索取的格式。
+/// 手机打开的一路声音，写成一行文字：手机指定的格式，是否交给车机、解码为何种格式；它在该路上请求车机麦克风的
+/// 声音时，另说明向车机索取的格式，或说明车机的麦克风没有可用的格式。
 fn opened(opened: &Opened) -> String {
     let wire = Format {
         sample_rate: opened.wire.sample_rate,
@@ -140,14 +140,18 @@ fn opened(opened: &Opened) -> String {
         Some(format) => format!("，解码为 {}", sound(format)),
         None => "，不交给车机".to_string(),
     };
-    let microphone = opened.microphone.map_or(String::new(), |format| {
-        let coded = if compressed {
-            "，编码之后送回"
-        } else {
-            ""
-        };
-        format!("；麦克风 {}{coded}", sound(format))
-    });
+    let microphone = match opened.microphone {
+        Microphone::Unasked => String::new(),
+        Microphone::Asked(format) => {
+            let coded = if compressed {
+                "，编码之后送回"
+            } else {
+                ""
+            };
+            format!("；麦克风 {}{coded}", sound(format))
+        }
+        Microphone::Unusable => "；手机请求麦克风的声音，车机的麦克风没有可用的格式".to_string(),
+    };
     let name = stream(opened);
     format!(
         "手机打开声音：{name}，{coding} {}{delivered}{microphone}",
@@ -155,9 +159,21 @@ fn opened(opened: &Opened) -> String {
     )
 }
 
-/// 手机已打开的各路声音，各写成一行文字，按打开的顺序。
+/// 手机打开的一路声音上已有包到达时，写成一行文字：该路的声音是否已开始交给车机。
+fn arrived(opened: &Opened) -> Option<String> {
+    let delivered = match (opened.delivered, opened.forward) {
+        (true, _) => "并交给车机",
+        (false, Some(_)) => "，尚未交给车机",
+        (false, None) => "",
+    };
+    let line = format!("手机的声音开始到达{delivered}：{}", stream(opened));
+    opened.arrived.then_some(line)
+}
+
+/// 手机已打开的各路声音，写成文字，按打开的顺序：每一路一行，该路上已有包到达时另有一行。
 pub fn sounds(now: &[Opened]) -> Vec<String> {
-    now.iter().map(opened).collect()
+    let lines = |sound| [Some(opened(sound)), arrived(sound)];
+    now.iter().flat_map(lines).flatten().collect()
 }
 
 /// `news` 中此前没有给出过的各行：它们随即记入 `told`，此后不再给出。
@@ -516,21 +532,27 @@ mod tests {
             lane: Lane::Media,
             wire: wire(Coding::Pcm, 48_000, 2),
             forward: Some(stereo),
-            microphone: None,
+            microphone: Microphone::Unasked,
+            arrived: false,
+            delivered: false,
         };
         let call = Opened {
             kind: Kind::Main,
             lane: Lane::Call,
             wire: wire(Coding::Opus, 24_000, 1),
             forward: Some(speech),
-            microphone: Some(speech),
+            microphone: Microphone::Asked(speech),
+            arrived: false,
+            delivered: false,
         };
         let prompt = Opened {
             kind: Kind::Alternate,
             lane: Lane::Guidance,
             wire: wire(Coding::Opus, 48_000, 1),
             forward: None,
-            microphone: None,
+            microphone: Microphone::Unasked,
+            arrived: false,
+            delivered: false,
         };
         let nothing: [String; 0] = [];
 
@@ -579,15 +601,99 @@ mod tests {
                     lane: Lane::Voice,
                     wire: wire(Coding::Opus, 24_000, 1),
                     forward: Some(format(24_000, 1)),
-                    microphone: None,
+                    microphone: Microphone::Unasked,
                     ..call
                 },
                 "手机打开声音：语音助手（流 100），Opus 24000 Hz 单声道，解码为 24000 Hz 单声道",
+            ),
+            // 手机请求麦克风的声音，车机的麦克风没有可用的格式：未压缩的一路与 Opus 的一路。
+            (
+                Opened {
+                    wire: wire(Coding::Pcm, 24_000, 1),
+                    forward: Some(format(24_000, 1)),
+                    microphone: Microphone::Unusable,
+                    ..call
+                },
+                "手机打开声音：通话（流 100），未压缩 24000 Hz 单声道；\
+                 手机请求麦克风的声音，车机的麦克风没有可用的格式",
+            ),
+            (
+                Opened {
+                    microphone: Microphone::Unusable,
+                    ..call
+                },
+                "手机打开声音：通话（流 100），Opus 24000 Hz 单声道，解码为 16000 Hz 单声道；\
+                 手机请求麦克风的声音，车机的麦克风没有可用的格式",
             ),
         ];
         for (sound, line) in others {
             assert_eq!(sounds(&[sound]), [line]);
         }
+    }
+
+    #[test]
+    fn a_stream_on_which_sound_has_arrived_is_told_in_a_line_of_its_own() {
+        use proto_carplay::audio::Format as Wire;
+        use proto_carplay::streams::Kind;
+
+        let stereo = Format {
+            sample_rate: 48_000,
+            channels: 2,
+        };
+        let wire = Wire {
+            codec: Coding::Pcm,
+            sample_rate: 48_000,
+            channels: 2,
+        };
+        let music = Opened {
+            kind: Kind::Main,
+            lane: Lane::Media,
+            wire,
+            forward: Some(stereo),
+            microphone: Microphone::Unasked,
+            arrived: false,
+            delivered: false,
+        };
+        let buffered = Opened {
+            kind: Kind::MainHigh,
+            forward: None,
+            ..music
+        };
+        let opened = "手机打开声音：媒体（流 100），未压缩 48000 Hz 双声道";
+        let unplayed = "手机打开声音：媒体（流 102），未压缩 48000 Hz 双声道，不交给车机";
+        let arrived = |sound: Opened, delivered| Opened {
+            arrived: true,
+            delivered,
+            ..sound
+        };
+
+        // 尚无包到达：只有打开的一行。
+        assert_eq!(sounds(&[music]), [opened]);
+        // 到达并已交给车机；到达而尚未交给车机（例如各包无法解码）。
+        assert_eq!(
+            sounds(&[arrived(music, true)]),
+            [opened, "手机的声音开始到达并交给车机：媒体（流 100）"]
+        );
+        assert_eq!(
+            sounds(&[arrived(music, false)]),
+            [opened, "手机的声音开始到达，尚未交给车机：媒体（流 100）"]
+        );
+        // 不交给车机的一路：只说明到达。
+        assert_eq!(
+            sounds(&[arrived(buffered, false)]),
+            [unplayed, "手机的声音开始到达：媒体（流 102）"]
+        );
+        // 各路依次写出，每一路的两行相邻。
+        assert_eq!(
+            sounds(&[arrived(buffered, false), music, arrived(music, true)]),
+            [
+                unplayed,
+                "手机的声音开始到达：媒体（流 102）",
+                opened,
+                opened,
+                "手机的声音开始到达并交给车机：媒体（流 100）"
+            ]
+        );
     }
 
     #[test]

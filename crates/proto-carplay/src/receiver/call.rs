@@ -26,7 +26,7 @@ use crate::keyframes::Chaser;
 use crate::pairing::verify::Verified;
 use crate::pairing::Shared;
 use crate::plist::Value;
-use crate::streams::{self, Closing, Heard, Kind, Opened, Setup, Stream};
+use crate::streams::{self, Closing, Heard, Kind, Microphone, Opened, Setup, Stream};
 use crate::timing::{self, Clock, Stamp};
 use crate::touch::Contacts;
 
@@ -105,6 +105,8 @@ pub(super) struct Sound {
     pub(super) receiver: audio::Receiver,
     /// 最近接收的一包的时间戳。
     pub(super) heard: Option<u32>,
+    /// 手机打开该路时请求麦克风的声音，而车机的麦克风没有可以按手机指定的格式送回的声音。
+    pub(super) refused: bool,
 }
 
 /// 把车机麦克风的声音发送给手机。
@@ -232,6 +234,9 @@ impl Call {
     ) -> Option<Value> {
         if asked.withdraws_microphone {
             self.uplink.take_if(|uplink| uplink.kind == asked.kind);
+            for sound in &mut self.sounds {
+                sound.refused &= sound.kind != asked.kind;
+            }
         }
         let wire = asked.format?;
         self.close_sound(asked.kind, aftermath);
@@ -251,6 +256,7 @@ impl Call {
             let usable = |(format, _): &(Format, _)| profile.microphone.contains(format);
             Some((port, spoken.filter(usable)?))
         });
+        let refused = asked.microphone.is_some() && spoken.is_none();
         if let Some((port, (format, coding))) = spoken {
             let mut to = self.phone;
             to.set_port(port);
@@ -282,6 +288,7 @@ impl Call {
             decoder,
             receiver: audio::Receiver::new(self.shared.as_bytes(), connection),
             heard: None,
+            refused,
         });
         let (data, control) = sound_ports(asked.kind);
         Some(streams::audio_reply(asked, data, control))
@@ -436,7 +443,13 @@ impl Call {
             lane: sound.lane,
             wire: sound.wire,
             forward: sound.forward,
-            microphone: asking(sound.kind).map(|uplink| uplink.format),
+            microphone: match asking(sound.kind) {
+                Some(uplink) => Microphone::Asked(uplink.format),
+                None if sound.refused => Microphone::Unusable,
+                None => Microphone::Unasked,
+            },
+            arrived: sound.heard.is_some(),
+            delivered: *self.sounding.get(sound.lane) == Some(sound.kind),
         })
     }
 
@@ -451,9 +464,10 @@ impl Call {
             && Lane::ALL.into_iter().all(owned)
     }
 
-    /// 手机请求麦克风所用的流处于打开状态；上层已知的请求状态与手机的请求状态一致。
+    /// 手机请求麦克风所用的流处于打开状态，其上的请求不是未获接受的；上层已知的请求状态与手机的请求状态一致。
     pub(super) fn microphone_agrees(&self) -> bool {
-        let open = |uplink: &Uplink| self.sounds.iter().any(|sound| sound.kind == uplink.kind);
+        let asked = |uplink: &Uplink| self.sounds.iter().find(|sound| sound.kind == uplink.kind);
+        let open = |uplink: &Uplink| asked(uplink).is_some_and(|sound| !sound.refused);
         let wanted = self.uplink.as_ref().map(|uplink| uplink.format);
         wanted == self.listening && self.uplink.as_ref().is_none_or(open)
     }
