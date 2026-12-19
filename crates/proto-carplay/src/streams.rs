@@ -255,6 +255,20 @@ pub fn streams_reply(replies: Vec<Value>) -> Value {
     Value::dict([("streams", Value::Array(replies))])
 }
 
+/// 手机已打开的一路声音，供运行环境查看。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Opened {
+    pub kind: Kind,
+    /// 该路声音在中间模型中对应的一路。
+    pub lane: Lane,
+    /// 手机指定的格式。
+    pub wire: Format,
+    /// 该路声音向上层交付时所用的格式；不交付时没有。
+    pub forward: Option<box_model::audio::Format>,
+    /// 手机在该路上请求车机麦克风的声音时，向上层索取的格式。
+    pub microphone: Option<box_model::audio::Format>,
+}
+
 /// 一路声音的近况。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Heard {

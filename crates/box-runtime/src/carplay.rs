@@ -20,7 +20,7 @@ use box_model::endpoint::SourceEnd;
 use box_ports::storage::{load, save, Disk, Fault};
 use box_ports::Format;
 use box_supervisor::Usher;
-use box_types::{Beside, Stack};
+use box_types::{Beside, Machine, Stack};
 use link_iap2::accessory::{DeviceId, Wifi};
 use link_iap2::session::{self, Accessory, Invitation};
 use proto_carplay::info;
@@ -232,6 +232,24 @@ pub fn direct(carplay: Settings, phones: Phones) -> Direct {
 /// CarPlay 扮演车机的状态机与配件通道上配件一侧的状态机并排，其上是转告手机去留的一层。
 pub type Invited =
     Stack<Beside<Receiver, Accessory>, Usher<SourceEnd, session::Command, session::Event>>;
+
+/// 内容源的各种组装：其中对手机扮演车机的状态机可供查看。
+pub trait Receiving: Machine<Up = SourceEnd> {
+    /// 其中对手机扮演车机的状态机，供查看手机已打开的各路声音。内容源不由它构成时没有。
+    fn receiver(&self) -> Option<&Receiver>;
+}
+
+impl Receiving for Direct {
+    fn receiver(&self) -> Option<&Receiver> {
+        Some(self)
+    }
+}
+
+impl Receiving for Invited {
+    fn receiver(&self) -> Option<&Receiver> {
+        Some(self.lower().left())
+    }
+}
 
 /// 请求手机发起无线 CarPlay 所需的内容。
 #[derive(Clone, Debug, PartialEq, Eq)]

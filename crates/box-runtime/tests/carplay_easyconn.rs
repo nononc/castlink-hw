@@ -6,7 +6,8 @@
 //! 邀请失效之后才来的手机留在门外，配件通道再次发出邀请之后才被接纳；
 //! 车机经 USB 线缆上的复用通道接入时，同样通过成对端点的一致性场景；
 //! 转接盒与车机尚不在同一网络时，先经低功耗蓝牙向车机请求热点并加入，再邀请车机；
-//! 两侧均经邀请、车机的网络经蓝牙商定时，不论链路的状况如何，投屏无需任何命令即开始。
+//! 两侧均经邀请、车机的网络经蓝牙商定时，不论链路的状况如何，投屏无需任何命令即开始；
+//! 手机打开的每一路声音为运行日志说明一次，不论它打开多少次。
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::time::Duration;
@@ -22,13 +23,14 @@ use box_runtime::discovery::{self, discoverable, Discoverable, Responder};
 use box_runtime::easyconn;
 use box_runtime::hotspot::{self, Unusable};
 use box_runtime::invitee::Invitee;
+use box_runtime::journal::{Noticed, Watched};
 use box_runtime::presenter::{Presenter, Soundtrack};
 use box_runtime::replay::Clip;
 use box_runtime::session::{assemble, Command, Event};
 use box_runtime::supervisor::{self, supervise, Phase, Policy, Supervised};
 use box_sim::{
-    sweep, Advertiser, Cable, End, Full, Hotspot, Hotspots, Rng, Roster, Scanner, Shelf, Signer,
-    Sim,
+    sweep, Advertiser, Cable, End, Full, Hostable, Hotspot, Hotspots, Rng, Roster, Scanner, Shelf,
+    Signer, Sim,
 };
 use box_types::datagram::Datagrams;
 use box_types::lookup;
@@ -782,6 +784,109 @@ fn a_box_that_loses_power_while_projecting_projects_again_with_the_pairing_it_ha
     assert_eq!(pictures(&car), 0);
 }
 
+/// 每隔 10 毫秒查看一次转接盒，持续 `millis` 毫秒，如同运行它的每一轮：其间为运行日志新给出的各行。
+fn noting<P, M>(
+    sim: &mut Sim,
+    boxed: box_sim::Node<Stack<P, M>>,
+    noticed: &mut Noticed,
+    millis: u64,
+) -> Vec<String>
+where
+    P: Machine,
+    M: Machine<Down = P::Up> + Watched,
+    Stack<P, M>: Hostable,
+{
+    let mut told = Vec::new();
+    for _ in 0..millis / 10 {
+        sim.run_for(Duration::from_millis(10));
+        told.extend(noticed.notice(sim.machine(boxed).upper()));
+    }
+    told
+}
+
+/// 各行中说明手机打开声音的几行。
+fn opened(told: &[String]) -> Vec<&str> {
+    let lines = told.iter().map(String::as_str);
+    lines
+        .filter(|line| line.starts_with("手机打开声音："))
+        .collect()
+}
+
+const MEDIA_OPENED: &str = "手机打开声音：媒体（流 100），未压缩 48000 Hz 双声道";
+
+fn owned(lines: &[&str]) -> Vec<String> {
+    lines.iter().map(|line| line.to_string()).collect()
+}
+
+#[test]
+fn a_sound_the_phone_opens_is_told_for_the_run_log_once_however_often_it_is_opened() {
+    let mut sim = Sim::new(29);
+    let (box_at, car_at) = (Sim::nth_address(1), Sim::nth_address(2));
+    let phone = sim.add_node("phone", phone(box_at));
+    let boxed = sim.add_node("box", powered(paired(), car_at));
+    sim.add_node("car", car(box_at));
+    sim.command(phone, PhoneCommand::Join);
+    let mut noticed = Noticed::default();
+
+    // 投屏开始，手机尚未打开任何一路声音：各行说明的只是车机。
+    let told = noting(&mut sim, boxed, &mut noticed, 4_000);
+    assert_eq!(
+        phases(&sim.take_events(boxed)).last(),
+        Some(&Phase::Projecting)
+    );
+    assert!(
+        told.iter().any(|line| line.starts_with("结论：")),
+        "{told:?}"
+    );
+    assert_eq!(opened(&told), [] as [&str; 0]);
+
+    // 手机以媒体的用途打开主声音流：打开时说明，关闭时没有说明。改以通话的用途打开并请求麦克风：
+    // 手机采用 Opus，另说明向车机索取的麦克风的格式。此后以同样的格式再次打开的各路不再说明。
+    let call = "手机打开声音：通话（流 100），Opus 16000 Hz 单声道，解码为 16000 Hz 单声道；\
+                麦克风 16000 Hz 单声道，编码之后送回";
+    let steps = [
+        (PhoneCommand::SoundStart, 1, &[MEDIA_OPENED][..]),
+        (PhoneCommand::SoundStop, 0, &[]),
+        (PhoneCommand::Listen(true), 1, &[call]),
+        (PhoneCommand::Listen(false), 0, &[]),
+        (PhoneCommand::SoundStart, 1, &[]),
+        (PhoneCommand::SoundStop, 0, &[]),
+        (PhoneCommand::Listen(true), 1, &[]),
+        (PhoneCommand::Listen(false), 0, &[]),
+    ];
+    for (step, (command, open, lines)) in steps.into_iter().enumerate() {
+        sim.command(phone, command);
+        let told = noting(&mut sim, boxed, &mut noticed, 200);
+        // 手机已打开的声音的路数：再次打开的各路确实打开过。
+        let receiver = sim.machine(boxed).upper().lower().lower().left();
+        assert_eq!(
+            (told, receiver.sounds().count()),
+            (owned(lines), open),
+            "第 {step} 步"
+        );
+    }
+    // 一路声音已打开而没有变化时，每一轮的查看没有任何一行，也不分配内存。
+    sim.command(phone, PhoneCommand::SoundStart);
+    assert_eq!(noting(&mut sim, boxed, &mut noticed, 200), [] as [&str; 0]);
+    let watched = sim.machine(boxed).upper();
+    assert_eq!(watched.lower().lower().left().sounds().count(), 1);
+    let (lines, usage) = box_budget::measure(|| {
+        let looks = (0..1000).map(|_| noticed.notice(watched).len());
+        looks.sum::<usize>()
+    });
+    assert_eq!((lines, usage.allocations), (0, 0));
+    // 此前未曾查看时，关于车机的各行与已打开的各路声音一并给出，车机在前。
+    let whole = Noticed::default().notice(watched);
+    let concluded = whole.iter().position(|line| line.starts_with("结论："));
+    assert!(
+        concluded.is_some_and(|at| at + 2 == whole.len()),
+        "{whole:?}"
+    );
+    assert_eq!(whole.last().map(String::as_str), Some(MEDIA_OPENED));
+    // 其间投屏没有结束。
+    assert_eq!(phases(&sim.take_events(boxed)), []);
+}
+
 #[test]
 fn a_phone_finds_the_box_on_the_network_and_joins_at_the_address_and_port_it_found() {
     let size = Size {
@@ -895,11 +1000,16 @@ type Courted =
     Stack<Stack<Beside<channel::Phone, Stack<Phone, phone::Interpreter>>, Invitee>, Presenter>;
 
 fn courted(boxed: IpAddr, clip: Clip) -> Courted {
+    courted_with(boxed, clip, None)
+}
+
+/// 同 [`courted`]，放映时另循环播放 `sound`。
+fn courted_with(boxed: IpAddr, clip: Clip, sound: Option<Soundtrack>) -> Courted {
     let dialing = channel::Phone::new(SocketAddr::new(boxed, CHANNEL), channel::Manner::default());
     let phones = Beside::new(dialing, phone_that(false, boxed));
     Stack::new(
         Stack::new(phones, Invitee::new()),
-        Presenter::new(clip, None),
+        Presenter::new(clip, sound),
     )
 }
 
@@ -1000,6 +1110,35 @@ fn a_phone_invited_over_the_accessory_channel_joins_and_is_invited_again_after_a
     );
     assert!(pictures(&sim.take_events(car)) > 50);
     assert_eq!(invitations(&sim), [invited.clone(), invited]);
+}
+
+#[test]
+fn a_sound_opened_by_a_phone_invited_over_the_accessory_channel_is_told_for_the_run_log() {
+    let size = Size {
+        width: 1904,
+        height: 672,
+    };
+    let clip = Clip::new(size, 25, &stream(&[SPS, PPS, KEY, SECOND, THIRD])).expect("码流可用");
+    // 媒体一路为 48 千赫、双声道、16 位：每 20 毫秒一段。
+    let soundtrack = Soundtrack {
+        pieces: vec![vec![0x11; 3_840]],
+        interval: Duration::from_millis(20),
+    };
+    let mut sim = Sim::new(23);
+    let (box_at, car_at) = (Sim::nth_address(0), Sim::nth_address(1));
+    let boxed = sim.add_node("box", wireless(Phones::new(), box_at, car_at));
+    sim.add_node("car", car(box_at));
+    sim.add_node("phone", courted_with(box_at, clip, Some(soundtrack)));
+    let mut noticed = Noticed::default();
+
+    // 手机在配件通道上被邀请，配对并接入，投屏开始之后放映：它打开的一路声音说明一次。
+    let told = noting(&mut sim, boxed, &mut noticed, 6_000);
+
+    assert_eq!(
+        wireless_phases(&mut sim, boxed).last(),
+        Some(&Phase::Projecting)
+    );
+    assert_eq!(opened(&told), [MEDIA_OPENED]);
 }
 
 #[test]

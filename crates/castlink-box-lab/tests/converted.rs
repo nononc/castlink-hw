@@ -238,6 +238,12 @@ fn a_clip_and_a_tone_from_a_phone_reach_the_car_through_the_box_and_a_touch_come
     let starts = told.iter().filter(|line| line.starts_with(started));
     assert_eq!(starts.count(), 1, "{told:?}");
     assert!(told.contains(&"车机请求的屏区：1908×672".to_string()));
+    // 手机在主声音流上以媒体的用途打开的一路声音，在投屏开始之后说明一次。
+    let opened = "手机打开声音：媒体（流 100），未压缩 48000 Hz 双声道";
+    let opens = told.iter().filter(|line| line.as_str() == opened);
+    assert_eq!(opens.count(), 1, "{told:?}");
+    let at = |wanted: &str| told.iter().position(|line| line.starts_with(wanted));
+    assert!(at(started) < at(opened), "{told:?}");
 
     // 手机：转接盒给出的画面即码流的大小；车机右下角的一次按下与抬起送达手机。
     assert_eq!((phone_code, phone_err.as_str()), (0, ""), "{observed:?}");

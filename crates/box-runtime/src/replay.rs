@@ -221,6 +221,13 @@ impl Replay {
     }
 }
 
+/// 回放内容源没有手机，也没有声音。
+impl crate::carplay::Receiving for Replay {
+    fn receiver(&self) -> Option<&proto_carplay::receiver::Receiver> {
+        None
+    }
+}
+
 impl Machine for Replay {
     type Down = Nothing;
     type Up = SourceEnd;

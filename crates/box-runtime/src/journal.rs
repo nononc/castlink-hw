@@ -1,4 +1,5 @@
-//! 运行日志：运行一台受监督的转接盒，其间留意它的状态、会话上报的事件与它对车机的了解，逐项交给调用方。
+//! 运行日志：运行一台受监督的转接盒，其间留意它的状态、会话上报的事件、它对车机的了解与手机打开的各路声音，
+//! 逐项交给调用方。
 //!
 //! 何时投屏由监督器决定。转接盒可以带有配置页，旁边可以并排有公布服务的状态机。各项内容可以写成文字（[`lines`]）：
 //! 指示灯、配置页与命令行读取的是同一份状态，文字只是其中一种呈现。
@@ -8,15 +9,18 @@
 
 use box_model::audio::{Format, Lane};
 use box_model::capability::Plan;
-use box_model::endpoint::SourceEnd;
 use box_model::status::{EndReason, Liveness, Progress};
 use box_model::video::Codec;
 use box_ports::{Port, Reactor};
 use box_types::bonding::Bonding;
 use box_types::{Both, Boundary, Control, Either, Instant, Machine, Never, NoticeOf, RequestOf};
+use proto_carplay::audio::Codec as Coding;
+use proto_carplay::receiver::Receiver;
+use proto_carplay::streams::Opened;
 use proto_easyconn::car::Car;
 use proto_easyconn::sink::Sink;
 
+use crate::carplay::Receiving;
 use crate::console::{Change, Consoled, Managed};
 use crate::discovery::{self, Discoverable};
 use crate::driver::Driver;
@@ -104,6 +108,65 @@ fn sound(format: Format) -> String {
     format!("{} Hz {channels}", format.sample_rate)
 }
 
+/// 各路声音的名称。
+const LANES: [(Lane, &str); 4] = [
+    (Lane::Media, "媒体"),
+    (Lane::Guidance, "播报"),
+    (Lane::Voice, "语音助手"),
+    (Lane::Call, "通话"),
+];
+
+/// 手机打开的一路声音的名称：它对应的一路，以及流的种类的编号。
+fn stream(opened: &Opened) -> String {
+    let lanes = LANES.iter().filter(|(lane, _)| *lane == opened.lane);
+    let lane = lanes.map(|(_, name)| *name).next().unwrap_or_default();
+    format!("{lane}（流 {}）", opened.kind.number())
+}
+
+/// 手机打开的一路声音，写成一行文字：手机指定的格式，是否交给车机、解码为何种格式；它在该路上使用车机的麦克风时，
+/// 另说明向车机索取的格式。
+fn opened(opened: &Opened) -> String {
+    let wire = Format {
+        sample_rate: opened.wire.sample_rate,
+        channels: opened.wire.channels,
+    };
+    let (coding, compressed) = match opened.wire.codec {
+        Coding::Pcm => ("未压缩", false),
+        Coding::Opus => ("Opus", true),
+        Coding::AacLc => ("AAC-LC", true),
+    };
+    let delivered = match opened.forward {
+        Some(_) if !compressed => String::new(),
+        Some(format) => format!("，解码为 {}", sound(format)),
+        None => "，不交给车机".to_string(),
+    };
+    let microphone = opened.microphone.map_or(String::new(), |format| {
+        let coded = if compressed {
+            "，编码之后送回"
+        } else {
+            ""
+        };
+        format!("；麦克风 {}{coded}", sound(format))
+    });
+    let name = stream(opened);
+    format!(
+        "手机打开声音：{name}，{coding} {}{delivered}{microphone}",
+        sound(wire)
+    )
+}
+
+/// 手机已打开的各路声音，各写成一行文字，按打开的顺序。
+pub fn sounds(now: &[Opened]) -> Vec<String> {
+    now.iter().map(opened).collect()
+}
+
+/// `news` 中此前没有给出过的各行：它们随即记入 `told`，此后不再给出。
+fn unsaid(mut news: Vec<String>, told: &mut Vec<String>) -> Vec<String> {
+    news.retain(|line| !told.contains(line));
+    told.extend(news.iter().cloned());
+    news
+}
+
 /// 一次投屏的计划，写成文字：画面、各路声音、麦克风与输入。
 pub fn plan(plan: &Plan) -> String {
     let picture = plan.video.map_or("没有画面".to_string(), |video| {
@@ -117,13 +180,7 @@ pub fn plan(plan: &Plan) -> String {
             video.frame_rate
         )
     });
-    let lanes = [
-        (Lane::Media, "媒体"),
-        (Lane::Guidance, "播报"),
-        (Lane::Voice, "语音助手"),
-        (Lane::Call, "通话"),
-    ];
-    let planned = lanes.iter().filter_map(|(lane, name)| {
+    let planned = LANES.iter().filter_map(|(lane, name)| {
         let format = (*plan.audio.get(*lane))?;
         Some(format!("{name} {}", sound(format)))
     });
@@ -201,7 +258,7 @@ const UNPUBLISHED: &str = "服务无法公布：名称或附加说明不符合�
 /// 可以留意的一台状态机：其中有一台受监督的、以亿连接入车机的转接盒。
 pub trait Watched: Machine<Up: Boundary<Lane: Never>> {
     /// 转接盒的内容源。
-    type Source: Machine<Up = SourceEnd>;
+    type Source: Receiving;
     /// 转接盒朝车机的一侧。
     type Car: Facing;
 
@@ -218,7 +275,7 @@ pub trait Watched: Machine<Up: Boundary<Lane: Never>> {
 
 impl<S, C> Watched for Supervised<S, C>
 where
-    S: Machine<Up = SourceEnd>,
+    S: Receiving,
     C: Facing,
     Supervised<S, C>: Machine<Up = Control<supervisor::Command, supervisor::Event>>,
 {
@@ -298,8 +355,41 @@ fn learned(facing: &Sink, known: &Car) -> Vec<String> {
     describe(facing.reported(), known, facing.settings())
 }
 
+/// 运行期间留意到的内容：转接盒对车机的了解，以及手机已打开的各路声音。
+#[derive(Default)]
+pub struct Noticed {
+    known: Car,
+    heard: Vec<Opened>,
+    /// 已经给出的各行。
+    told: Vec<String>,
+}
+
+impl Noticed {
+    /// 自上一次查看以来，关于车机新得知的内容（见 [`describe`]）与手机新打开的各路声音（见 [`sounds`]），
+    /// 逐行说明；内容相同的一行只给出一次。
+    ///
+    /// 二者均没有变化时没有任何一行：只是逐项比较，不分配内存。
+    pub fn notice<M: Watched>(&mut self, machine: &M) -> Vec<String> {
+        let assembled: &Assembled<M::Source, M::Car> = machine.supervised().lower();
+        let mut news = Vec::new();
+        let facing = assembled.lower().right().sink();
+        if *facing.car() != self.known {
+            self.known = facing.car().clone();
+            news = learned(facing, &self.known);
+        }
+        let heard = &self.heard;
+        let changed = |receiver: &&Receiver| !receiver.sounds().eq(heard.iter().copied());
+        if let Some(receiver) = assembled.lower().left().receiver().filter(changed) {
+            self.heard.clear();
+            self.heard.extend(receiver.sounds());
+            news.extend(sounds(&self.heard));
+        }
+        unsaid(news, &mut self.told)
+    }
+}
+
 /// 运行到时刻 `until`，不给出时一直运行；其间监督器上报的状态、会话上报的事件，以及关于车机新得知的内容
-/// （见 [`describe`]），交给 `report`。
+/// 与手机新打开的各路声音（见 [`Noticed`]），交给 `report`。
 ///
 /// 使用者在配置页上提出更改时不再运行，返回该项更改：它须重新组装转接盒方能生效，由调用方办理。
 /// 运行到 `until` 时没有。
@@ -331,8 +421,7 @@ where
     P: Port<M::Down>,
     R: Reactor,
 {
-    let mut known = Car::default();
-    let mut told: Vec<String> = Vec::new();
+    let mut noticed = Noticed::default();
     loop {
         // 本轮得知的每一件事交给调用方，并记入转接盒的运行日志。
         let mut notes = Vec::new();
@@ -344,14 +433,9 @@ where
         if !news.is_empty() {
             tell(Seen::Told(&news));
         }
-        let assembled: &Assembled<M::Source, M::Car> = driver.machine().supervised().lower();
-        let facing = assembled.lower().right().sink();
-        if *facing.car() != known {
-            known = facing.car().clone();
-            let mut news = learned(facing, &known);
-            news.retain(|line| !told.contains(line));
+        let news = noticed.notice(driver.machine());
+        if !news.is_empty() {
             tell(Seen::Told(&news));
-            told.extend(news);
         }
         let mut asked = None;
         for event in driver.take_events() {
@@ -410,6 +494,113 @@ mod tests {
         let clip = Clip::new(size, 25, &stream).expect("码流可用");
         let car = std::net::Ipv4Addr::new(192, 0, 2, 2).into();
         supervise(player(clip, car, "org.example.box"), Policy::default())
+    }
+
+    #[test]
+    fn each_sound_the_phone_has_opened_is_told_in_a_line() {
+        use proto_carplay::audio::Format as Wire;
+        use proto_carplay::streams::Kind;
+
+        let format = |sample_rate, channels| Format {
+            sample_rate,
+            channels,
+        };
+        let wire = |codec, sample_rate, channels| Wire {
+            codec,
+            sample_rate,
+            channels,
+        };
+        let (speech, stereo) = (format(16_000, 1), format(48_000, 2));
+        let music = Opened {
+            kind: Kind::Main,
+            lane: Lane::Media,
+            wire: wire(Coding::Pcm, 48_000, 2),
+            forward: Some(stereo),
+            microphone: None,
+        };
+        let call = Opened {
+            kind: Kind::Main,
+            lane: Lane::Call,
+            wire: wire(Coding::Opus, 24_000, 1),
+            forward: Some(speech),
+            microphone: Some(speech),
+        };
+        let prompt = Opened {
+            kind: Kind::Alternate,
+            lane: Lane::Guidance,
+            wire: wire(Coding::Opus, 48_000, 1),
+            forward: None,
+            microphone: None,
+        };
+        let nothing: [String; 0] = [];
+
+        assert_eq!(sounds(&[]), nothing);
+        assert_eq!(
+            sounds(&[music]),
+            ["手机打开声音：媒体（流 100），未压缩 48000 Hz 双声道"]
+        );
+        // 按打开的顺序，每一路一行。
+        assert_eq!(
+            sounds(&[prompt, call]),
+            [
+                "手机打开声音：播报（流 101），Opus 48000 Hz 单声道，不交给车机",
+                "手机打开声音：通话（流 100），Opus 24000 Hz 单声道，解码为 16000 Hz 单声道；\
+                 麦克风 16000 Hz 单声道，编码之后送回"
+            ]
+        );
+        // 未压缩而不交给车机的、未压缩而使用麦克风的、转接盒不解码的格式、语音助手一路。
+        let others = [
+            (
+                Opened {
+                    wire: wire(Coding::Pcm, 44_100, 2),
+                    forward: None,
+                    ..music
+                },
+                "手机打开声音：媒体（流 100），未压缩 44100 Hz 双声道，不交给车机",
+            ),
+            (
+                Opened {
+                    wire: wire(Coding::Pcm, 16_000, 1),
+                    ..call
+                },
+                "手机打开声音：通话（流 100），未压缩 16000 Hz 单声道；麦克风 16000 Hz 单声道",
+            ),
+            (
+                Opened {
+                    kind: Kind::MainHigh,
+                    wire: wire(Coding::AacLc, 44_100, 2),
+                    forward: None,
+                    ..music
+                },
+                "手机打开声音：媒体（流 102），AAC-LC 44100 Hz 双声道，不交给车机",
+            ),
+            (
+                Opened {
+                    lane: Lane::Voice,
+                    wire: wire(Coding::Opus, 24_000, 1),
+                    forward: Some(format(24_000, 1)),
+                    microphone: None,
+                    ..call
+                },
+                "手机打开声音：语音助手（流 100），Opus 24000 Hz 单声道，解码为 24000 Hz 单声道",
+            ),
+        ];
+        for (sound, line) in others {
+            assert_eq!(sounds(&[sound]), [line]);
+        }
+    }
+
+    #[test]
+    fn a_line_given_before_is_not_given_again() {
+        let lines =
+            |words: &[&str]| -> Vec<String> { words.iter().map(|word| word.to_string()).collect() };
+        let mut told = Vec::new();
+
+        assert_eq!(unsaid(lines(&["甲", "乙"]), &mut told), ["甲", "乙"]);
+        assert_eq!(unsaid(lines(&["乙", "丙", "甲"]), &mut told), ["丙"]);
+        assert_eq!(unsaid(lines(&["丙"]), &mut told), [] as [&str; 0]);
+        assert_eq!(unsaid(Vec::new(), &mut told), [] as [&str; 0]);
+        assert_eq!(told, ["甲", "乙", "丙"]);
     }
 
     /// 经 `tell` 交给调用方的各项状态。

@@ -37,7 +37,7 @@ use proto_carplay::receiver::{
 use proto_carplay::rtsp::{self, Response, Version};
 use proto_carplay::screen::{self, Writer};
 use proto_carplay::secure::Channel;
-use proto_carplay::streams::{self, Heard, Kind};
+use proto_carplay::streams::{self, Heard, Kind, Opened};
 use proto_carplay::timing::{self, Clock, Stamp};
 use support::{
     accessory, annex_b, assert_tone, avc_record, capabilities, counting, force_keyframe,
@@ -4380,6 +4380,65 @@ fn the_microphone_of_an_opus_stream_is_closed_and_reopened_like_that_of_an_uncom
     assert_eq!(driven.reported(), [microphone_closed()]);
     driven.command(voice(&tone(16_000, 0, 320)));
     assert_eq!(driven.datagrams(), []);
+}
+
+#[test]
+fn the_sound_streams_the_phone_has_opened_can_be_looked_at() {
+    let wire = |codec, sample_rate, channels| audio::Format {
+        codec,
+        sample_rate,
+        channels,
+    };
+    let (mut driven, mut phone) = sounding();
+    assert_eq!(driven.receiver.inner().sounds().count(), 0);
+
+    // 未压缩且与计划相符的一路；Opus 的一路并请求麦克风；转接盒不解码的一路。
+    let _ = phone.open_sound(&mut driven, Kind::Alternate, "default", STEREO_BIT, 3);
+    phone.open_microphone(&mut driven, "telephony", OPUS[1].0, 9, PHONE_VOICE);
+    let _ = phone.open_sound(&mut driven, Kind::MainHigh, "media", 0x40_0000, 5);
+
+    let prompt = Opened {
+        kind: Kind::Alternate,
+        lane: Lane::Guidance,
+        wire: wire(audio::Codec::Pcm, 48_000, 2),
+        forward: Some(STEREO),
+        microphone: None,
+    };
+    let call = Opened {
+        kind: Kind::Main,
+        lane: Lane::Call,
+        wire: wire(audio::Codec::Opus, 24_000, 1),
+        forward: Some(SPEECH),
+        microphone: Some(SPEECH),
+    };
+    let buffered = Opened {
+        kind: Kind::MainHigh,
+        lane: Lane::Media,
+        wire: wire(audio::Codec::AacLc, 44_100, 2),
+        forward: None,
+        microphone: None,
+    };
+    let opened: Vec<Opened> = driven.receiver.inner().sounds().collect();
+    assert_eq!(opened, [prompt, call, buffered], "按打开的顺序");
+
+    // 同种流再次打开而不再请求麦克风：取代先前的一路，排在最后。
+    let _ = phone.open_sound(&mut driven, Kind::Main, "speechRecognition", WIDE_BIT, 10);
+    let spoken = Opened {
+        kind: Kind::Main,
+        lane: Lane::Voice,
+        wire: wire(audio::Codec::Pcm, 24_000, 1),
+        forward: Some(WIDE),
+        microphone: None,
+    };
+    let opened: Vec<Opened> = driven.receiver.inner().sounds().collect();
+    assert_eq!(opened, [prompt, buffered, spoken]);
+
+    // 关闭其中一路；呼叫结束之后没有任何一路。
+    phone.tear_down(&mut driven, Some(&[101]));
+    let opened: Vec<Opened> = driven.receiver.inner().sounds().collect();
+    assert_eq!(opened, [buffered, spoken]);
+    driven.hang_up(phone.conn);
+    assert_eq!(driven.receiver.inner().sounds().count(), 0);
 }
 
 /// 车机能否播放媒体声音。

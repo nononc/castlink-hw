@@ -26,7 +26,7 @@ use crate::keyframes::Chaser;
 use crate::pairing::verify::Verified;
 use crate::pairing::Shared;
 use crate::plist::Value;
-use crate::streams::{self, Closing, Heard, Kind, Setup, Stream};
+use crate::streams::{self, Closing, Heard, Kind, Opened, Setup, Stream};
 use crate::timing::{self, Clock, Stamp};
 use crate::touch::Contacts;
 
@@ -426,6 +426,18 @@ impl Call {
             sample_time: sound.heard,
         };
         self.sounds.iter().map(heard).collect()
+    }
+
+    /// 手机已打开的各路声音，按打开的顺序排列。
+    pub(super) fn opened(&self) -> impl Iterator<Item = Opened> + '_ {
+        let asking = |kind: Kind| self.uplink.as_ref().filter(|uplink| uplink.kind == kind);
+        self.sounds.iter().map(move |sound| Opened {
+            kind: sound.kind,
+            lane: sound.lane,
+            wire: sound.wire,
+            forward: sound.forward,
+            microphone: asking(sound.kind).map(|uplink| uplink.format),
+        })
     }
 
     /// 每种流至多打开一路；正在出声的每一路声音都由一路已打开、对应该路且向上层交付的流占用。

@@ -158,7 +158,7 @@ use crate::modes::{self, Entity};
 use crate::pairing::verify::Verified;
 use crate::pairing::{Identity, Phones, Work, Worked};
 use crate::plist::Value;
-use crate::streams::{self, Kind};
+use crate::streams::{self, Kind, Opened};
 use crate::timing::Stamp;
 
 use self::call::{Aftermath, Call, Greeting};
@@ -405,6 +405,11 @@ impl Receiver {
             receiver.datagram(datagram::Request::Bind { port: control });
         }
         receiver
+    }
+
+    /// 当前呼叫的手机已打开的各路声音，按打开的顺序排列：供运行环境查看，不改变状态。
+    pub fn sounds(&self) -> impl Iterator<Item = Opened> + '_ {
+        self.desk.call.iter().flat_map(Call::opened)
     }
 
     fn below(&mut self, request: Request) {
