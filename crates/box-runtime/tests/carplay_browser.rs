@@ -483,3 +483,56 @@ fn whatever_the_links_are_like_a_browser_is_shown_the_clip_and_can_leave_and_ret
         assert!(back.len() > 40, "只有 {} 帧", back.len());
     });
 }
+
+#[global_allocator]
+static ALLOCATOR: box_budget::MeteredAllocator = box_budget::MeteredAllocator;
+
+/// 同一件事反复进行若干次之后，在用的内存与此前相差的字节数的上限。各次开始与结束时尚在途中的数据不尽相同，
+/// 相差的字节数因此不恰为零；每进行一次即多占用若干字节时，反复若干次之后超出该上限。
+const MOST_RETAINED: usize = 2048;
+
+#[test]
+fn browsers_that_come_and_go_leave_nothing_behind() {
+    for decoder in [Decoder::Frames, Decoder::Segments] {
+        let mut scene = scene(71, false);
+        // 仿真记下的经过不计入其中。
+        scene.sim.set_trace_limit(0);
+        let viewer = scene.viewer("viewer", decoder);
+        let to = SocketAddr::new(scene.box_at, PAGE);
+        // 一次观看：观看 3 秒，关闭页面，投屏随之结束；然后再次打开页面。给出其间浏览器得到的画面的帧数。
+        let visit = |scene: &mut Scene| {
+            scene.sim.run_for(Duration::from_secs(3));
+            let seen = scene.sim.take_events(viewer);
+            let shown = |event: &&viewer::Event| {
+                matches!(
+                    event,
+                    viewer::Event::Picture { .. } | viewer::Event::Fragment { .. }
+                )
+            };
+            let shown = seen.iter().filter(shown).count();
+            scene.sim.command(viewer, viewer::Command::Close);
+            scene.sim.run_for(Duration::from_secs(7));
+            let events = scene.session();
+            assert_eq!(started(&events), 1, "{events:?}");
+            assert_eq!(scene.connections(), 0);
+            scene.sim.take_events(viewer);
+            scene.sim.take_events(scene.phone);
+            scene.sim.command(scene.boxed, Command::Start);
+            scene.sim.command(viewer, viewer::Command::Open { to });
+            shown
+        };
+        for _ in 0..5 {
+            visit(&mut scene);
+        }
+
+        let visits = 40;
+        let (least, usage) = box_budget::measure(|| (0..visits).map(|_| visit(&mut scene)).min());
+
+        assert!(least > Some(50), "{decoder:?}：有一次只有 {least:?} 帧");
+        assert!(
+            usage.retained_bytes.unsigned_abs() < MOST_RETAINED,
+            "{decoder:?}：{visits} 次观看之后在用的内存相差 {} 字节",
+            usage.retained_bytes
+        );
+    }
+}

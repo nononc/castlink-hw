@@ -2452,3 +2452,67 @@ fn a_car_no_longer_where_it_was_found_is_sought_again_and_found_where_it_is_now(
         });
     assert!(pictures(&projected.collect::<Vec<CarEvent>>()) > 50);
 }
+
+/// 同一件事反复进行若干次之后，在用的内存与此前相差的字节数的上限。各次开始与结束时尚在途中的数据不尽相同，
+/// 相差的字节数因此不恰为零；每进行一次即多占用若干字节时，反复若干次之后超出该上限。
+const MOST_RETAINED: usize = 2048;
+
+#[test]
+fn peers_that_come_and_go_leave_nothing_behind() {
+    // 每一次由手机离开，或每一次由车机离开。
+    for phone_leaves in [true, false] {
+        let mut sim = Sim::new(31);
+        // 仿真记下的经过不计入其中。
+        sim.set_trace_limit(0);
+        let at = Sim::nth_address(0);
+        let boxed = sim.add_node("box", boxed(Sim::nth_address(2), Sim::nth_address(1)));
+        let car = sim.add_node("car", car(at));
+        let phone = sim.add_node("phone", phone(at));
+        sim.command(boxed, Command::Start);
+        sim.command(car, CarCommand::Arrive);
+        sim.command(phone, PhoneCommand::Join);
+        sim.run_for(Duration::from_secs(2));
+        // 一次投屏：手机送出一帧画面，投屏持续 11 秒，一侧离开，投屏结束，另一侧随之离开；然后两侧各自再来。
+        let round = |sim: &mut Sim| {
+            let data = stream(&[KEY]);
+            sim.command(phone, PhoneCommand::Configure(stream(&[SPS, PPS])));
+            sim.command(
+                phone,
+                PhoneCommand::Picture {
+                    keyframe: true,
+                    data,
+                },
+            );
+            sim.run_for(Duration::from_secs(11));
+            if phone_leaves {
+                sim.command(phone, PhoneCommand::Leave);
+            } else {
+                sim.command(car, CarCommand::Leave);
+            }
+            sim.run_for(Duration::from_secs(1));
+            let events = suite::session_events(sim, boxed);
+            assert!(
+                matches!(events.as_slice(), [Event::Started(_), Event::Ended { .. }]),
+                "{events:?}"
+            );
+            assert_eq!(pictures(&sim.take_events(car)), 1);
+            sim.take_events(phone);
+            sim.command(boxed, Command::Start);
+            sim.command(phone, PhoneCommand::Join);
+            sim.command(car, CarCommand::Arrive);
+            sim.run_for(Duration::from_secs(2));
+        };
+        for _ in 0..5 {
+            round(&mut sim);
+        }
+
+        let rounds = 60;
+        let ((), usage) = box_budget::measure(|| (0..rounds).for_each(|_| round(&mut sim)));
+
+        assert!(
+            usage.retained_bytes.unsigned_abs() < MOST_RETAINED,
+            "手机离开为 {phone_leaves}：{rounds} 次投屏之后在用的内存相差 {} 字节",
+            usage.retained_bytes
+        );
+    }
+}
