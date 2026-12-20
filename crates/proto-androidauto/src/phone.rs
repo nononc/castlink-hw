@@ -86,6 +86,8 @@ fn named(code: u32) -> Option<Key> {
     Some(match code {
         3 => Key::Home,
         4 => Key::Back,
+        5 => Key::Call,
+        6 => Key::HangUp,
         19 => Key::Up,
         20 => Key::Down,
         21 => Key::Left,
@@ -392,7 +394,7 @@ impl Phone {
             link.send(channel, media::SETUP, &Choice(kind).write());
         } else if running.input == Some(channel) {
             let codes = [
-                3, 4, 19, 20, 21, 22, 23, 24, 25, 82, 84, 85, 86, 87, 88, 89, 90,
+                3, 4, 5, 6, 19, 20, 21, 22, 23, 24, 25, 82, 84, 85, 86, 87, 88, 89, 90,
             ];
             let codes = [&codes[..], &[126, 127, 164, ROTARY]].concat();
             link.send(channel, input::BINDING, &Binding { codes }.write());

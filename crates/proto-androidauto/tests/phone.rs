@@ -262,6 +262,8 @@ fn what_is_entered_on_the_car_is_seen_by_the_phone() {
         Key::Rewind,
         Key::FastForward,
         Key::Voice,
+        Key::Call,
+        Key::HangUp,
     ];
     for key in keys {
         for pressed in [true, false] {
@@ -635,7 +637,8 @@ fn each_channel_is_set_up_once_the_box_has_opened_it() {
     let bindings = driven.heard_on(channel::INPUT, input::BINDING);
     let binding = Binding::read(&bindings[0]).expect("合乎格式");
     let codes = [
-        3, 4, 19, 20, 21, 22, 23, 24, 25, 82, 84, 85, 86, 87, 88, 89, 90, 126, 127, 164, 65_536,
+        3, 4, 5, 6, 19, 20, 21, 22, 23, 24, 25, 82, 84, 85, 86, 87, 88, 89, 90, 126, 127, 164,
+        65_536,
     ];
     assert_eq!(binding.codes, codes);
     // 传感器的通道上订阅行驶状态与昼夜。

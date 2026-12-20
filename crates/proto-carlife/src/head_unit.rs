@@ -760,6 +760,8 @@ impl HeadUnit {
             Key::Next => key::NEXT_TRACK,
             Key::Previous => key::PREVIOUS_TRACK,
             Key::Voice => key::VOICE,
+            Key::Call => key::CALL,
+            Key::HangUp => key::HANG_UP,
             _ => return,
         };
         self.send(Channel::Touch, car::KEY, 0, &Pressed(code).encode());

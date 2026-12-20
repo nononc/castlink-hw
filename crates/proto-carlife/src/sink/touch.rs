@@ -156,6 +156,8 @@ impl Sink {
             key::NEXT_TRACK => Key::Next,
             key::PREVIOUS_TRACK => Key::Previous,
             key::VOICE => Key::Voice,
+            key::CALL => Key::Call,
+            key::HANG_UP => Key::HangUp,
             _ => return,
         };
         for pressed in [true, false] {

@@ -1018,6 +1018,8 @@ fn keys_and_the_rotary_knob() {
         (Key::Rewind, 89),
         (Key::FastForward, 90),
         (Key::Voice, 84),
+        (Key::Call, 5),
+        (Key::HangUp, 6),
     ];
     for (key, code) in table {
         for pressed in [true, false] {

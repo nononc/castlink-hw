@@ -503,11 +503,13 @@ fn code(key: Key) -> u32 {
         Key::Rewind => key::REWIND,
         Key::FastForward => key::FAST_FORWARD,
         Key::Voice => key::VOICE,
+        Key::Call => key::CALL,
+        Key::HangUp => key::END_CALL,
     }
 }
 
 /// 转接盒报告给手机的全部按键。
-const KEYS: [Key; 20] = [
+const KEYS: [Key; 22] = [
     Key::Back,
     Key::Home,
     Key::Menu,
@@ -528,6 +530,8 @@ const KEYS: [Key; 20] = [
     Key::Rewind,
     Key::FastForward,
     Key::Voice,
+    Key::Call,
+    Key::HangUp,
 ];
 
 /// 声音的格式在服务说明中的写法。

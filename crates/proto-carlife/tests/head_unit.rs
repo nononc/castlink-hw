@@ -1103,6 +1103,8 @@ fn a_key_goes_out_once_when_pressed_and_a_turn_as_one_of_two_keys() {
         (Key::Next, key::NEXT_TRACK),
         (Key::Previous, key::PREVIOUS_TRACK),
         (Key::Voice, key::VOICE),
+        (Key::Call, key::CALL),
+        (Key::HangUp, key::HANG_UP),
     ];
     for (pressed, code) in keys {
         driven.order(CarCommand::Press {

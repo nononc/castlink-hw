@@ -70,6 +70,10 @@ pub enum Key {
     FastForward,
     /// 唤起语音助手的键。
     Voice,
+    /// 接听来电，或拨出电话。
+    Call,
+    /// 挂断电话。
+    HangUp,
 }
 
 /// 旋钮转过一格。

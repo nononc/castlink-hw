@@ -108,6 +108,8 @@ fn the_message_numbers_and_the_values_are_those_of_the_protocol() {
     let keys = [
         key::HOME,
         key::BACK,
+        key::CALL,
+        key::END_CALL,
         key::UP,
         key::DOWN,
         key::LEFT,
@@ -129,7 +131,8 @@ fn the_message_numbers_and_the_values_are_those_of_the_protocol() {
         key::ROTARY,
     ];
     let expected = [
-        3, 4, 19, 20, 21, 22, 23, 24, 25, 82, 84, 85, 86, 87, 88, 89, 90, 126, 127, 164, 65_536,
+        3, 4, 5, 6, 19, 20, 21, 22, 23, 24, 25, 82, 84, 85, 86, 87, 88, 89, 90, 126, 127, 164,
+        65_536,
     ];
     assert_eq!(keys, expected);
     assert_eq!([sensing::NIGHT, sensing::DRIVING], [10, 13]);

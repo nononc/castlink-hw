@@ -488,7 +488,7 @@ fn the_services_follow_the_plan() {
         channels,
     };
     let mut keys: Vec<u32> = vec![
-        4, 3, 82, 19, 20, 21, 22, 23, 24, 25, 164, 126, 127, 85, 86, 87, 88, 89, 90, 84,
+        4, 3, 82, 19, 20, 21, 22, 23, 24, 25, 164, 126, 127, 85, 86, 87, 88, 89, 90, 84, 5, 6,
     ];
     keys.push(key::ROTARY);
     let expected = [
@@ -613,7 +613,7 @@ fn what_the_plan_leaves_out_is_not_offered() {
             rotary: false,
         }
     });
-    assert_eq!((keys.len(), screen), (20, None));
+    assert_eq!((keys.len(), screen), (22, None));
     assert!(!keys.contains(&key::ROTARY));
     let (keys, screen) = input(|plan| {
         plan.inputs = InputKinds {

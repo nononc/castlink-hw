@@ -536,12 +536,14 @@ fn each_key_of_the_car_is_a_press_and_a_release() {
         (key::NEXT_TRACK, Key::Next),
         (key::PREVIOUS_TRACK, Key::Previous),
         (key::VOICE, Key::Voice),
+        (key::CALL, Key::Call),
+        (key::HANG_UP, Key::HangUp),
     ];
     for (code, key) in keys {
         assert_eq!(pressed(&mut driven, code), keyed(key), "{code:#x}");
     }
-    // 中间模型中没有对应的键（接听、挂断）与未知的键码被略过。
-    for code in [0, key::CALL, key::HANG_UP, 0x22, 0x99, u32::MAX] {
+    // 未知的键码被略过。
+    for code in [0, 0x22, 0x99, u32::MAX] {
         assert!(pressed(&mut driven, code).is_empty(), "{code:#x}");
     }
     assert!(driven.said_nothing());
