@@ -348,6 +348,10 @@ impl Module {
     /// 麦克风。状态：0 使用车机的麦克风，1 使用手机的麦克风，2 不支持。
     pub const MICROPHONE: u32 = 6;
 
+    /// 音乐与语音两个模块的状态：空闲。
+    pub const IDLE: u32 = 0;
+    /// 音乐与语音两个模块的状态：正在播放或识别。
+    pub const RUNNING: u32 = 1;
     /// 连接的方式：无线网络。
     pub const WIRELESS: u32 = 5;
     /// 连接的方式：USB 上的复用通道。

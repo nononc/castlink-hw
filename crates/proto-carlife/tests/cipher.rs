@@ -149,3 +149,39 @@ fn padding_that_breaks_the_rule_is_refused() {
 
     assert_eq!(opened(&cipher, &raw(&[16; BLOCK])), Ok(vec![]));
 }
+
+#[test]
+fn sealing_in_place_leaves_what_precedes_and_gives_what_sealing_a_copy_gives() {
+    let cipher = Cipher::new(&STANDARD);
+    let mut rng = Rng::new(43);
+    for length in 0..=20 * BLOCK {
+        let plain = rng.bytes(length);
+        let mut data = BytesMut::from(&b"head"[..]);
+        data.extend_from_slice(&plain);
+        cipher.seal_tail(&mut data, 4);
+        assert_eq!(&data[..4], b"head", "{length}");
+        assert_eq!(&data[4..], sealed(&cipher, &plain), "{length}");
+    }
+}
+
+#[test]
+fn each_block_of_a_long_body_is_sealed_on_its_own() {
+    let cipher = Cipher::new(&STANDARD);
+    let plain = Rng::new(47).bytes(40 * BLOCK + 5);
+    let whole = sealed(&cipher, &plain);
+    assert_eq!(whole.len(), 41 * BLOCK);
+    for (index, block) in plain.as_chunks::<BLOCK>().0.iter().enumerate() {
+        let alone = sealed(&cipher, block);
+        assert_eq!(&whole[index * BLOCK..][..BLOCK], &alone[..BLOCK], "{index}");
+    }
+    assert_eq!(opened(&cipher, &whole), Ok(plain));
+}
+
+#[test]
+fn a_start_beyond_the_end_seals_an_empty_body_after_what_is_there() {
+    let cipher = Cipher::new(&STANDARD);
+    let mut data = BytesMut::from(&b"head"[..]);
+    cipher.seal_tail(&mut data, 9);
+    assert_eq!(&data[..4], b"head");
+    assert_eq!(&data[4..], bytes("954f64f2e4e86e9eee82d20216684899"));
+}

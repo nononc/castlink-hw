@@ -855,12 +855,16 @@ name = "proto-carlife"
 version = "0.1.0"
 dependencies = [
  "aes",
+ "box-budget",
+ "box-conformance",
  "box-entropy",
+ "box-model",
  "box-sim",
  "box-types",
  "bytes",
  "crypto-bigint 0.7.12",
  "md-5",
+ "video-framing",
 ]
 
 [[package]]

@@ -355,11 +355,21 @@ tools/toolchain.sh cargo run --package xtask -- notices --table
   CastLink 的 `Tests/CarLifeProtocolTests/CarLifeProtocolTests.swift`。这几个文件没有改写自其他项目的声明，
   CastLink 的 `THIRD_PARTY_NOTICES.md` 中也没有相应的记载。
 
+  同一目录之下的 `sink.rs` 及其子模块（握手各步的先后、画面通道上的心跳、画面的缓存与对关键帧的请求）参照上述
+  `CarLifeSession.swift` 与 CastLink 的 `Sources/Sinks/CarLifeSink/CarLifeSinkSession.swift` 写成，`car.rs`
+  （各个版本的车机对参数集的处理）参照前者，`head_unit.rs` 中认证的一步参照 CastLink 的
+  `Sources/Simulation/VirtualCarLifeCar.swift`。后两个 Swift 文件没有改写自其他项目的声明，CastLink 的
+  `THIRD_PARTY_NOTICES.md` 中也没有相应的记载；前者的注释说明其做法对照 CarWithin 的实现。
+
 - `crates/proto-carlife/src/` 之下的 `wire.rs`（12 字节的包头中的时间戳、消息号中表示发送一方的一位）、
-  `message.rs`（各个消息号、正文中各字段的编号、车机各项功能的名称、按键的键码）、`cipher.rs`（加密所及的范围）
-  与 `key.rs`（车机保存密钥的方式）另参照 Apollo-DuerOS（<https://github.com/ApolloAuto/apollo-DuerOS>，
-  Apache-2.0）中的 `CarLife-Android-Vehicle` 与 `CarLife-Vehicle-Lib` 写成。该项目实现的是车机一侧；
-  此处实现的是与之相对的手机一侧。其源文件的文件头中的版权与许可声明如下，年份因文件而异：
+  `message.rs`（各个消息号、正文中各字段的编号、车机各项功能的名称、按键的键码）、`cipher.rs`（加密所及的范围）、
+  `key.rs`（车机保存密钥的方式）、`car.rs`（功能表中各项的取值、保存参数集的车机）、`video.rs`（车机对一帧的
+  要求）、`sink.rs` 及其子模块（车机对各条消息的处理、内容加密生效的时刻、声音与麦克风的通路、声音的焦点、
+  触控与按键、车机凭画面通道判断手机是否仍在、各种消息的长度上限）与 `head_unit.rs`（车机一侧各步的先后与
+  对画面的处理）另参照 Apollo-DuerOS（<https://github.com/ApolloAuto/apollo-DuerOS>，Apache-2.0）中的
+  `CarLife-Android-Vehicle` 与 `CarLife-Vehicle-Lib` 写成。该项目实现的是车机一侧；此处的 `head_unit.rs`
+  是按它的行为另行写成的虚拟车机，其余各文件实现的是与之相对的手机一侧。其源文件的文件头中的版权与许可声明如下，
+  年份因文件而异：
 
   ```text
   Copyright 2017 The Baidu Authors. All Rights Reserved.

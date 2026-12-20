@@ -7,12 +7,16 @@ publish.workspace = true
 [dependencies]
 aes.workspace = true
 box-entropy.workspace = true
+box-model.workspace = true
 box-types.workspace = true
 bytes.workspace = true
 crypto-bigint = { workspace = true, features = ["alloc"] }
 md-5.workspace = true
+video-framing.workspace = true
 
 [dev-dependencies]
+box-budget.workspace = true
+box-conformance.workspace = true
 box-sim.workspace = true
 
 [lints]
