@@ -1,9 +1,10 @@
 //! CarPlay 接入、CarLife 接出的转接盒在仿真中面对虚拟 iPhone 与虚拟 CarLife 车机，通过成对端点的一致性场景；
 //! 车机要求认证、要求内容加密、属于每个关键帧均须带有参数集的一类，或经 USB 线缆上的复用通道接入时同样如此；
 //! 虚拟 iPhone 放映的一段码流连同声音送达车机；通话时两个方向的声音各自到达对方；
-//! 车机失去声音的焦点、切换到其他界面时，手机被告知；投屏期间核对整台状态机不分配内存。
+//! 车机失去声音的焦点、切换到其他界面时，手机被告知；投屏期间核对整台状态机不分配内存；
+//! 车机经 Wi‑Fi 接入时由转接盒发出的数据报找到转接盒，每一次投屏结束之后自行重新接入。
 
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::time::Duration;
 
 use box_conformance::model::audio::{Format, Lane};
@@ -13,16 +14,18 @@ use box_conformance::model::video::Size;
 use box_conformance::suite::{self, Joined};
 use box_conformance::tone::{is_tone, tone};
 use box_runtime::carlife;
-use box_runtime::carplay_carlife::{converter, wired, Converter, Wired};
+use box_runtime::carplay_carlife::{converter, wired, wireless, Converter, Wired};
 use box_runtime::presenter::{Presenter, Soundtrack};
 use box_runtime::replay::Clip;
 use box_runtime::session::{Command, Event, Origin, Side};
 use box_runtime::supervisor::{self, supervise, Phase, Policy, Supervised};
-use box_sim::{Cable, Full, Node, Shelf, Signer, Sim};
+use box_sim::{Cable, Full, Node, Roster, Shelf, Signer, Sim, Step};
+use box_types::datagram::Datagrams;
 use box_types::stream::Streams;
 use box_types::{Beside, Machine, Passthrough, Stack};
 use link_usbmux::host::Host;
-use proto_carlife::head_unit::{HeadUnit, Manner};
+use proto_carlife::beacon;
+use proto_carlife::head_unit::{Awaiting, HeadUnit, Manner};
 use proto_carlife::message::Version;
 use proto_carlife::sink::Medium;
 use proto_carplay::pairing::{Identity, Phones};
@@ -630,6 +633,183 @@ fn a_phone_that_changes_its_parameter_sets_while_projecting_is_served_over_a_new
     assert_eq!(scene.show(LATER_SPS), [keyframe(LATER_SPS)]);
 }
 
+/// 仿真中车机经 Wi‑Fi 接入时接在转接盒下方的各个端口：朝手机的字节流与数据报、配对记录的存放处与配件身份、
+/// 朝车机的字节流、寻找车机所用的数据报与邻居表。
+type WirelessPorts = Beside<
+    Beside<Passthrough<Full>, Shelved>,
+    Beside<Passthrough<Streams>, Beside<Passthrough<Datagrams>, Roster>>,
+>;
+
+/// 受监督的、车机经 Wi‑Fi 接入的转接盒。
+type Calling = Supervised<receiver::Receiver, carlife::Wireless>;
+
+/// 仿真中受监督的转接盒、等待数据报的车机与放映码流的手机。
+struct Found {
+    sim: Sim,
+    boxed: Node<Stack<WirelessPorts, Calling>>,
+    car: Node<Awaiting>,
+}
+
+impl Found {
+    /// `known` 为真时转接盒得知车机的地址，邻居表中没有车机；否则在邻居中寻找，邻居表中除车机之外另有手机与
+    /// 一台并不存在的主机。车机尚未开始等待数据报，手机接入之后放映一段码流。
+    fn begin(seed: u64, known: bool) -> Self {
+        let mut sim = Sim::new(seed);
+        let (box_at, phone_at, car_at) = (
+            Sim::nth_address(0),
+            Sim::nth_address(1),
+            Sim::nth_address(2),
+        );
+        let v4 = |address: IpAddr| match address {
+            IpAddr::V4(address) => address,
+            IpAddr::V6(_) => panic!("仿真中的地址是 IPv4"),
+        };
+        let listed = [ABSENT, v4(phone_at), v4(car_at)];
+        let listed = listed.into_iter().take(if known { 2 } else { 3 });
+        let ports = Beside::new(
+            Beside::new(Passthrough::new(), shelved()),
+            Beside::new(
+                Passthrough::new(),
+                Beside::new(Passthrough::new(), Roster::new(listed)),
+            ),
+        );
+        let car = known.then_some(car_at);
+        let converting = wireless(carplay(), paired(), carlife(), car);
+        let supervised = supervise(converting, Policy::default());
+        let boxed = sim.add_node("box", Stack::new(ports, supervised));
+        let clip = Clip::new(SIZE, 25, &stream(&[SPS, PPS, KEY, SECOND, THIRD])).expect("码流可用");
+        sim.add_node(
+            "phone",
+            Stack::new(phone(box_at), Presenter::new(clip, None)),
+        );
+        let car = sim.add_node("car", Awaiting::new(Manner::default()));
+        Found { sim, boxed, car }
+    }
+
+    /// 转接盒至今为寻找车机发出的各个数据报：发出的时刻（自起点起的整秒数）与目的地址。
+    fn calls(&self) -> Vec<(u64, IpAddr)> {
+        let sent = self.sim.trace().of(self.boxed.id());
+        let calls = sent.filter_map(|entry| match entry.step {
+            Step::DatagramSent { port, to, .. } if port == beacon::LOCAL => {
+                assert_eq!(to.port(), beacon::PORT);
+                Some((entry.at.since_origin().as_secs(), to.ip()))
+            }
+            _ => None,
+        });
+        calls.collect()
+    }
+
+    /// 自上次取走以来监督器先后所处的各个阶段。
+    fn phases(&mut self) -> Vec<Phase> {
+        let events = self.sim.take_events(self.boxed);
+        let statuses = events.iter().filter_map(|event| match event {
+            supervisor::Event::Status(status) => Some(status.phase),
+            supervisor::Event::Session(_) => None,
+        });
+        statuses.collect()
+    }
+}
+
+/// 邻居表中一台并不存在的主机。
+const ABSENT: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 200);
+
+#[test]
+fn a_car_that_waits_to_be_found_is_found_and_projection_begins_with_no_command() {
+    for known in [true, false] {
+        let mut scene = Found::begin(61, known);
+        scene.sim.command(scene.car, CarCommand::Arrive);
+
+        scene.sim.run_for(Duration::from_secs(6));
+
+        assert_eq!(scene.phases().last(), Some(&Phase::Projecting), "{known}");
+        let seen = scene.sim.take_events(scene.car);
+        assert_eq!(seen.first(), Some(&CarEvent::Began { size: SIZE }));
+        assert!(
+            pictures(&seen).len() > 50,
+            "只有 {} 帧",
+            pictures(&seen).len()
+        );
+        assert!(!seen.contains(&CarEvent::Gone), "{seen:?}");
+        // 车机的地址已知时只发往该地址，未知时发往每一台邻居。转接盒上电时车机尚未开始等待，
+        // 第一轮没有着落；第二轮使车机接入，此后不再发出。
+        let car_at = scene.sim.address(scene.car.id());
+        let round = match known {
+            true => vec![car_at],
+            false => vec![IpAddr::V4(ABSENT), Sim::nth_address(1), car_at],
+        };
+        let rounds = [0, 2].map(|at| round.iter().map(move |to| (at, *to)));
+        let called: Vec<(u64, IpAddr)> = rounds.into_iter().flatten().collect();
+        assert_eq!(scene.calls(), called, "{known}");
+    }
+}
+
+#[test]
+fn the_car_is_called_every_two_seconds_for_as_long_as_it_is_away_and_not_while_it_is_there() {
+    let mut scene = Found::begin(71, true);
+    let car_at = scene.sim.address(scene.car.id());
+
+    // 车机尚未开始等待：每隔两秒发出一个数据报。
+    scene.sim.run_for(Duration::from_secs(5));
+    assert_eq!(scene.calls(), [(0, car_at), (2, car_at), (4, car_at)]);
+
+    // 车机开始等待：下一个数据报使它接入，此后不再发出。
+    scene.sim.command(scene.car, CarCommand::Arrive);
+    scene.sim.run_for(Duration::from_secs(25));
+    assert_eq!(scene.phases().last(), Some(&Phase::Projecting));
+    assert_eq!(scene.calls().len(), 4);
+    assert_eq!(scene.calls().last(), Some(&(6, car_at)));
+
+    // 使用者要求停止：车机被告知手机退出并断开，稍后再次被寻找；它重新接入之后不再发出。
+    scene.sim.command(scene.boxed, supervisor::Command::Hold);
+    scene.sim.run_for(Duration::from_secs(20));
+    assert_eq!(scene.calls().len(), 5);
+    assert_eq!(scene.calls().last(), Some(&(30, car_at)));
+    assert_eq!(
+        scene.sim.take_events(scene.car).last(),
+        Some(&CarEvent::Gone),
+        "车机重新接入之后等待下一次投屏"
+    );
+}
+
+#[test]
+fn a_car_found_by_the_box_comes_again_by_itself_after_every_projection() {
+    let mut scene = Found::begin(67, false);
+    scene.sim.command(scene.car, CarCommand::Arrive);
+    scene.sim.run_for(Duration::from_secs(6));
+    assert_eq!(scene.phases().last(), Some(&Phase::Projecting));
+    scene.sim.take_events(scene.car);
+
+    // 使用者要求停止：车机被告知手机退出并断开；它随即再次被找到、重新接入，等待下一次投屏。
+    scene.sim.command(scene.boxed, supervisor::Command::Hold);
+    scene.sim.run_for(Duration::from_secs(5));
+    assert_eq!(scene.phases().last(), Some(&Phase::Held));
+    assert_eq!(
+        scene.sim.take_events(scene.car),
+        [CarEvent::Ended, CarEvent::Gone]
+    );
+    let status = |events: Vec<supervisor::Event>| {
+        let mut statuses = events.into_iter().filter_map(|event| match event {
+            supervisor::Event::Status(status) => Some(status),
+            supervisor::Event::Session(_) => None,
+        });
+        statuses.next_back()
+    };
+
+    // 使用者撤回：没有任何其他命令，投屏再次开始。
+    scene.sim.command(scene.boxed, supervisor::Command::Release);
+    scene.sim.run_for(Duration::from_secs(6));
+    let events = scene.sim.take_events(scene.boxed);
+    let last = status(events).expect("状态有变化");
+    assert_eq!((last.phase, last.sink), (Phase::Projecting, true));
+    let seen = scene.sim.take_events(scene.car);
+    assert_eq!(seen.first(), Some(&CarEvent::Began { size: SIZE }));
+    assert!(
+        pictures(&seen).len() > 50,
+        "只有 {} 帧",
+        pictures(&seen).len()
+    );
+}
+
 #[global_allocator]
 static ALLOCATOR: box_budget::MeteredAllocator = box_budget::MeteredAllocator;
 
@@ -718,4 +898,20 @@ fn peers_that_come_and_go_leave_nothing_behind() {
             usage.retained_bytes
         );
     }
+}
+
+#[test]
+fn the_medium_toward_the_car_follows_how_it_is_reached_whatever_the_settings_say() {
+    let told = |medium| carlife::Settings {
+        medium,
+        ..carlife()
+    };
+
+    let over_the_air = carlife::wireless(None, told(Medium::Multiplexed));
+    assert_eq!(
+        over_the_air.lower().left().settings().medium,
+        Medium::Network
+    );
+    let on_the_cable = carlife::wired(told(Medium::Network));
+    assert_eq!(on_the_cable.upper().settings().medium, Medium::Multiplexed);
 }

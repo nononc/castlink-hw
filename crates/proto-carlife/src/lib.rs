@@ -18,6 +18,7 @@
 extern crate alloc;
 
 pub mod auth;
+pub mod beacon;
 pub mod car;
 pub mod cipher;
 pub mod head_unit;

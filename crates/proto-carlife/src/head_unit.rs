@@ -28,6 +28,8 @@
 //! 各步的先后与对各条消息的处理参照 Apollo-DuerOS 中车机一侧的实现写成，认证的一步参照 CastLink 的
 //! `Sources/Simulation/VirtualCarLifeCar.swift`。见仓库根目录的 `THIRD_PARTY_NOTICES.md`。
 
+mod awaiting;
+
 use alloc::collections::VecDeque;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -54,6 +56,8 @@ use crate::message::{
 };
 use crate::sink::Medium;
 use crate::wire::{self, Channel, Decoder, Message};
+
+pub use awaiting::Awaiting;
 
 /// 版本相符之后，经过该时长才开始查看画面通道上是否有数据到达。
 pub const WATCH_AFTER: Duration = Duration::from_secs(5);
@@ -326,14 +330,14 @@ impl HeadUnit {
         }
     }
 
-    /// 依次连接转接盒上的六个端口。已在连接或已连接时不重复连接。
-    fn arrive(&mut self) {
+    /// 依次连接 `boxed` 上的六个端口。已在连接或已连接时不重复连接。
+    fn arrive_at(&mut self, boxed: IpAddr) {
         if self.link.dialing > 0 || self.link.conns.iter().any(Option::is_some) {
             return;
         }
         self.link.dialing = CHANNELS;
         for channel in Channel::ALL {
-            let to = SocketAddr::new(self.boxed, self.manner.medium.port(channel));
+            let to = SocketAddr::new(boxed, self.manner.medium.port(channel));
             let request = ConnectRequest(u32::from(channel.number()));
             self.outputs
                 .push_back(Output::Below(Request::Connect { request, to }));
@@ -764,7 +768,7 @@ impl HeadUnit {
     /// 上层下达一条命令。连接尚未全部建立时，除出现之外的命令不予理会。
     fn ordered(&mut self, command: CarCommand) {
         if command == CarCommand::Arrive {
-            return self.arrive();
+            return self.arrive_at(self.boxed);
         }
         if !self.connected() {
             return;

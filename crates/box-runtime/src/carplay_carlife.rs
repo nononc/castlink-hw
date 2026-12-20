@@ -3,8 +3,11 @@
 //! 内容源是 CarPlay 扮演车机的状态机，接收端是 CarLife 扮演手机的状态机，二者经会话接在一起；
 //! 会话与中间模型同 CarPlay 接入、亿连接出时所用的是同一份。
 //! 下方自左至右依次是：朝手机的字节流、朝手机的数据报、配对记录的存放处、配件身份、朝车机的字节流。
+//! 车机经 Wi‑Fi 接入时（[`wireless`]），其后还有寻找车机所用的数据报与邻居。
 //!
 //! 两侧各自的组装见 [`crate::carplay`] 与 [`crate::carlife`]。
+
+use std::net::IpAddr;
 
 use box_session::{assemble, Assembled};
 use proto_carplay::pairing::Phones;
@@ -33,4 +36,21 @@ pub type Wired = Assembled<Receiver, carlife::Wired>;
 /// 下方朝车机的一处是 USB 功能。
 pub fn wired(carplay: receiver::Settings, phones: Phones, carlife: carlife::Settings) -> Wired {
     assemble(Receiver::new(carplay, phones), carlife::wired(carlife))
+}
+
+/// CarPlay 接入、CarLife 经 Wi‑Fi 接出的转接盒：车机由转接盒发出的数据报找到转接盒。
+pub type Wireless = Assembled<Receiver, carlife::Wireless>;
+
+/// 组装一台 CarPlay 接入、CarLife 经 Wi‑Fi 接出的转接盒。前三项同 [`converter`]；`car` 是车机的地址，
+/// 没有给出时在邻居中寻找车机。
+pub fn wireless(
+    carplay: receiver::Settings,
+    phones: Phones,
+    carlife: carlife::Settings,
+    car: Option<IpAddr>,
+) -> Wireless {
+    assemble(
+        Receiver::new(carplay, phones),
+        carlife::wireless(car, carlife),
+    )
 }
