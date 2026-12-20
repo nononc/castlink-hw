@@ -1180,6 +1180,7 @@ name = "video-framing"
 version = "0.1.0"
 dependencies = [
  "box-sim",
+ "box-types",
  "bytes",
 ]
 

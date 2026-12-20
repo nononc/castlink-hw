@@ -2,7 +2,8 @@
 
 use core::ops::Range;
 
-use bytes::BytesMut;
+use box_types::Segments;
+use bytes::{Bytes, BytesMut};
 
 use crate::{Error, MAX_UNIT};
 
@@ -131,6 +132,55 @@ pub fn annex_b_to_length_prefixed(data: &[u8]) -> Result<BytesMut, Error> {
         out.extend_from_slice(unit);
     }
     Ok(out)
+}
+
+/// 把 Annex-B 数据中被保留的各个 NAL 单元依次追加到 `out`，每个单元之前是 4 字节的起始码；返回追加的字节数。
+///
+/// `keep` 依次得到各个单元的第一个字节，返回该单元是否保留。被保留的字节不复制：`out` 中的各段指向 `data` 本身。
+/// 一串连续保留、彼此以 4 字节起始码相接的单元，连同各自的起始码，作为一段；单元之前是 3 字节的起始码时，
+/// 代之以一个共用的 4 字节起始码。
+///
+/// 结构不符时返回错误（见 [`units`]），`out` 保持原样。
+pub fn gather(
+    data: &Bytes,
+    mut keep: impl FnMut(u8) -> bool,
+    out: &mut Segments,
+) -> Result<usize, Error> {
+    let (mark, before) = (out.count(), out.bytes());
+    let mut run: Option<Range<usize>> = None;
+    for unit in units(data) {
+        let unit = match unit {
+            Ok(unit) => unit,
+            Err(error) => {
+                out.truncate(mark);
+                return Err(error);
+            }
+        };
+        // 单元不为空：它的第一个字节必然存在。
+        if !data.get(unit.start).is_some_and(|header| keep(*header)) {
+            continue;
+        }
+        let code = unit.start.checked_sub(START_CODE.len());
+        let code = code.filter(|&at| data.get(at..unit.start) == Some(&START_CODE[..]));
+        match (&mut run, code) {
+            (Some(current), Some(code)) if current.end == code => current.end = unit.end,
+            (_, Some(code)) => flush(data, run.replace(code..unit.end), out),
+            (_, None) => {
+                flush(data, run.take(), out);
+                out.push(Bytes::from_static(&START_CODE));
+                out.push(data.slice(unit));
+            }
+        }
+    }
+    flush(data, run, out);
+    Ok(out.bytes() - before)
+}
+
+/// 把一串连续保留的单元作为一段追加到 `out`。
+fn flush(data: &Bytes, run: Option<Range<usize>>, out: &mut Segments) {
+    if let Some(run) = run {
+        out.push(data.slice(run));
+    }
 }
 
 #[cfg(test)]
