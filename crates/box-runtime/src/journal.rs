@@ -818,7 +818,7 @@ mod tests {
 
         let shown = Shown {
             name: "样机",
-            pin: "3939",
+            pin: Some("3939"),
         };
         let with_page: WithPage = consoled(playing(), shown, Some(80), Missing::new());
         assert!(std::ptr::eq(

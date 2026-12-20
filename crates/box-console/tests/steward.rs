@@ -78,7 +78,7 @@ fn feed(steward: &mut Watching, now: Instant, input: InputOf<Watching>) -> Acted
 }
 
 fn steward() -> Watching {
-    let mut steward = Strict::new(Steward::new("样机", "3939", describe));
+    let mut steward = Strict::new(Steward::new("样机", Some("3939"), describe));
     assert_eq!(drain(&mut steward, at(0)), Acted::default());
     steward
 }
@@ -132,11 +132,15 @@ fn at_the_start_the_page_shows_the_name_and_the_pin_no_status_and_no_way_to_pair
         status: Vec::new(),
         pairing: Pairing::Unavailable,
         bonded: None,
-        pin: "3939".to_string(),
+        pin: Some("3939".to_string()),
         applying: false,
     };
     assert_eq!(*steward.inner().view(), expected);
     assert_eq!(steward.next_wake(), None);
+
+    // 手机不经口令配对时，页面上没有口令。
+    let unpaired: Watching = Strict::new(Steward::new("样机", None, describe));
+    assert_eq!(unpaired.inner().view().pin, None);
 }
 
 #[test]
@@ -337,8 +341,8 @@ fn a_change_is_reported_upwards_once_after_the_page_had_time_to_say_so() {
         assert!(acted.shown[0].applying);
         // 页面上的名称与口令在重新组装之前不变。
         assert_eq!(
-            (acted.shown[0].name.as_str(), acted.shown[0].pin.as_str()),
-            ("样机", "3939")
+            (acted.shown[0].name.as_str(), acted.shown[0].pin.as_deref()),
+            ("样机", Some("3939"))
         );
         assert_eq!(steward.next_wake(), Some(due));
 

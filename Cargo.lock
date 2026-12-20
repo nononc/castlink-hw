@@ -318,6 +318,7 @@ dependencies = [
  "box-types",
  "castlink-box",
  "link-mdns",
+ "proto-androidauto",
  "proto-carlife",
  "proto-carplay",
  "proto-easyconn",

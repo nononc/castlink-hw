@@ -15,9 +15,13 @@
 | 端口 | 第 3 节所列的各个端口没有被其他进程占用 |
 | 蓝牙（选配） | 系统的 `bluetoothd`（BlueZ）在运行，适配器已接入；运行 `castlink-box` 的用户可以经系统总线使用它 |
 | 配件身份（选配） | 一个目录，其中是证书链与私钥；运行 `castlink-box` 的用户可以读取 |
+| Android Auto 的证书（手机一侧是 Android Auto 时） | 一个目录，其中是握手时出示的证书与私钥；运行 `castlink-box` 的用户可以读取 |
 
 设备具备蓝牙时（配置中 `bluetooth = yes`），手机经蓝牙被邀请：它由此得知热点的名称与密码，连接热点之后接入。
 没有蓝牙时转接盒无法邀请手机。现有的可执行文件不含 USB 的适配，车机经无线网络接入。
+
+手机一侧的协议是 Android Auto 时（配置中 `phone-protocol = androidauto`），手机经网络连接转接盒，
+或由转接盒连接手机；经蓝牙引导手机接入、经 USB 线缆接入尚未提供。各项限制见第 6 节。
 
 ## 2. 配置文件
 
@@ -30,14 +34,18 @@ castlink-box <配置文件>
 | 名称 | 含义 | 未给出时 |
 | --- | --- | --- |
 | `name` | 在手机上显示的名称，也是配置页的标题 | 必须给出 |
-| `device-id` | 设备标识：六个字节的十六进制，以冒号分隔。各台设备各不相同 | 必须给出 |
-| `pin` | 配对口令：手机首次连接时输入 | 必须给出 |
+| `phone-protocol` | 手机一侧的协议：`carplay` 或 `androidauto` | `carplay` |
+| `device-id` | 设备标识：六个字节的十六进制，以冒号分隔。各台设备各不相同 | CarPlay：必须给出 |
+| `pin` | 配对口令：手机首次连接时输入 | CarPlay：必须给出 |
 | `data` | 保存配件的身份、已配对的手机与更改过的设定的目录，须已存在 | 必须给出 |
+| `androidauto-identity` | Android Auto 握手时出示的证书与私钥所在的目录，其中是 `certificate.pem` 与 `key.pem` | Android Auto：必须给出 |
+| `androidauto-phone` | 手机的地址与端口，形如 `192.0.2.7:5277`：给出时由转接盒主动连接手机，用于调试 | 在 5288 端口上等待手机连接 |
+| `androidauto-parked` | 是否向手机报告车辆停驻、没有任何限制：`yes` 或 `no` | `no`：报告行驶期间的各项限制 |
 | `car-protocol` | 车机一侧的协议：`easyconn`（亿连）或 `carlife` | `easyconn` |
 | `car` | 车机的地址 | 亿连：在所处的网络上查找车机；CarLife：在邻居中寻找车机 |
 | `neighbours` | 邻居表所在的文件，格式同 Linux 的 `/proc/net/arp`。亿连：查找车机期间另行试探其中各台主机的邀请端口；CarLife：没有给出 `car` 时向其中各台主机发出数据报，车机由此找到转接盒 | 亿连：不试探；CarLife：须给出 `car` |
 | `package` | 亿连邀请车机时报告的应用包名 | `org.castlink.box` |
-| `screen-width-mm` | 屏幕的物理宽度，单位为毫米 | 按默认的宽度报告 |
+| `screen-width-mm` | 屏幕的物理宽度，单位为毫米：手机据以决定界面上各项的大小 | 按默认的宽度报告 |
 | `right-hand-drive` | 方向盘是否位于右侧：`yes` 或 `no` | `no` |
 | `host` | 转接盒在网络上的主机名 | `castlink` |
 | `announce` | 转接盒在手机所处网络上的地址；给出时在该网络上公布 CarPlay 的服务。设备具备蓝牙时，邀请中告知手机的即该地址 | 不公布 |
@@ -56,6 +64,8 @@ castlink-box <配置文件>
 `bluetooth` 为 `yes` 时须同时给出 `identity`、`announce` 与热点的三项；`bus` 与热点的三项只在此时使用，否则不得给出。
 `package` 只在 `car-protocol` 为 `easyconn` 时使用，否则不得给出；`car-protocol` 为 `carlife` 时须给出 `car` 与
 `neighbours` 之一。
+`device-id`、`pin`、`announce`、`identity` 与 `bluetooth` 只在 `phone-protocol` 为 `carplay` 时使用，
+以 `androidauto-` 开头的三项只在 `phone-protocol` 为 `androidauto` 时使用，否则均不得给出。
 热点由操作系统开设，`castlink-box` 不设置无线网络：配置中的名称、密码与信道须与操作系统开设的热点一致，
 `announce` 须是转接盒在该热点上的地址。
 
@@ -89,12 +99,25 @@ hotspot-password = <热点的密码>
 hotspot-channel = 36
 ```
 
+手机一侧的协议是 Android Auto、车机一侧的协议是 CarLife 时的一份配置：
+
+```
+name = 前排的屏
+phone-protocol = androidauto
+androidauto-identity = /etc/castlink-box/androidauto
+data = /var/lib/castlink-box
+car-protocol = carlife
+neighbours = /proc/net/arp
+page = 80
+browser = 8080
+```
+
 参数或配置不可用、或无法运行时，原因写到标准错误输出，以 2 退出。正常运行时它不退出。
 
 ## 3. 端口与文件
 
 各个端口由协议规定，不可更改；同一台机器上同一时刻只能运行一份 `castlink-box`。
-朝车机的各个端口随 `car-protocol` 而定，只占用所选协议的一组。
+朝手机的各个端口随 `phone-protocol` 而定，朝车机的各个端口随 `car-protocol` 而定，各只占用所选协议的一组。
 
 | 端口 | 协议 | 方向 | 用途 |
 | --- | --- | --- | --- |
@@ -103,6 +126,7 @@ hotspot-channel = 36
 | 7200 | TCP | 手机接入 | CarPlay 的事件连接 |
 | 7010 | UDP | 双向 | 与手机的时间同步 |
 | 7300 至 7305 | UDP | 双向 | CarPlay 的各路声音 |
+| 5288 | TCP | 手机接入 | Android Auto 的连接。配置给出了 `androidauto-phone` 时不监听，改由转接盒连接该地址 |
 | 10922 | TCP | 车机接入 | 亿连的业务连接 |
 | 10711 | TCP | 车机接入 | 亿连的控制连接 |
 | 10710 | TCP | 车机接入 | 亿连的视频连接 |
@@ -121,6 +145,8 @@ hotspot-channel = 36
 | `carplay-phones` | 已配对的手机，至多 16 部；超出时移除最久没有接入的一部 | 手机须重新输入口令配对 |
 | `carplay-preferences` | 配置页上更改过的名称与配对口令 | 采用配置文件给出的取值 |
 
+手机一侧的协议是 Android Auto 时只有其中的 `carplay-preferences`：没有配件的身份，也没有已配对的手机。
+
 每份文件带有校验。内容已损坏或无法识别时：配件的身份无法读回则不运行，以另一份身份运行会使已配对的手机
 全部失效；其余两份按没有处理，并在运行日志中说明。
 
@@ -130,6 +156,15 @@ hotspot-channel = 36
 | --- | --- |
 | `certificate.p7b` | 配件的证书链，原样出示给手机 |
 | `private.x963` | 与证书相应的 P-256 私钥：未压缩的公钥点其后是私钥标量，共 97 字节 |
+
+`androidauto-identity` 给出的目录中须有以下两份文件，缺少其中一份或无法使用时不运行，原因写到标准错误输出：
+
+| 文件 | 内容 |
+| --- | --- |
+| `certificate.pem` | 握手时出示给手机的证书，PEM 的写法；有签发它的各张证书时依次列在其后 |
+| `key.pem` | 与证书相应的 RSA 私钥，PEM 的写法，PKCS#8 或 PKCS#1 |
+
+证书与私钥不随本软件提供。手机在握手中核对车机出示的证书，它接受何种证书由手机决定。
 
 ## 4. 配置页
 
@@ -185,6 +220,22 @@ hotspot-channel = 36
 - **验证的范围。** 可执行文件尚未在真实的设备上与真实的手机、车机一同验证。已核对的是：状态机在仿真中面对
   虚拟手机与虚拟车机时的表现；可执行文件在本机回环地址上经真实套接字的表现；朝手机的一侧连同蓝牙上的配件通道，
   在一台运行 BlueZ 的开发机上与一部真实的手机的往来（[ARCHITECTURE.md](ARCHITECTURE.md)）。
+- **Android Auto 尚未与真实的手机核对。** 手机一侧的协议是 Android Auto 时，各条消息的往来按公开的实现写成。
+  已核对的是：状态机在仿真中面对虚拟手机与虚拟车机时的表现；可执行文件在本机回环地址上经真实套接字、
+  面对虚拟手机时的表现。握手时须出示的证书不随本软件提供，手机接受何种证书由手机决定。
+- **Android Auto 的手机如何接入。** 转接盒在 5288 端口上等待手机连接，或按 `androidauto-phone` 主动连接手机。
+  经蓝牙引导手机连接热点、经 USB 线缆接入尚未提供。手机不经口令配对：配置页的设定页上只有名称一栏，
+  蓝牙配对一栏说明无法配对。
+- **Android Auto 的画面只有三种大小。** 协议规定了画面可取的几种大小，转接盒提供其中的 800×480、1280×720 与
+  1920×1080，车机须能接收其中一种：CarLife 的车机可以；亿连的车机只接收它要求的码流尺寸，
+  该尺寸不在其列时两侧无法达成一致，运行日志说明 `投屏结束：手机与车机可用的内容没有交集`。
+  浏览器接收端独自接收时要求的是它的窗口的大小，通常同样不在其列；车机在场时它观看车机的画面，不受此限。
+- **Android Auto 的通话与系统提示音不经转接盒。** 该协议中通话的声音经蓝牙传输，转接盒不提供蓝牙上的免提；
+  媒体与播报的声音、语音助手所用的麦克风经转接盒。
+- **行驶状态按配置报告。** 转接盒无从得知车辆是否在行驶：默认向手机报告行驶期间的各项限制，手机据此停用
+  部分功能；`androidauto-parked = yes` 时报告车辆停驻、没有限制。
+- **Android Auto 的证书与私钥是私密的。** `androidauto-identity` 给出的目录只应允许运行 `castlink-box` 的用户
+  读取，其中的内容不属于本仓库。
 - **压缩的声音只有 Opus 一种。** 手机以 Opus 传送的声音由转接盒解码之后送给车机，车机麦克风的声音在手机
   要求时编码为 Opus 送回；车机得到与送出的始终是未压缩的声音。手机以其他压缩格式传送的声音不在转接盒报告的
   能力之内。Opus 的声音尚未与真实的手机一同验证。

@@ -30,7 +30,7 @@ fn view(pairing: Pairing) -> View {
         status: vec!["等待车机与手机".to_string()],
         pairing,
         bonded: None,
-        pin: "3939".to_string(),
+        pin: Some("3939".to_string()),
         applying: false,
     }
 }
@@ -234,7 +234,7 @@ fn text_from_outside_is_escaped_wherever_it_is_written() {
     // 设定页：标题、名称、表单中现有的名称，以及口令。
     let mut shown = view(Pairing::Closed);
     shown.name = hostile.to_string();
-    shown.pin = format!("{hostile}pin");
+    shown.pin = Some(format!("{hostile}pin"));
     show(&mut page, at(0), shown);
     let html = settings(&mut page, at(0));
     assert!(!html.contains("<script"));
@@ -432,6 +432,49 @@ fn the_home_page_leads_to_the_settings_and_the_settings_lead_back() {
     // 查询不影响打开的页面。
     let (response, _) = ask(&mut page, at(0), &get(HOST, "/settings?from=home"));
     assert_eq!(response.status, Status::Ok);
+}
+
+#[test]
+fn without_a_pin_the_settings_are_only_the_name() {
+    // 手机不经口令配对：没有配对口令与已配对的手机两栏。
+    let unpaired = View {
+        pin: None,
+        ..view(Pairing::Unavailable)
+    };
+    let mut page = page(unpaired);
+    let html = home(&mut page, at(0));
+    assert!(html.contains("<a href=\"/settings\">更改名称</a>"));
+    let html = settings(&mut page, at(0));
+    assert_eq!(html.matches("<form method=\"post\"").count(), 1);
+    assert!(html.contains("action=\"/name\"><input name=\"name\" value=\"CastLink 样机\""));
+    assert!(!html.contains("口令") && !html.contains("已配对的手机"));
+    // 相应的两项操作不存在，不论方法；更改名称仍然可用。
+    for wire in [
+        fill(PIN, "pin", "4826"),
+        post(HOST, FORGET, ""),
+        get(HOST, PIN),
+        get(HOST, FORGET),
+    ] {
+        let (response, events) = ask(&mut page, at(0), &wire);
+        assert_eq!(response.status, Status::NotFound);
+        assert!(events.is_empty());
+    }
+    let (response, events) = ask(&mut page, at(0), &fill(NAME, "name", "后排的屏"));
+    assert_eq!(response.status, Status::SeeOther);
+    assert_eq!(
+        events,
+        [Event::Change(Change::Name("后排的屏".to_string()))]
+    );
+    // 填写的名称不可用时，指出原因的设定页同样只有名称一栏。
+    let (response, _) = ask(&mut page, at(0), &fill(NAME, "name", " "));
+    assert_eq!(response.status, Status::BadRequest);
+    let html = String::from_utf8(response.body.to_vec()).expect("网页应当是文字");
+    assert!(html.contains("class=\"flaw\"") && !html.contains("口令"));
+
+    // 有口令时首页上的链接说明三项。
+    let mut page = self::page(view(Pairing::Unavailable));
+    let html = home(&mut page, at(0));
+    assert!(html.contains("<a href=\"/settings\">更改名称与配对口令，或忘记已配对的手机</a>"));
 }
 
 #[test]

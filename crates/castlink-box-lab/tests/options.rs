@@ -4,8 +4,10 @@ use std::net::{IpAddr, Ipv4Addr};
 use std::path::PathBuf;
 use std::time::Duration;
 
-use castlink_box::config::CarProtocol;
-use castlink_box_lab::{role, run, Convert, Phone, Play, Role, BROWSER, PACKAGE, PIN, USAGE};
+use castlink_box::config::{AndroidAuto, CarProtocol};
+use castlink_box_lab::{
+    role, run, Convert, Phone, Play, Role, Toward, BROWSER, PACKAGE, PIN, USAGE,
+};
 
 /// 一段可以回放的码流：参数集与一个关键帧。
 const STREAM: &[u8] = &[
@@ -128,9 +130,13 @@ fn a_complete_command_line_for_converting_gives_the_options_with_defaults_for_pa
     assert_eq!(given.car, address("192.0.2.7"));
     assert_eq!(given.data, PathBuf::from("/var/lib/box"));
     assert_eq!(given.duration, Duration::from_secs(20));
-    assert_eq!((given.package.as_str(), given.pin.as_str()), (PACKAGE, PIN));
-    // 未要求时不在网络上公布服务；浏览器接收端默认提供。
-    assert_eq!(given.announce, None);
+    assert_eq!(given.package, PACKAGE);
+    // 手机一侧的协议是 CarPlay，配对口令取默认的；未要求时不在网络上公布服务。浏览器接收端默认提供。
+    let carplay = |pin: &str, announce| Toward::CarPlay {
+        pin: pin.to_string(),
+        announce,
+    };
+    assert_eq!(given.phone, carplay(PIN, None));
     assert_eq!(given.browser, Some(BROWSER));
     assert_eq!(BROWSER, 8080);
 
@@ -149,12 +155,10 @@ fn a_complete_command_line_for_converting_gives_the_options_with_defaults_for_pa
         "--announce",
         "192.0.2.1",
     ]));
-    assert_eq!(
-        (named.package.as_str(), named.pin.as_str()),
-        ("org.example.box", "4826")
-    );
+    assert_eq!(named.package, "org.example.box");
     assert_eq!(named.data, PathBuf::from("kept"));
-    assert_eq!(named.announce, Some(Ipv4Addr::new(192, 0, 2, 1)));
+    let announce = Some(Ipv4Addr::new(192, 0, 2, 1));
+    assert_eq!(named.phone, carplay("4826", announce));
 }
 
 #[test]
@@ -428,20 +432,137 @@ fn the_protocol_toward_the_car_is_easyconn_unless_carlife_is_asked_for() {
     let packaged = ["--protocol", "easyconn", "--package", "org.example.box"];
     assert_eq!(convert(converting(&packaged)).package, "org.example.box");
 
-    // 其余用途没有朝车机的一侧可选。
-    for purpose in ["play", "phone"] {
+    // 其余用途没有朝车机的一侧可选：回放不接受该项，虚拟手机的该项是它自身的协议。
+    let given = |purpose: &'static str| {
         let mut words = vec![purpose, "--protocol", "carlife"];
         words.extend(
             needed(purpose, &clip)
                 .into_iter()
                 .flat_map(<[&str; 2]>::from),
         );
+        reason(parsed(&words))
+    };
+    assert_eq!(given("play"), "无法识别的参数 --protocol");
+    assert_eq!(given("phone"), "手机的协议应当是 carplay 或 androidauto");
+}
+
+#[test]
+fn the_protocol_toward_the_phone_is_carplay_unless_android_auto_is_asked_for() {
+    let converting = |more: &[&'static str]| {
+        let words = [
+            "convert",
+            "--car",
+            "192.0.2.7",
+            "--data",
+            "kept",
+            "--seconds",
+            "5",
+        ];
+        parsed(&[&words[..], more].concat())
+    };
+    let carplay = Toward::CarPlay {
+        pin: PIN.to_string(),
+        announce: None,
+    };
+    assert_eq!(convert(converting(&[])).phone, carplay);
+    assert_eq!(convert(converting(&["--phone", "carplay"])).phone, carplay);
+    for unknown in ["AndroidAuto", "hicar", ""] {
         assert_eq!(
-            reason(parsed(&words)),
-            "无法识别的参数 --protocol",
-            "{purpose}"
+            reason(converting(&["--phone", unknown])),
+            "手机一侧的协议应当是 carplay 或 androidauto",
+            "{unknown}"
         );
     }
+
+    // 握手所出示的证书与私钥所在的目录必须给出；转接盒默认等待手机连接，报告行驶期间的各项限制。
+    let android = ["--phone", "androidauto"];
+    assert_eq!(reason(converting(&android)), "缺少 --identity");
+    let identified = ["--phone", "androidauto", "--identity", "/etc/androidauto"];
+    let given = convert(converting(&identified));
+    let expected = AndroidAuto {
+        identity: PathBuf::from("/etc/androidauto"),
+        phone: None,
+        parked: false,
+    };
+    assert_eq!(given.phone, Toward::AndroidAuto(expected.clone()));
+    assert_eq!(given.protocol, CarProtocol::EasyConn);
+
+    let more = |more: &[&'static str]| converting(&[&identified[..], more].concat());
+    let dialling = convert(more(&["--dial", "192.0.2.7:5277", "--parked", "yes"]));
+    let expected = AndroidAuto {
+        phone: Some("192.0.2.7:5277".parse().expect("是地址与端口")),
+        parked: true,
+        ..expected
+    };
+    assert_eq!(dialling.phone, Toward::AndroidAuto(expected.clone()));
+    let parked = convert(more(&["--parked", "no"])).phone;
+    let expected = AndroidAuto {
+        phone: None,
+        parked: false,
+        ..expected
+    };
+    assert_eq!(parked, Toward::AndroidAuto(expected));
+    assert_eq!(
+        reason(more(&["--dial", "192.0.2.7"])),
+        "手机的地址应当形如 192.0.2.7:5277"
+    );
+    assert_eq!(
+        reason(more(&["--parked", "maybe"])),
+        "--parked 应当是 yes 或 no"
+    );
+    for (name, value) in [("--pin", "4826"), ("--announce", "192.0.2.1")] {
+        let refused = reason(more(&[name, value]));
+        assert_eq!(refused, format!("无法识别的参数 {name}"));
+    }
+    // 车机一侧的协议仍然可选。
+    let carlife = convert(more(&["--protocol", "carlife"]));
+    assert_eq!(carlife.protocol, CarProtocol::CarLife);
+
+    // 这三项只在手机一侧的协议是 Android Auto 时接受。
+    let options = [
+        ("--identity", "/etc/androidauto"),
+        ("--dial", "192.0.2.7:5277"),
+        ("--parked", "yes"),
+    ];
+    for (name, value) in options {
+        let refused = reason(converting(&[name, value]));
+        assert_eq!(refused, format!("无法识别的参数 {name}"));
+    }
+}
+
+#[test]
+fn a_virtual_android_phone_takes_where_the_box_is_and_what_it_presents() {
+    let clip = clip("android.h264", STREAM);
+    let mut words = vec!["phone", "--protocol", "androidauto"];
+    words.extend(
+        needed("phone", &clip)
+            .into_iter()
+            .flat_map(<[&str; 2]>::from),
+    );
+    let Ok(Role::AndroidPhone(given)) = parsed(&words) else {
+        panic!("应当得出虚拟的 Android 手机的参数");
+    };
+    assert_eq!(given.boxed, address("192.0.2.9"));
+    assert_eq!(given.duration, Duration::from_secs(20));
+    // 它没有配对口令，声音只以媒体的用途送出。
+    for (name, value) in [("--pin", "4826"), ("--sound", "call")] {
+        let more = [&words[..], &[name, value]].concat();
+        assert_eq!(reason(parsed(&more)), format!("无法识别的参数 {name}"));
+    }
+    // 没有该项或取值为 carplay 时是虚拟 iPhone。
+    words[2] = "carplay";
+    assert_eq!(phone(parsed(&words)).pin, PIN);
+}
+
+#[test]
+fn an_identity_is_written_to_the_directory_given() {
+    let Ok(Role::Forge(given)) = parsed(&["identity", "--out", "/etc/androidauto"]) else {
+        panic!("应当得出生成身份的参数");
+    };
+    assert_eq!(given.out, PathBuf::from("/etc/androidauto"));
+    assert_eq!(reason(parsed(&["identity"])), "缺少 --out");
+    let more = ["identity", "--out", "/x", "--seconds", "5"];
+    assert_eq!(reason(parsed(&more)), "无法识别的参数 --seconds");
 }
 
 #[test]

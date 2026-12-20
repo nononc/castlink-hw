@@ -12,6 +12,7 @@ box-ports.workspace = true
 box-runtime.workspace = true
 box-types.workspace = true
 castlink-box.workspace = true
+proto-androidauto.workspace = true
 proto-carlife.workspace = true
 proto-carplay.workspace = true
 proto-easyconn.workspace = true

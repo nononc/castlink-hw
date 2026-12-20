@@ -1,24 +1,30 @@
 //! 只在开发机上使用的工具：经真实的套接字联调，不需要真实的手机。
 //!
-//! 有四种用途（见 [`USAGE`]）：
+//! 有五种用途（见 [`USAGE`]）：
 //!
 //! - `play`：回放接入、亿连接出。把一段事先编码的码流投到亿连车机上。
 //! - `convert`：CarPlay 接入、亿连接出。等待手机接入，邀请亿连车机，把手机的内容转给车机；
 //!   配件的身份与已配对的手机保存在给定的目录中；给出 `--announce` 时在网络上公布服务，手机据此找到转接盒；
 //!   另在一个端口上提供浏览器接收端（`--browser`，默认提供），以浏览器打开即可观看投屏。
 //!   `--protocol carlife` 时以 CarLife 接出：向车机发出数据报，车机由此找到转接盒。
+//!   `--phone androidauto` 时手机以 Android Auto 接入：握手所出示的证书与私钥取自 `--identity` 给出的目录；
+//!   转接盒等待手机连接，给出 `--dial` 时改为主动连接手机。
 //! - `phone`：一部虚拟 iPhone。接入转接盒，放映一段码流与一段声音。声音默认是以媒体的用途送出的音调；
 //!   `--sound call` 时是一次通话：以通话的用途送出对方的声音，并使用车机的麦克风，收到的麦克风声音
-//!   每满一秒写出一行。
+//!   每满一秒写出一行。`--protocol androidauto` 时是一部虚拟的 Android 手机：以 Android Auto 接入转接盒，
+//!   放映一段码流与一段音调。
 //! - `car`：一台虚拟亿连车机。等待邀请，反向连接转接盒，接收画面与声音；转接盒请求麦克风的声音期间
 //!   送出一段正弦波；给出 `--announce` 时在网络上公布车机的服务，转接盒据此找到它。
 //!   `--protocol carlife` 时是一台虚拟 CarLife 车机：等待转接盒发出的数据报，连接发出它的地址。
+//! - `identity`：现生成一份自签的身份，写入给定的目录，供 `convert --phone androidauto` 出示。
+//!   它只供与虚拟手机联调。
 //!
 //! 车机可以是真实的车机应用，也可以是 `car`；`phone` 面对的转接盒可以是 `convert`，也可以是装到设备上的
 //! 可执行文件。
 
 mod car;
 mod convert;
+mod forge;
 mod options;
 mod phone;
 mod play;
@@ -31,10 +37,12 @@ use box_runtime::session::Event;
 
 pub use car::{car, carlife_car, service, HOST, INSTANCE};
 pub use convert::convert;
+pub use forge::forge;
 pub use options::{
-    role, Car, CarLifeCar, Convert, Phone, Play, Role, BROWSER, PACKAGE, PIN, USAGE,
+    role, AndroidPhone, Car, CarLifeCar, Convert, Forge, Phone, Play, Role, Toward, BROWSER,
+    PACKAGE, PIN, USAGE,
 };
-pub use phone::phone;
+pub use phone::{android_phone, phone};
 pub use play::play;
 
 /// 把转接盒运行期间得知的一件事逐行写入 `out`。该事是第一帧画面已交给发往车机的通道时返回 `true`：
@@ -99,7 +107,8 @@ fn witness(out: &mut dyn io::Write, event: &CarEvent) -> bool {
 /// 命令行工具的全部过程：由 `words`（不含程序名）得出用途与参数并运行，把运行期间得知的事逐行写入 `out`。
 ///
 /// 返回进程的退出码。`play` 与 `convert` 在运行期间有画面送给车机时为 0，`phone` 在转接盒给出过画面时为 0，
-/// `car` 在收到过画面时为 0，否则为 1；参数或码流不可用、或无法运行时为 2，原因写入 `err`。
+/// `car` 在收到过画面时为 0，`identity` 在身份已写出时为 0，否则为 1；参数或码流不可用、或无法运行时为 2，
+/// 原因写入 `err`。
 pub fn run(
     words: impl Iterator<Item = String>,
     out: &mut dyn io::Write,
@@ -120,6 +129,14 @@ pub fn run(
             let mut voice = Voice::default();
             phone(options, |event| reached |= observe(out, &mut voice, event))
         }
+        Role::AndroidPhone(options) => {
+            let mut voice = Voice::default();
+            android_phone(options, |event| reached |= observe(out, &mut voice, event))
+        }
+        Role::Forge(options) => forge(options, |line| {
+            let _ = writeln!(out, "{line}");
+            reached = true;
+        }),
         Role::Car(options) => car(options, |event| reached |= witness(out, event)),
         Role::CarLifeCar(options) => carlife_car(options, |event| reached |= witness(out, event)),
     };

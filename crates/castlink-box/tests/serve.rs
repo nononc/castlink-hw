@@ -18,16 +18,14 @@ use box_ports::storage::{save, Keeper};
 use box_ports::Port;
 use box_runtime::carplay::{Phones, PHONES};
 use box_runtime::journal::{lines, Seen};
-use castlink_box::config::{CarProtocol, HOST, PACKAGE};
+use castlink_box::config::{CarPlay, CarProtocol, Common, Phone, HOST, PACKAGE};
 use castlink_box::{
     run, serve, Config, Troubles, CALLING, CALLING_AROUND, PROBING, SEEKING, UNREACHABLE_CAR, USAGE,
 };
 
-fn config(data: &Path) -> Config {
-    Config {
+fn common(data: &Path) -> Common {
+    Common {
         name: "前排的屏".to_string(),
-        device_id: "02:00:5E:10:00:01".to_string(),
-        pin: "3939".to_string(),
         data: data.to_path_buf(),
         car_protocol: CarProtocol::EasyConn,
         // 该地址上没有车机：邀请无法送达。
@@ -37,12 +35,23 @@ fn config(data: &Path) -> Config {
         width_mm: 0,
         right_hand_drive: false,
         host: HOST.to_string(),
-        announce: None,
         multicast: None,
         page: None,
         browser: None,
+    }
+}
+
+fn config(data: &Path) -> Config {
+    let carplay = CarPlay {
+        device_id: "02:00:5E:10:00:01".to_string(),
+        pin: "3939".to_string(),
+        announce: None,
         identity: None,
         bluetooth: None,
+    };
+    Config {
+        phone: Phone::CarPlay(carplay),
+        common: common(data),
     }
 }
 
@@ -237,7 +246,10 @@ fn with_nobody_there_the_box_restores_what_it_keeps_and_waits_for_both_sides() {
 
     // 配置没有给出车机的地址：说明将在网络上查找车机，同样等待两侧。
     let seeking = Config {
-        car: None,
+        common: Common {
+            car: None,
+            ..common(&data)
+        },
         ..config(&data)
     };
     let third = told(&seeking).expect("可以运行");
@@ -252,7 +264,10 @@ fn with_nobody_there_the_box_restores_what_it_keeps_and_waits_for_both_sides() {
     std::fs::write(&table, rows).expect("可以写出");
     let car = awaiting_invitation();
     let probing = Config {
-        neighbours: Some(table.clone()),
+        common: Common {
+            neighbours: Some(table.clone()),
+            ..seeking.common.clone()
+        },
         ..seeking.clone()
     };
     let probed = told(&probing).expect("可以运行");
@@ -272,7 +287,10 @@ fn with_nobody_there_the_box_restores_what_it_keeps_and_waits_for_both_sides() {
     // 车机一侧的协议是 CarLife：转接盒向配置给出的地址发出数据报，车机在该端口上等待。
     let car = awaiting_datagram();
     let calling = Config {
-        car_protocol: CarProtocol::CarLife,
+        common: Common {
+            car_protocol: CarProtocol::CarLife,
+            ..common(&data)
+        },
         ..config(&data)
     };
     let called = told(&calling).expect("可以运行");
@@ -288,8 +306,11 @@ fn with_nobody_there_the_box_restores_what_it_keeps_and_waits_for_both_sides() {
     // 没有给出车机的地址：数据报发往邻居表中的各台主机。
     let car = awaiting_datagram();
     let around = Config {
-        car: None,
-        neighbours: Some(table.clone()),
+        common: Common {
+            car: None,
+            neighbours: Some(table.clone()),
+            ..calling.common.clone()
+        },
         ..calling
     };
     let called = told(&around).expect("可以运行");
@@ -303,7 +324,10 @@ fn with_nobody_there_the_box_restores_what_it_keeps_and_waits_for_both_sides() {
     assert_eq!(car.join().expect("线程正常结束"), Some(vec![1]));
     // 车机的地址与邻居表均没有给出：数据报无处可发，不运行。配置文件中的这种写法在读取时即被拒绝。
     let nowhere = Config {
-        neighbours: None,
+        common: Common {
+            neighbours: None,
+            ..around.common.clone()
+        },
         ..around
     };
     let error = told(&nowhere).expect_err("数据报无处可发");
@@ -311,7 +335,10 @@ fn with_nobody_there_the_box_restores_what_it_keeps_and_waits_for_both_sides() {
 
     // 配置给出了配置页的端口：运行期间浏览器可以打开配置页与它的样式。设备不具备配对所用的硬件。
     let paged = Config {
-        page: Some(PAGE),
+        common: Common {
+            page: Some(PAGE),
+            ..common(&data)
+        },
         ..config(&data)
     };
     let (home, sheet, logged) = (browse("/"), browse("/style.css"), browse("/journal"));
@@ -341,7 +368,10 @@ fn with_nobody_there_the_box_restores_what_it_keeps_and_waits_for_both_sides() {
 
     // 配置页的端口已被占用（此处与转接盒自身朝手机的端口相同）：只是没有配置页，转接盒正常运行并说明原因。
     let clashing = Config {
-        page: Some(7000),
+        common: Common {
+            page: Some(7000),
+            ..common(&data)
+        },
         ..config(&data)
     };
     let fifth = told(&clashing).expect("可以运行");
@@ -360,7 +390,10 @@ fn with_nobody_there_the_box_restores_what_it_keeps_and_waits_for_both_sides() {
 
     // 配置给出了浏览器接收端的端口：运行期间浏览器可以取得接收页面。没有浏览器观看，投屏不因此开始。
     let watched = Config {
-        browser: Some(VIEW),
+        common: Common {
+            browser: Some(VIEW),
+            ..common(&data)
+        },
         ..config(&data)
     };
     let receiving = browse_on(VIEW, "/");
@@ -383,7 +416,10 @@ fn with_nobody_there_the_box_restores_what_it_keeps_and_waits_for_both_sides() {
     assert_eq!(joined(nobody), None);
     // 端口已被占用：只是没有浏览器接收端，转接盒正常运行并说明原因。
     let clashing = Config {
-        browser: Some(7000),
+        common: Common {
+            browser: Some(7000),
+            ..common(&data)
+        },
         ..config(&data)
     };
     let seventh = told(&clashing).expect("可以运行");
@@ -406,32 +442,32 @@ fn with_nobody_there_the_box_restores_what_it_keeps_and_waits_for_both_sides() {
     let nowhere = adapters_linux::storage::Folder::new(&missing);
     let mut records = Keeper::new(nowhere, PHONES);
     let mut troubles = Troubles::default();
-    assert!(troubles.news(&records, &page).is_empty());
+    assert!(troubles.news(Some(&records), &page).is_empty());
     for times in 1..=2 {
         records.request(Phones::new());
-        let said = troubles.news(&records, &page);
+        let said = troubles.news(Some(&records), &page);
         let [unsaved] = said.as_slice() else {
             panic!("应当只有一行：{said:?}");
         };
         let opening = format!("已配对的手机未能保存（第 {times} 次）：");
         assert!(unsaved.starts_with(&opening), "{unsaved}");
         // 每一次故障只说明一次。
-        assert!(troubles.news(&records, &page).is_empty());
+        assert!(troubles.news(Some(&records), &page).is_empty());
     }
     // 说明之前，其后的一次保存已经成功：最新的内容已在盘上，无须说明。
     records.request(Phones::new());
     std::fs::create_dir(&missing).expect("可以建立目录");
     records.request(Phones::new());
     assert_eq!(records.failures(), 3);
-    assert!(troubles.news(&records, &page).is_empty());
+    assert!(troubles.news(Some(&records), &page).is_empty());
     // 配置页的端口未能监听同样只说明一次，此后已配对的手机未能保存时仍然说明。
     let taken = std::net::TcpListener::bind((Ipv4Addr::UNSPECIFIED, 0)).expect("可以绑定");
     let port = taken.local_addr().expect("有地址").port();
     page.request(box_types::stream::Request::Listen { port });
-    let said = troubles.news(&records, &page);
+    let said = troubles.news(Some(&records), &page);
     let opening = format!("配置页无法监听端口 {port}：");
     assert!(said.len() == 1 && said[0].starts_with(&opening), "{said:?}");
-    assert!(troubles.news(&records, &page).is_empty());
+    assert!(troubles.news(Some(&records), &page).is_empty());
     // 浏览器接收端的端口未能监听同样只说明一次；端口正常时没有说明。
     let mut viewers = reactor.streams().expect("可以创建端口").optional();
     assert!(troubles.unwatched(&viewers).is_empty());
@@ -442,7 +478,7 @@ fn with_nobody_there_the_box_restores_what_it_keeps_and_waits_for_both_sides() {
     assert!(troubles.unwatched(&viewers).is_empty());
     std::fs::remove_dir_all(&missing).expect("可以删除目录");
     records.request(Phones::new());
-    let said = troubles.news(&records, &page);
+    let said = troubles.news(Some(&records), &page);
     assert!(
         said.len() == 1 && said[0].starts_with("已配对的手机未能保存（第 4 次）："),
         "{said:?}"
@@ -450,8 +486,11 @@ fn with_nobody_there_the_box_restores_what_it_keeps_and_waits_for_both_sides() {
 
     // 配置指定了多播所经的接口：该地址不属于本机的任何接口时，多播组无法加入。
     let astray = Config {
-        car: None,
-        multicast: Some(Ipv4Addr::new(192, 0, 2, 77)),
+        common: Common {
+            car: None,
+            multicast: Some(Ipv4Addr::new(192, 0, 2, 77)),
+            ..common(&data)
+        },
         ..config(&data)
     };
     let stopped = std::panic::catch_unwind(|| told(&astray)).expect_err("应当无法运行");

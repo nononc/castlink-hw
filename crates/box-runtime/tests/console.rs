@@ -51,7 +51,7 @@ type Boxed<B> = Consoled<Supervised<Replay, Invited>, B>;
 /// 起初显示在页面上的名称与配对口令。
 const SHOWN: Shown = Shown {
     name: "样机",
-    pin: "3939",
+    pin: Some("3939"),
 };
 
 /// 组装一台带有配置页的转接盒：车机是第 1 个节点。

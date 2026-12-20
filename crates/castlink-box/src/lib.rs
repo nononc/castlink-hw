@@ -1,6 +1,7 @@
-//! 装到设备上的可执行文件：CarPlay 接入、亿连或 CarLife 接出的转接盒，经操作系统的套接字与文件运行。
+//! 装到设备上的可执行文件：CarPlay 或 Android Auto 接入、亿连或 CarLife 接出的转接盒，
+//! 经操作系统的套接字与文件运行。
 //!
-//! 现有的组合：手机经网络接入；车机一侧的协议由配置给出。亿连的车机经邀请接入，它位于配置给出的地址，
+//! 现有的组合：手机经网络接入；两侧的协议由配置给出。亿连的车机经邀请接入，它位于配置给出的地址，
 //! 配置没有给出时由转接盒在所处的网络上查找（车机自行连接转接盒的热点之后公布它的服务）；CarLife 的车机
 //! 由转接盒发出的数据报找到转接盒，数据报发往配置给出的地址，配置没有给出时发往各台邻居；何时投屏由监督器决定；
 //! 配置给出了公布所用的地址时，在网络上公布 CarPlay 的服务；配置给出了配置页的端口时，在该端口上提供配置页；
@@ -10,6 +11,10 @@
 //! 身份尚未保存过时生成并保存，此后每次运行沿用；已配对的手机有变化时当即保存。
 //!
 //! 手机要求的配件认证所需的证书与签名取自配置给出的目录（`mfi_identity`）；配置没有给出时，答复是无法认证。
+//!
+//! 手机一侧的协议是 Android Auto 时，握手所出示的证书与私钥取自配置给出的目录；转接盒在协议规定的端口上
+//! 等待手机连接，配置给出了手机的地址时改为主动连接。此时没有配件的身份与已配对的手机，也不公布服务；
+//! 手机不经口令配对，配置页上只能更改名称。
 //!
 //! 配置说明设备具备蓝牙时（蓝牙经系统的 `bluetoothd` 使用，见 `ble_bluez`），手机经蓝牙上的配件通道被邀请：
 //! 邀请中有转接盒自设的热点与转接盒在其上的地址，手机连接该热点之后接入；只接纳应邀而来的手机。
@@ -32,6 +37,7 @@ pub mod bluetooth;
 pub mod config;
 
 use std::io::{self, Write};
+use std::net::Ipv4Addr;
 use std::path::Path;
 use std::time::{Duration, SystemTime};
 
@@ -42,10 +48,12 @@ use ble_bluez::channel::Channel;
 use box_model::endpoint::SourceEnd;
 use box_ports::storage::Keeper;
 use box_ports::{Absent, Port, Unidentified};
+use box_runtime::androidauto;
 use box_runtime::browser::{self, sharing, Shared};
 use box_runtime::carlife;
 use box_runtime::carplay::{
-    self, amend, direct, epoch, invited, restore, service, Identity, Preferences, Records, PHONES,
+    self, amend, changed, direct, epoch, invited, preferred, restore, service, Identity, Records,
+    PHONES,
 };
 use box_runtime::console::{consoled, Change, Consoled, Managed, Shown};
 use box_runtime::discovery::{discoverable, Command, Discoverable, Event, Host, Service};
@@ -58,8 +66,8 @@ use box_types::{Both, Control, Either, Machine, Missing, Passthrough};
 use mfi_identity::{Attestor, Signer};
 
 use bluetooth::SystemBus;
-use config::CarProtocol;
 pub use config::Config;
+use config::{CarPlay, CarProtocol, Common, Phone};
 
 /// 命令行的用法。
 pub const USAGE: &str = "用法：castlink-box <配置文件>";
@@ -77,34 +85,32 @@ pub const UNREACHABLE_CAR: &str = "车机一侧的协议是 CarLife 时须给出
 pub const IDENTIFIED: &str = "配件身份：取自 ";
 /// 配置说明设备具备蓝牙时说明的一行的开头，其后是热点的名称与转接盒在其上的地址。
 pub const INVITING: &str = "蓝牙：手机经配件通道邀请，连接热点 ";
+/// 手机一侧的协议是 Android Auto 时说明的一行的开头，其后是证书与私钥所在的目录。
+pub const HOSTING: &str = "手机一侧的协议是 Android Auto：握手所用的证书与私钥取自 ";
+/// 转接盒等待手机连接时说明的一行的开头，其后是端口。
+pub const AWAITING_PHONE: &str = "在该端口上等待手机连接：";
+/// 转接盒主动连接手机时说明的一行的开头，其后是手机的地址与端口。
+pub const DIALLING_PHONE: &str = "主动连接手机：";
 /// 配件通道在字节流边界上的端口号。蓝牙上没有端口：该编号只用于在状态机与端口之间指明该路字节流。
 pub const CHANNEL: u16 = 1;
 
-/// 组装所依据的各项设定：使用者在配置页上更改过的名称与配对口令优先于配置给出的取值，其余各项取自配置。
-pub fn chosen(config: &Config, preferences: Preferences) -> Config {
-    Config {
-        name: preferences.name.unwrap_or_else(|| config.name.clone()),
-        pin: preferences.pin.unwrap_or_else(|| config.pin.clone()),
-        ..config.clone()
-    }
-}
-
-/// 对手机扮演车机时的设定：各项取自配置，另有读回的配件身份、本次运行的随机数种子，
+/// 对手机扮演 CarPlay 的车机时的设定：各项取自配置，另有读回的配件身份、本次运行的随机数种子，
 /// 以及运行环境在单调时刻的起点读到的日历时刻。
 pub fn settings(
-    config: &Config,
+    common: &Common,
+    carplay: &CarPlay,
     identity: Identity,
     seed: [u8; 32],
     started: SystemTime,
 ) -> carplay::Settings {
     carplay::Settings {
-        name: config.name.clone(),
-        device_id: config.device_id.clone(),
+        name: common.name.clone(),
+        device_id: carplay.device_id.clone(),
         identity,
-        pin: config.pin.clone(),
+        pin: carplay.pin.clone(),
         seed,
-        width_mm: config.width_mm,
-        right_hand_drive: config.right_hand_drive,
+        width_mm: common.width_mm,
+        right_hand_drive: common.right_hand_drive,
         epoch: epoch(started),
     }
 }
@@ -127,21 +133,28 @@ type Calling = (Tcp, (Udp, Arp));
 /// 受监督、带有配置页并在网络上公布服务的转接盒：内容源是 `S`，朝车机的一侧是 `K`，提供配对的一层是 `B`。
 type Boxed<S, K, B> = Discoverable<Consoled<Supervised<S, Shared<K>>, B>>;
 
-/// 朝手机的各个端口：其中有配对记录的存放处。
+/// 朝手机的各个端口：其中可以有配对记录的存放处。
 trait TowardPhone {
-    /// 配对记录的存放处。
-    fn records(&self) -> &Keeper<Records, Folder>;
+    /// 配对记录的存放处。手机一侧的协议没有配对记录时没有。
+    fn records(&self) -> Option<&Keeper<Records, Folder>>;
 }
 
 impl<I> TowardPhone for Network<I> {
-    fn records(&self) -> &Keeper<Records, Folder> {
-        &self.1 .0
+    fn records(&self) -> Option<&Keeper<Records, Folder>> {
+        Some(&self.1 .0)
     }
 }
 
 impl TowardPhone for Wireless {
-    fn records(&self) -> &Keeper<Records, Folder> {
+    fn records(&self) -> Option<&Keeper<Records, Folder>> {
         self.0.records()
+    }
+}
+
+/// 手机一侧的协议是 Android Auto 时朝手机的只有字节流。
+impl TowardPhone for Tcp {
+    fn records(&self) -> Option<&Keeper<Records, Folder>> {
+        None
     }
 }
 
@@ -173,13 +186,15 @@ impl Troubles {
     ///
     /// 两者均不使转接盒停止运行：前者只是无法保留到下一次上电，后者只是没有配置页。
     /// 没有新的故障时不占用堆：每一轮驱动之间均调用一次。
-    pub fn news(&mut self, records: &Keeper<Records, Folder>, page: &Tcp) -> Vec<String> {
+    ///
+    /// `records` 是配对记录的存放处；手机一侧的协议没有配对记录时没有。
+    pub fn news(&mut self, records: Option<&Keeper<Records, Folder>>, page: &Tcp) -> Vec<String> {
         let mut news = Vec::new();
-        let times = records.failures();
+        let times = records.map_or(0, Keeper::failures);
         if times > self.unsaved {
             self.unsaved = times;
             // 其后的一次保存已经成功时，最新的内容已在盘上，无须说明。
-            if let Some(error) = records.failure() {
+            if let Some(error) = records.and_then(Keeper::failure) {
                 news.push(format!("已配对的手机未能保存（第 {times} 次）：{error}"));
             }
         }
@@ -261,7 +276,7 @@ pub fn serve(
             return Ok(());
         };
         carried = lines(Seen::Asked(&change));
-        if let Err(error) = amend(&mut Folder::new(&config.data), &change) {
+        if let Err(error) = amend(&mut Folder::new(&config.common.data), &change) {
             let unsaved = format!("更改未能保存：{error}");
             report(Seen::Told(std::slice::from_ref(&unsaved)));
             carried.push(unsaved);
@@ -278,13 +293,15 @@ fn attestor(directory: &Path) -> io::Result<Attestor> {
     Ok(Attestor::new(signer))
 }
 
-/// 一次组装中与设备所具备的硬件无关的部分。
+/// 一次组装中与手机一侧的协议、与设备所具备的硬件均无关的部分。
 struct Assembly<'a> {
-    /// 各项设定，其中使用者更改过的名称与配对口令已经采用。
-    config: &'a Config,
+    /// 与手机一侧的协议无关的各项设定，其中使用者更改过的名称已经采用。
+    common: &'a Common,
+    /// 配对口令，其中使用者更改过的已经采用。手机不经口令配对时没有。
+    pin: Option<&'a str>,
     reactor: Reactor,
-    /// 手机据以找到转接盒的服务。
-    offered: Service,
+    /// 在网络上公布的服务，手机据以找到转接盒：转接盒在手机所处网络上的地址，以及该服务。不公布时没有。
+    publish: Option<(Ipv4Addr, Service)>,
     limit: Option<Duration>,
     /// 此前已经交给 `report` 的各行，连同组装期间说明的各行：记入运行日志。
     preface: Vec<String>,
@@ -311,21 +328,21 @@ impl Assembly<'_> {
         Boxed<S, carlife::Wireless, B>: Watched<Up = Both<Managed, Control<Command, Event>>>,
         Ports<P, Calling, G>: Port<<Boxed<S, carlife::Wireless, B> as Machine>::Down>,
     {
-        let config = self.config;
+        let config = self.common;
         if let Some(address) = config.multicast {
             self.reactor.multicast_via(address);
         }
-        let publish = config.announce.map(|address| {
+        let publish = self.publish.take();
+        let publish = publish.map(|(address, service)| {
             let told = format!(
                 "在网络上公布：{}，地址 {address}，端口 {}",
-                self.offered.kind, self.offered.port
+                service.kind, service.port
             );
             self.say(&[told]);
             let host = Host {
                 name: config.host.clone(),
                 address,
             };
-            let service = self.offered.clone();
             Command::Publish { host, service }
         });
         // 配置没有给出配置页的端口时不提供配置页。
@@ -334,7 +351,7 @@ impl Assembly<'_> {
         }
         let shown = Shown {
             name: &config.name,
-            pin: &config.pin,
+            pin: self.pin,
         };
         // 配置页是选配的功能：它的端口无法监听时只是没有配置页，投屏不受影响。
         let console = (self.reactor.streams()?.optional(), equipment.pairing);
@@ -439,32 +456,83 @@ fn assemble(
     config: &Config,
     limit: Option<Duration>,
     preface: Vec<String>,
-    mut report: impl FnMut(Seen),
+    report: &mut dyn FnMut(Seen),
 ) -> io::Result<Option<Change>> {
     let reactor = Reactor::new()?;
-    let mut folder = Folder::new(&config.data);
+    let mut folder = Folder::new(&config.common.data);
+    let carplay = match &config.phone {
+        Phone::CarPlay(carplay) => carplay,
+        Phone::AndroidAuto(android) => {
+            // 没有配件的身份与已配对的手机：须保留的只有使用者更改过的设定，其中只有名称有用。
+            let preferences = preferred(&mut folder);
+            let told = changed(&preferences);
+            let common = &config.common.chosen(&preferences.unwrap_or_default());
+            let identity = androidauto::identity(&android.identity)?;
+            let settings = androidauto::Settings {
+                seed: entropy()?,
+                identity,
+                suites: Vec::new(),
+                name: common.name.clone(),
+                unit: androidauto::unit(&common.name),
+                width_mm: common.width_mm,
+                right_hand_drive: common.right_hand_drive,
+                parked: android.parked,
+                dial: android.phone,
+            };
+            let mut assembly = Assembly {
+                common,
+                pin: None,
+                publish: None,
+                reactor,
+                limit,
+                preface,
+                report,
+            };
+            assembly.say(&Vec::from_iter(told));
+            let reaching = match android.phone {
+                Some(phone) => format!("{DIALLING_PHONE}{phone}"),
+                None => format!("{AWAITING_PHONE}{}", androidauto::PORT),
+            };
+            let hosting = format!("{HOSTING}{}", android.identity.display());
+            assembly.say(&[hosting, reaching]);
+            let toward_phone = assembly.reactor.streams()?;
+            return assembly.run(Equipment {
+                source: androidauto::Source::new(settings),
+                toward_phone,
+                bonding: Missing::<Bonding>::new(),
+                pairing: Absent,
+            });
+        }
+    };
     let restored = restore(&mut folder, || Ok((entropy()?, entropy()?)))?;
     let restored_lines = restored.lines();
-    let config = &chosen(config, restored.chosen());
+    // 使用者更改过的名称与配对口令优先于配置给出的取值。
+    let preferences = restored.chosen();
+    let common = &config.common.chosen(&preferences);
+    let carplay = &carplay.chosen(&preferences);
     let phones = restored.known();
-    let settings = settings(config, restored.identity, entropy()?, reactor.started());
+    let started = reactor.started();
+    let settings = settings(common, carplay, restored.identity, entropy()?, started);
     let mut assembly = Assembly {
-        config,
-        offered: service(&settings),
+        common,
+        pin: Some(&carplay.pin),
+        publish: carplay
+            .announce
+            .map(|address| (address, service(&settings))),
         reactor,
         limit,
         preface,
-        report: &mut report,
+        report,
     };
     assembly.say(&restored_lines);
 
     let records: Keeper<Records, Folder> = Keeper::new(folder, PHONES);
     let network = (assembly.reactor.streams()?, assembly.reactor.datagrams());
-    let Some(bluetooth) = &config.bluetooth else {
+    let Some(bluetooth) = &carplay.bluetooth else {
         // 设备不具备蓝牙：手机经网络自行接入，提供配对的一层缺席。
         let source = direct(settings, phones);
         let (bonding, pairing) = (Missing::<Bonding>::new(), Absent);
-        return match &config.identity {
+        return match &carplay.identity {
             Some(directory) => {
                 let identity = attestor(directory)?;
                 assembly.say(&[format!("{IDENTIFIED}{}", directory.display())]);
@@ -484,7 +552,7 @@ fn assemble(
         };
     };
     // 设备具备蓝牙：手机经配件通道邀请，配件通道与朝手机的一侧各用一份配件身份。
-    let directory = config
+    let directory = carplay
         .identity
         .as_deref()
         .ok_or(io::Error::other("设备具备蓝牙时须给出配件身份所在的目录"))?;
@@ -504,7 +572,7 @@ fn assemble(
         |reactor: &Reactor| Ok::<_, io::Error>(SystemBus::new(reactor.outlet()?, &bluetooth.bus));
     let channel = Channel::new(bus(&assembly.reactor)?, true);
     // 使用者在手机上按转接盒的名称找到它：适配器在蓝牙上显示的名称取同一个名称。
-    let pairing = Agent::new(bus(&assembly.reactor)?).named(&config.name);
+    let pairing = Agent::new(bus(&assembly.reactor)?).named(&common.name);
     assembly.run(Equipment {
         source,
         toward_phone: ((network, (records, for_phone)), (channel, for_channel)),

@@ -125,10 +125,13 @@ pub fn render(view: &View, now: Instant) -> String {
         status.push_str(&format!("<p>{}</p>", escape(line)));
     }
     let pairing = pairing(view, &name, now);
+    let settings = match view.pin {
+        Some(_) => "更改名称与配对口令，或忘记已配对的手机",
+        None => "更改名称",
+    };
     format!(
         "{head}<section><h2>状态</h2>{status}</section>\n{pairing}\n\
-         <section><h2>设定</h2><p><a href=\"{SETTINGS}\">更改名称与配对口令，\
-         或忘记已配对的手机</a></p></section>\n\
+         <section><h2>设定</h2><p><a href=\"{SETTINGS}\">{settings}</a></p></section>\n\
          <section><h2>运行日志</h2><p><a href=\"{JOURNAL}\">查看运行期间得知的事</a></p>\
          </section>\n{foot}"
     )
@@ -152,11 +155,10 @@ pub fn journal(name: &str, lines: &VecDeque<(Instant, String)>) -> String {
     )
 }
 
-/// 把 `view` 写成设定页：更改名称、更改配对口令与忘记已配对的手机三栏。
+/// 把 `view` 写成设定页：更改名称、更改配对口令与忘记已配对的手机三栏；手机不经口令配对时只有名称一栏。
 /// 上一次填写的内容不可用时，`flaw` 指出是哪一项，页面相应地说明原因。
 pub fn settings(view: &View, flaw: Option<Flaw>) -> String {
     let name = escape(&view.name);
-    let pin = escape(&view.pin);
     let head = head(&name, false);
     let (least, most) = (PIN_DIGITS.start(), PIN_DIGITS.end());
     let flaw = match flaw {
@@ -169,21 +171,27 @@ pub fn settings(view: &View, flaw: Option<Flaw>) -> String {
             format!("<p class=\"flaw\">口令不可用：须为 {least} 至 {most} 位数字。</p>\n")
         }
     };
+    let paired = match &view.pin {
+        Some(pin) => format!(
+            "<section><h2>配对口令</h2><p>手机首次连接转接盒时须输入的口令。\
+             当前的口令：<strong>{pin}</strong></p>\
+             <form method=\"post\" action=\"{PIN}\"><input name=\"pin\" inputmode=\"numeric\" \
+             pattern=\"[0-9]{{{least},{most}}}\" maxlength=\"{most}\" \
+             placeholder=\"{least} 至 {most} 位数字\" required autocomplete=\"off\">\
+             <button>更改口令</button></form></section>\n\
+             <section><h2>已配对的手机</h2><p>忘记之后，每部手机须重新输入口令方可连接。</p>\
+             <form method=\"post\" action=\"{FORGET}\"><button class=\"grave\">\
+             忘记全部已配对的手机</button></form></section>\n",
+            pin = escape(pin)
+        ),
+        None => String::new(),
+    };
     format!(
         "{head}<p><a href=\"{HOME}\">返回</a></p>\n{flaw}\
          <section><h2>名称</h2><p>手机上显示的名称，也是本页的标题。</p>\
          <form method=\"post\" action=\"{NAME}\"><input name=\"name\" value=\"{name}\" \
          maxlength=\"{MOST_NAME_BYTES}\" required autocomplete=\"off\">\
-         <button>更改名称</button></form></section>\n\
-         <section><h2>配对口令</h2><p>手机首次连接转接盒时须输入的口令。\
-         当前的口令：<strong>{pin}</strong></p>\
-         <form method=\"post\" action=\"{PIN}\"><input name=\"pin\" inputmode=\"numeric\" \
-         pattern=\"[0-9]{{{least},{most}}}\" maxlength=\"{most}\" \
-         placeholder=\"{least} 至 {most} 位数字\" required autocomplete=\"off\">\
-         <button>更改口令</button></form></section>\n\
-         <section><h2>已配对的手机</h2><p>忘记之后，每部手机须重新输入口令方可连接。</p>\
-         <form method=\"post\" action=\"{FORGET}\"><button class=\"grave\">\
-         忘记全部已配对的手机</button></form></section>\n\
+         <button>更改名称</button></form></section>\n{paired}\
          <footer>更改之后转接盒重新启动，正在进行的投屏随之中断。</footer>\n</body>\n</html>\n"
     )
 }

@@ -8,6 +8,7 @@
 //!   刷新页面因此不会重复提交。操作是否生效体现在上层随后给出的内容中。
 //! - 打开设定页（[`SETTINGS`]）：其中是更改名称与配对口令的表单。填写的内容提交到 [`NAME`] 与 [`PIN`]：
 //!   可用时（[`name`]、[`pin`]）上报并回到首页；不可用时应答「请求有误」，正文是指出原因的设定页，不上报。
+//!   手机不经口令配对时（[`View::pin`] 没有给出），设定页上只有名称一栏，[`PIN`] 与 [`FORGET`] 应答「未找到」。
 //! - 打开运行日志页（[`JOURNAL`]）：其中是上层给出的各行中最近的 [`MOST_JOURNAL`] 行，连同各自给出的时刻。
 //!   设备没有屏幕与串口时，运行期间得知的事由此查看。
 //! - 其余路径应答「未找到」；路径存在而方法不符时应答「方法不允许」。
@@ -102,8 +103,9 @@ pub struct View {
     pub pairing: Pairing,
     /// 最近一次完成配对的对端的名称。
     pub bonded: Option<String>,
-    /// 配对口令：手机首次连接转接盒时须输入。
-    pub pin: String,
+    /// 配对口令：手机首次连接转接盒时须输入。手机不经口令配对时没有：页面上随之没有配对口令与已配对的
+    /// 手机两栏。
+    pub pin: Option<String>,
     /// 使用者提出的一项更改正在办理：转接盒即将重新启动，其间各项操作均不可用。
     pub applying: bool,
 }
@@ -269,6 +271,8 @@ impl Page {
                 let read = |given: &str| name(given).map(Change::Name);
                 self.fill(request, "name", read, Flaw::Name)
             }
+            // 手机不经口令配对时没有这两项操作。
+            (_, PIN | FORGET) if self.view.pin.is_none() => Response::bare(Status::NotFound),
             (Method::Post, PIN) => {
                 let read = |given: &str| pin(given).map(Change::Pin);
                 self.fill(request, "pin", read, Flaw::Pin)

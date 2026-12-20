@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use box_model::video::Size;
 use box_runtime::replay::Clip;
-use castlink_box::config::CarProtocol;
+use castlink_box::config::{AndroidAuto, CarProtocol};
 
 /// 命令行的用法。
 pub const USAGE: &str = "用法：
@@ -17,10 +17,16 @@ pub const USAGE: &str = "用法：
                      [--announce <本机的地址>] [--browser <端口>|off]
   castlink-box-lab convert --protocol carlife --car <地址> --data <目录> --seconds <秒数> [--pin <口令>] \
                      [--announce <本机的地址>] [--browser <端口>|off]
+  castlink-box-lab convert --phone androidauto --identity <目录> [--dial <地址>:<端口>] [--parked yes|no] \
+                     [--protocol carlife] --car <地址> --data <目录> --seconds <秒数> [--package <包名>] \
+                     [--browser <端口>|off]
   castlink-box-lab phone   --box <地址> --clip <文件> --size <宽>x<高> --fps <帧率> --seconds <秒数> \
                      [--pin <口令>] [--sound media|call]
+  castlink-box-lab phone   --protocol androidauto --box <地址> --clip <文件> --size <宽>x<高> --fps <帧率> \
+                     --seconds <秒数>
   castlink-box-lab car     --box <地址> --seconds <秒数> [--announce <本机的地址>]
-  castlink-box-lab car     --protocol carlife --seconds <秒数>";
+  castlink-box-lab car     --protocol carlife --seconds <秒数>
+  castlink-box-lab identity --out <目录>";
 /// 未指定时邀请中报告的应用包名。
 pub const PACKAGE: &str = "org.castlink.box";
 /// 未指定时的配对口令。
@@ -40,20 +46,30 @@ pub struct Play {
     pub duration: Duration,
 }
 
-/// CarPlay 接入、亿连或 CarLife 接出：等待手机接入，使车机接入，把手机的内容转给车机。
+/// 手机一侧的协议，连同只为它所用的各项参数。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Toward {
+    CarPlay {
+        /// 配对口令。
+        pin: String,
+        /// 给出时，在网络上公布服务，手机据此找到转接盒；取值是转接盒在手机所处网络上的地址。
+        announce: Option<Ipv4Addr>,
+    },
+    AndroidAuto(AndroidAuto),
+}
+
+/// CarPlay 或 Android Auto 接入、亿连或 CarLife 接出：等待手机接入，使车机接入，把手机的内容转给车机。
 pub struct Convert {
+    /// 手机一侧的协议及其参数。
+    pub phone: Toward,
     /// 车机一侧的协议。
     pub protocol: CarProtocol,
     /// 车机的地址。
     pub car: IpAddr,
     /// 亿连的邀请中报告的应用包名。
     pub package: String,
-    /// 保存配件的身份与已配对的手机的目录，须已存在。
+    /// 保存配件的身份、已配对的手机与使用者更改过的设定的目录，须已存在。
     pub data: PathBuf,
-    /// 配对口令。
-    pub pin: String,
-    /// 给出时，在网络上公布服务，手机据此找到转接盒；取值是转接盒在手机所处网络上的地址。
-    pub announce: Option<Ipv4Addr>,
     /// 浏览器接收端监听的端口；`--browser off` 时不提供。
     pub browser: Option<u16>,
     /// 运行的时长。
@@ -70,6 +86,16 @@ pub struct Phone {
     pub pin: String,
     /// 声音是一次通话：以通话的用途送出对方的声音，并使用车机的麦克风。否则以媒体的用途送出一段音调。
     pub call: bool,
+    /// 运行的时长。
+    pub duration: Duration,
+}
+
+/// 虚拟的 Android 手机：以 Android Auto 接入转接盒，放映一段码流与一段音调。
+pub struct AndroidPhone {
+    /// 转接盒的地址。
+    pub boxed: IpAddr,
+    /// 放映的码流。
+    pub clip: Clip,
     /// 运行的时长。
     pub duration: Duration,
 }
@@ -91,13 +117,21 @@ pub struct CarLifeCar {
     pub duration: Duration,
 }
 
+/// 现生成一份自签的身份，写入一个目录：供转接盒以 Android Auto 接入虚拟手机时出示。
+pub struct Forge {
+    /// 写入的目录，须已存在。
+    pub out: PathBuf,
+}
+
 /// 一次运行的用途及其参数。
 pub enum Role {
     Play(Play),
     Convert(Convert),
     Phone(Phone),
+    AndroidPhone(AndroidPhone),
     Car(Car),
     CarLifeCar(CarLifeCar),
+    Forge(Forge),
 }
 
 /// 命令行中成对出现的 `--名称 值`。各项被读取之后从中移除，最后剩余的即为该用途不接受的参数。
@@ -161,6 +195,42 @@ impl Given {
         }
     }
 
+    /// `--phone` 给出的手机一侧的协议及其参数：没有该项或取值为 `carplay` 时是 CarPlay。
+    ///
+    /// CarPlay：`--pin` 给出配对口令，`--announce` 给出地址时在网络上公布服务。Android Auto：握手所出示的证书与
+    /// 私钥所在的目录由 `--identity` 给出；`--dial` 给出手机的地址与端口时由转接盒主动连接；`--parked yes` 时
+    /// 向手机报告车辆停驻。各项只在所属的协议之下接受。
+    fn toward(&mut self) -> Result<Toward, String> {
+        match self.optional("phone").as_deref() {
+            None | Some("carplay") => {
+                return Ok(Toward::CarPlay {
+                    pin: self.optional("pin").unwrap_or(PIN.to_string()),
+                    announce: self.announce()?,
+                });
+            }
+            Some("androidauto") => {}
+            Some(_) => return Err("手机一侧的协议应当是 carplay 或 androidauto".to_string()),
+        }
+        let phone = match self.optional("dial") {
+            Some(phone) => Some(
+                phone
+                    .parse()
+                    .map_err(|_| "手机的地址应当形如 192.0.2.7:5277")?,
+            ),
+            None => None,
+        };
+        let parked = match self.optional("parked").as_deref() {
+            None | Some("no") => false,
+            Some("yes") => true,
+            Some(_) => return Err("--parked 应当是 yes 或 no".to_string()),
+        };
+        Ok(Toward::AndroidAuto(AndroidAuto {
+            identity: self.needed("identity")?.into(),
+            phone,
+            parked,
+        }))
+    }
+
     /// `--sound` 给出的声音是否是一次通话：没有该项或取值为 `media` 时不是，取值为 `call` 时是。
     fn call(&mut self) -> Result<bool, String> {
         match self.optional("sound").as_deref() {
@@ -215,6 +285,7 @@ fn play(given: &mut Given) -> Result<Role, String> {
 }
 
 fn convert(given: &mut Given) -> Result<Role, String> {
+    let phone = given.toward()?;
     let protocol = given.protocol()?;
     // 应用包名只用于亿连的邀请：车机一侧是其他协议时不接受该项。
     let package = match protocol {
@@ -222,18 +293,29 @@ fn convert(given: &mut Given) -> Result<Role, String> {
         CarProtocol::CarLife => None,
     };
     Ok(Role::Convert(Convert {
+        phone,
         protocol,
         car: given.address("car", "车机")?,
         package: package.unwrap_or(PACKAGE.to_string()),
         data: given.needed("data")?.into(),
-        pin: given.optional("pin").unwrap_or(PIN.to_string()),
-        announce: given.announce()?,
         browser: given.browser()?,
         duration: given.duration()?,
     }))
 }
 
 fn phone(given: &mut Given) -> Result<Role, String> {
+    // Android Auto 的虚拟手机没有配对口令，声音只以媒体的用途送出：不接受这两项。
+    match given.optional("protocol").as_deref() {
+        None | Some("carplay") => {}
+        Some("androidauto") => {
+            return Ok(Role::AndroidPhone(AndroidPhone {
+                clip: given.clip()?,
+                boxed: given.address("box", "转接盒")?,
+                duration: given.duration()?,
+            }));
+        }
+        Some(_) => return Err("手机的协议应当是 carplay 或 androidauto".to_string()),
+    }
     Ok(Role::Phone(Phone {
         clip: given.clip()?,
         boxed: given.address("box", "转接盒")?,
@@ -256,6 +338,12 @@ fn car(given: &mut Given) -> Result<Role, String> {
     }))
 }
 
+fn forge(given: &mut Given) -> Result<Role, String> {
+    Ok(Role::Forge(Forge {
+        out: given.needed("out")?.into(),
+    }))
+}
+
 /// 由命令行的各个词（不含程序名）得出一次运行的用途及其参数，其间读取码流文件。无法得出时返回原因。
 pub fn role(mut words: impl Iterator<Item = String>) -> Result<Role, String> {
     let purpose = words.next().ok_or("缺少用途")?;
@@ -264,6 +352,7 @@ pub fn role(mut words: impl Iterator<Item = String>) -> Result<Role, String> {
         "convert" => convert,
         "phone" => phone,
         "car" => car,
+        "identity" => forge,
         other => return Err(format!("无法识别的用途 {other}")),
     };
     let mut given = Given::read(words)?;

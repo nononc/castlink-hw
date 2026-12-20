@@ -5,14 +5,18 @@
 //! | 名称 | 含义 | 未给出时 |
 //! | --- | --- | --- |
 //! | `name` | 在手机上显示的名称；使用者在配置页上更改之后以更改的为准 | 必须给出 |
-//! | `device-id` | 设备标识：六个字节的十六进制，以冒号分隔 | 必须给出 |
-//! | `pin` | 配对口令；使用者在配置页上更改之后以更改的为准 | 必须给出 |
-//! | `data` | 保存配件的身份与已配对的手机的目录，须已存在 | 必须给出 |
+//! | `phone-protocol` | 手机一侧的协议：`carplay` 或 `androidauto` | `carplay` |
+//! | `device-id` | 设备标识：六个字节的十六进制，以冒号分隔 | CarPlay：必须给出 |
+//! | `pin` | 配对口令；使用者在配置页上更改之后以更改的为准 | CarPlay：必须给出 |
+//! | `data` | 保存配件的身份、已配对的手机与使用者更改过的设定的目录，须已存在 | 必须给出 |
+//! | `androidauto-identity` | Android Auto 握手时出示的证书与私钥所在的目录，其中是证书 `certificate.pem` 与私钥 `key.pem` | Android Auto：必须给出 |
+//! | `androidauto-phone` | 手机的地址与端口，形如 `192.0.2.7:5277`：给出时由转接盒主动连接手机，用于调试 | 在端口 5288 上等待手机连接 |
+//! | `androidauto-parked` | 是否向手机报告车辆停驻、没有任何限制：`yes` 或 `no`。转接盒无从得知车辆是否在行驶 | `no`：报告行驶期间的各项限制 |
 //! | `car-protocol` | 车机一侧的协议：`easyconn` 或 `carlife` | `easyconn` |
 //! | `car` | 车机的地址 | 亿连：在所处的网络上查找车机；CarLife：在邻居中寻找车机 |
 //! | `neighbours` | 邻居表所在的文件，格式同 Linux 的 `/proc/net/arp`。亿连：查找车机时另行试探其中各台主机的邀请端口；CarLife：没有给出 `car` 时向其中各台主机发出数据报，车机由此找到转接盒 | 亿连：不试探；CarLife：须给出 `car` |
 //! | `package` | 亿连邀请车机时报告的应用包名 | [`PACKAGE`] |
-//! | `screen-width-mm` | 屏幕的物理宽度，单位为毫米 | 按默认的宽度报告 |
+//! | `screen-width-mm` | 屏幕的物理宽度，单位为毫米：手机据以决定界面上各项的大小 | 按默认的宽度报告 |
 //! | `right-hand-drive` | 方向盘是否位于右侧：`yes` 或 `no` | `no` |
 //! | `host` | 转接盒在网络上的主机名 | [`HOST`] |
 //! | `announce` | 转接盒在手机所处网络上的地址；给出时在该网络上公布服务。设备具备蓝牙时，邀请中告知手机的即该地址 | 不公布 |
@@ -28,11 +32,14 @@
 //!
 //! `bus` 与热点的三项只在 `bluetooth` 为 `yes` 时使用，否则不得给出。`package` 只在车机一侧的协议是亿连时使用，
 //! 否则不得给出；协议是 CarLife 时须给出 `car` 与 `neighbours` 之一。
+//!
+//! `device-id`、`pin`、`announce`、`identity` 与 `bluetooth` 只在手机一侧的协议是 CarPlay 时使用，
+//! 以 `androidauto-` 开头的三项只在协议是 Android Auto 时使用，否则均不得给出。
 
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 
-use box_runtime::carplay::hardware;
+use box_runtime::carplay::{hardware, Preferences};
 use box_runtime::hotspot::Hotspot;
 
 /// 未给出时邀请车机所报告的应用包名。
@@ -51,6 +58,39 @@ pub struct Bluetooth {
     pub hotspot: Hotspot,
 }
 
+/// 手机一侧的协议，连同只为该协议所用的各项设定。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Phone {
+    CarPlay(CarPlay),
+    AndroidAuto(AndroidAuto),
+}
+
+/// 手机一侧的协议是 CarPlay 时的各项设定。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CarPlay {
+    /// 设备标识，格式同以冒号分隔的 MAC 地址。
+    pub device_id: String,
+    /// 配对口令。
+    pub pin: String,
+    /// 给出时，在网络上公布服务；取值是转接盒在手机所处网络上的地址。
+    pub announce: Option<Ipv4Addr>,
+    /// 配件身份所在的目录。没有给出时没有配件身份。
+    pub identity: Option<PathBuf>,
+    /// 设备具备蓝牙时的各项设定。没有给出时手机经网络自行接入，配置页上无法配对。
+    pub bluetooth: Option<Bluetooth>,
+}
+
+/// 手机一侧的协议是 Android Auto 时的各项设定。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AndroidAuto {
+    /// 握手时出示的证书与私钥所在的目录。
+    pub identity: PathBuf,
+    /// 手机的地址与端口：给出时由转接盒主动连接手机；没有给出时等待手机连接。
+    pub phone: Option<SocketAddr>,
+    /// 向手机报告车辆停驻、没有任何限制。
+    pub parked: bool,
+}
+
 /// 车机一侧的协议。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum CarProtocol {
@@ -63,13 +103,18 @@ pub enum CarProtocol {
 /// 转接盒运行所需的各项设定。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Config {
+    /// 手机一侧的协议，连同只为该协议所用的各项设定。
+    pub phone: Phone,
+    /// 与手机一侧的协议无关的各项设定。
+    pub common: Common,
+}
+
+/// 与手机一侧的协议无关的各项设定。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Common {
     /// 在手机上显示的名称。
     pub name: String,
-    /// 设备标识，格式同以冒号分隔的 MAC 地址。
-    pub device_id: String,
-    /// 配对口令。
-    pub pin: String,
-    /// 保存配件的身份与已配对的手机的目录，须已存在。
+    /// 保存配件的身份、已配对的手机与使用者更改过的设定的目录，须已存在。
     pub data: PathBuf,
     /// 车机一侧的协议。
     pub car_protocol: CarProtocol,
@@ -80,32 +125,52 @@ pub struct Config {
     pub neighbours: Option<PathBuf>,
     /// 亿连邀请车机时报告的应用包名。
     pub package: String,
-    /// 屏幕的物理宽度，单位为毫米；为零时按默认的宽度报告。
+    /// 屏幕的物理宽度，单位为毫米；为零时按默认的宽度报告。手机据以决定界面上各项的大小。
     pub width_mm: u16,
     /// 方向盘位于右侧。
     pub right_hand_drive: bool,
     /// 转接盒在网络上的主机名。
     pub host: String,
-    /// 给出时，在网络上公布服务；取值是转接盒在手机所处网络上的地址。
-    pub announce: Option<Ipv4Addr>,
     /// 给出时，公布服务与查找车机所用的多播经该本机地址所在的接口收发；没有给出时由操作系统按路由选取接口。
     pub multicast: Option<Ipv4Addr>,
     /// 给出时，在该端口上提供配置页。
     pub page: Option<u16>,
     /// 给出时，在该端口上提供浏览器接收端。
     pub browser: Option<u16>,
-    /// 配件身份所在的目录。没有给出时没有配件身份。
-    pub identity: Option<PathBuf>,
-    /// 设备具备蓝牙时的各项设定。没有给出时手机经网络自行接入，配置页上无法配对。
-    pub bluetooth: Option<Bluetooth>,
+}
+
+impl Common {
+    /// 使用者在配置页上更改过的名称优先于配置给出的取值。
+    pub fn chosen(&self, preferences: &Preferences) -> Common {
+        let name = preferences.name.clone();
+        Common {
+            name: name.unwrap_or_else(|| self.name.clone()),
+            ..self.clone()
+        }
+    }
+}
+
+impl CarPlay {
+    /// 使用者在配置页上更改过的配对口令优先于配置给出的取值。
+    pub fn chosen(&self, preferences: &Preferences) -> CarPlay {
+        let pin = preferences.pin.clone();
+        CarPlay {
+            pin: pin.unwrap_or_else(|| self.pin.clone()),
+            ..self.clone()
+        }
+    }
 }
 
 /// 各项的名称，按说明中的次序。
-const NAMES: [&str; 21] = [
+const NAMES: [&str; 25] = [
     "name",
+    "phone-protocol",
     "device-id",
     "pin",
     "data",
+    "androidauto-identity",
+    "androidauto-phone",
+    "androidauto-parked",
     "car-protocol",
     "car",
     "neighbours",
@@ -127,6 +192,14 @@ const NAMES: [&str; 21] = [
 
 /// 只在设备具备蓝牙时使用的各项。
 const WITH_BLUETOOTH: [&str; 4] = ["bus", "hotspot-name", "hotspot-password", "hotspot-channel"];
+/// 只在手机一侧的协议是 CarPlay 时使用的各项。
+const WITH_CARPLAY: [&str; 5] = ["device-id", "pin", "announce", "identity", "bluetooth"];
+/// 只在手机一侧的协议是 Android Auto 时使用的各项。
+const WITH_ANDROID_AUTO: [&str; 3] = [
+    "androidauto-identity",
+    "androidauto-phone",
+    "androidauto-parked",
+];
 
 /// 文件中给出的各项取值，次序同 [`NAMES`]。
 struct Given([Option<String>; NAMES.len()]);
@@ -168,16 +241,72 @@ impl Given {
         }
         Ok(value)
     }
+
+    /// `names` 中的各项均不得给出：给出了其中一项时返回原因，`only` 说明它们在何时使用。
+    fn unused(&self, names: &[&str], only: &str) -> Result<(), String> {
+        let given = |name: &str| {
+            let index = NAMES.iter().position(|known| *known == name);
+            index.is_some_and(|index| self.0.get(index).is_some_and(Option::is_some))
+        };
+        match names.iter().find(|name| given(name)) {
+            Some(name) => Err(format!("{name} 只在 {only} 时使用")),
+            None => Ok(()),
+        }
+    }
+}
+
+impl AndroidAuto {
+    /// 手机一侧的协议是 Android Auto 时的各项。
+    fn parse(given: &mut Given) -> Result<AndroidAuto, String> {
+        let identity = given.needed("androidauto-identity")?;
+        let phone = match given.take("androidauto-phone") {
+            Some(phone) => Some(
+                phone
+                    .parse()
+                    .map_err(|_| "androidauto-phone 应当是地址与端口，例如 192.0.2.7:5277")?,
+            ),
+            None => None,
+        };
+        let parked = match given.take("androidauto-parked").as_deref() {
+            None | Some("no") => false,
+            Some("yes") => true,
+            Some(_) => return Err("androidauto-parked 应当是 yes 或 no".to_string()),
+        };
+        Ok(AndroidAuto {
+            identity: identity.into(),
+            phone,
+            parked,
+        })
+    }
 }
 
 impl Config {
     /// 由配置文件的内容得出各项设定。无法得出时返回原因。
     pub fn parse(text: &str) -> Result<Config, String> {
         let mut given = Given::read(text)?;
-        let device_id = given.needed("device-id")?;
-        if hardware(&device_id).is_none() {
-            return Err("device-id 应当是以冒号分隔的六个字节，例如 02:00:5E:10:00:01".to_string());
-        }
+        // 只为一种协议所用的各项在另一种协议之下不得给出；CarPlay 的其余各项随后读出。
+        let mut phone = match given.take("phone-protocol").as_deref() {
+            None | Some("carplay") => {
+                given.unused(&WITH_ANDROID_AUTO, "phone-protocol 为 androidauto")?;
+                let (device_id, pin) = (given.needed("device-id")?, given.needed("pin")?);
+                if hardware(&device_id).is_none() {
+                    let example = "device-id 应当是以冒号分隔的六个字节，例如 02:00:5E:10:00:01";
+                    return Err(example.to_string());
+                }
+                Phone::CarPlay(CarPlay {
+                    device_id,
+                    pin,
+                    announce: None,
+                    identity: None,
+                    bluetooth: None,
+                })
+            }
+            Some("androidauto") => {
+                given.unused(&WITH_CARPLAY, "phone-protocol 为 carplay")?;
+                Phone::AndroidAuto(AndroidAuto::parse(&mut given)?)
+            }
+            Some(_) => return Err("phone-protocol 应当是 carplay 或 androidauto".to_string()),
+        };
         let car_protocol = match given.take("car-protocol").as_deref() {
             None | Some("easyconn") => CarProtocol::EasyConn,
             Some("carlife") => CarProtocol::CarLife,
@@ -256,10 +385,13 @@ impl Config {
                 None => None,
             },
         };
-        Ok(Config {
+        if let Phone::CarPlay(carplay) = &mut phone {
+            carplay.announce = announce;
+            carplay.identity = identity;
+            carplay.bluetooth = bluetooth;
+        }
+        let common = Common {
             name: given.needed("name")?,
-            device_id,
-            pin: given.needed("pin")?,
             data: given.needed("data")?.into(),
             car_protocol,
             car,
@@ -268,13 +400,11 @@ impl Config {
             width_mm,
             right_hand_drive,
             host: given.take("host").unwrap_or(HOST.to_string()),
-            announce,
             multicast,
             page,
             browser,
-            identity,
-            bluetooth,
-        })
+        };
+        Ok(Config { phone, common })
     }
 }
 

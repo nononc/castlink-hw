@@ -21,7 +21,7 @@ use std::time::Duration;
 
 use box_runtime::hotspot::Hotspot;
 use box_runtime::journal::{lines, Seen};
-use castlink_box::config::{Bluetooth, CarProtocol, HOST, PACKAGE};
+use castlink_box::config::{Bluetooth, CarPlay, CarProtocol, Common, Phone, HOST, PACKAGE};
 use castlink_box::{serve, Config, IDENTIFIED, INVITING};
 use support::{bus, target, Bus, GUID};
 use zbus::message::Message;
@@ -43,11 +43,19 @@ const X963: &str = "04af72d91108872406667afd15b6915d032ca9c01753c205800fc007e06f
                     208ce889065677e10a43763016c1ff6de98ce1508e9e8cdc188b7367c814289c\
                     112233445566778899aabbccddeeff0123456789abcdeffedcba98765432100f";
 
-fn config(data: &Path) -> Config {
-    Config {
-        name: "前排的屏".to_string(),
+fn carplay() -> CarPlay {
+    CarPlay {
         device_id: "02:00:5E:10:00:01".to_string(),
         pin: "3939".to_string(),
+        announce: None,
+        identity: None,
+        bluetooth: None,
+    }
+}
+
+fn config(data: &Path) -> Config {
+    let common = Common {
+        name: "前排的屏".to_string(),
         data: data.to_path_buf(),
         car_protocol: CarProtocol::EasyConn,
         // 该地址上没有车机：邀请无法送达。
@@ -57,12 +65,13 @@ fn config(data: &Path) -> Config {
         width_mm: 0,
         right_hand_drive: false,
         host: HOST.to_string(),
-        announce: None,
         multicast: None,
         page: None,
         browser: None,
-        identity: None,
-        bluetooth: None,
+    };
+    Config {
+        phone: Phone::CarPlay(carplay()),
+        common,
     }
 }
 
@@ -284,7 +293,10 @@ fn the_identity_is_read_from_its_directory_and_bluetooth_is_used_through_bluetoo
     let _ = std::fs::remove_dir_all(&identity);
     std::fs::create_dir(&identity).expect("可以建立目录");
     let identified = Config {
-        identity: Some(identity.clone()),
+        phone: Phone::CarPlay(CarPlay {
+            identity: Some(identity.clone()),
+            ..carplay()
+        }),
         ..config(&data)
     };
     let error = told_for(&identified, Duration::from_millis(300)).expect_err("应当无法运行");
@@ -312,17 +324,28 @@ fn the_identity_is_read_from_its_directory_and_bluetooth_is_used_through_bluetoo
     let address = Ipv4Addr::new(192, 168, 50, 1);
     let hotspot = Hotspot::new("CastLink 前排", "box-secret-1", 36, address).expect("热点可用");
     let socket = scratch.join("bluetooth-bus");
-    let wireless = Config {
+    let bluetooth = Some(Bluetooth {
+        bus: socket.clone(),
+        hotspot,
+    });
+    let paged = Common {
         page: Some(PAGE),
-        bluetooth: Some(Bluetooth {
-            bus: socket.clone(),
-            hotspot,
+        ..config(&data).common
+    };
+    let wireless = Config {
+        phone: Phone::CarPlay(CarPlay {
+            identity: Some(identity.clone()),
+            bluetooth: bluetooth.clone(),
+            ..carplay()
         }),
-        ..identified.clone()
+        common: paged.clone(),
     };
     let unidentified = Config {
-        identity: None,
-        ..wireless.clone()
+        phone: Phone::CarPlay(CarPlay {
+            bluetooth,
+            ..carplay()
+        }),
+        common: paged,
     };
     let error = told_for(&unidentified, Duration::from_millis(300)).expect_err("应当无法运行");
     assert_eq!(error.to_string(), "设备具备蓝牙时须给出配件身份所在的目录");

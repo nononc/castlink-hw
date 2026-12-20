@@ -1,4 +1,5 @@
-//! 一部虚拟 iPhone，经真实的套接字接入转接盒并放映。
+//! 一部虚拟手机，经真实的套接字接入转接盒并放映：虚拟 iPhone 以 CarPlay 接入，虚拟的 Android 手机以
+//! Android Auto 接入。
 
 use std::io;
 use std::time::Duration;
@@ -10,10 +11,13 @@ use box_runtime::carplay::epoch;
 use box_runtime::driver::Driver;
 use box_runtime::presenter::{Presenter, Soundtrack};
 use box_types::Stack;
+use proto_androidauto::phone as android;
+use proto_androidauto::secure::forged::Forged;
+use proto_androidauto::source::PORT;
 use proto_carplay::pairing::Identity;
 use proto_carplay::phone::{Interpreter, Manner, Phone as Virtual};
 
-use crate::options::Phone;
+use crate::options::{AndroidPhone, Phone};
 
 /// 一段 1 千赫的三角波：48 千赫、双声道、16 位、低字节在前，共 20 毫秒。其中恰有整数个周期，
 /// 循环播放时首尾相接。波形只用整数运算得出，在各种目标平台上逐字节相同。
@@ -82,6 +86,39 @@ pub fn phone(options: Phone, mut report: impl FnMut(&PhoneEvent)) -> io::Result<
     let machine = Stack::new(calling, presenter);
     let ports = (reactor.streams()?, reactor.datagrams());
     let mut driver = Driver::new(machine, ports, reactor);
+    let end = driver.now() + options.duration;
+    while driver.now() < end {
+        driver.turn_until(end);
+        for event in driver.take_events() {
+            report(&event);
+        }
+    }
+    Ok(())
+}
+
+/// 虚拟的 Android 手机握手时出示的自签证书中的名称。
+const ORGANIZATION: &str = "castlink-box-lab phone";
+/// 现生成的私钥的位数。
+pub(crate) const KEY_BITS: usize = 2048;
+
+/// 以 Android Auto 接入转接盒并放映，持续 `options.duration`；虚拟手机观察到的每一件事交给 `report`。
+/// 声音是以媒体的用途送出的一段音调。
+///
+/// 手机握手时出示的身份每次运行重新生成。反应器或端口无法创建、身份无法生成时返回错误。
+pub fn android_phone(options: AndroidPhone, mut report: impl FnMut(&PhoneEvent)) -> io::Result<()> {
+    let reactor = Reactor::new()?;
+    let forged = Forged::new(entropy()?, KEY_BITS, ORGANIZATION);
+    let identity = forged.and_then(|forged| forged.identity().ok());
+    let settings = android::Settings {
+        seed: entropy()?,
+        identity: identity.ok_or(io::Error::other("虚拟手机的身份无法生成"))?,
+        suites: Vec::new(),
+        name: "CastLink 联调的虚拟手机".to_string(),
+        to: (options.boxed, PORT).into(),
+    };
+    let presenter = Presenter::new(options.clip, Some(tone()));
+    let machine = Stack::new(android::Phone::new(settings), presenter);
+    let mut driver = Driver::new(machine, reactor.streams()?, reactor);
     let end = driver.now() + options.duration;
     while driver.now() < end {
         driver.turn_until(end);

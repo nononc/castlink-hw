@@ -65,15 +65,15 @@ pub struct Steward<C, E> {
 }
 
 impl<C, E> Steward<C, E> {
-    /// `name` 是转接盒的名称，`pin` 是配对口令；`describe` 把转接盒的一项事件写成状态的各行，
-    /// 该事件与状态无关时给出 `None`。
-    pub fn new(name: &str, pin: &str, describe: fn(&E) -> Option<Vec<String>>) -> Self {
+    /// `name` 是转接盒的名称，`pin` 是配对口令，手机不经口令配对时没有；`describe` 把转接盒的一项事件
+    /// 写成状态的各行，该事件与状态无关时给出 `None`。
+    pub fn new(name: &str, pin: Option<&str>, describe: fn(&E) -> Option<Vec<String>>) -> Self {
         let view = View {
             name: String::from(name),
             status: Vec::new(),
             pairing: Pairing::Unavailable,
             bonded: None,
-            pin: String::from(pin),
+            pin: pin.map(String::from),
             applying: false,
         };
         Steward {

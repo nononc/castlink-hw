@@ -4,9 +4,12 @@ use std::net::{IpAddr, Ipv4Addr};
 use std::path::PathBuf;
 use std::time::{Duration, UNIX_EPOCH};
 
+use box_runtime::carplay::Preferences;
 use box_runtime::carplay::{epoch, Identity};
 use box_runtime::hotspot::Hotspot;
-use castlink_box::config::{Bluetooth, CarProtocol, BUS, HOST, PACKAGE};
+use castlink_box::config::{
+    AndroidAuto, Bluetooth, CarPlay, CarProtocol, Common, Phone, BUS, HOST, PACKAGE,
+};
 use castlink_box::{settings, Config};
 
 /// 必须给出的各项，以及车机的地址。
@@ -27,6 +30,22 @@ fn with(more: &str) -> Result<Config, String> {
     Config::parse(&format!("{NEEDED}{more}"))
 }
 
+/// 配置中只为 CarPlay 所用的各项：手机一侧的协议须是 CarPlay。
+fn carplay(config: Config) -> CarPlay {
+    match config.phone {
+        Phone::CarPlay(carplay) => carplay,
+        Phone::AndroidAuto(_) => panic!("手机一侧的协议应当是 CarPlay"),
+    }
+}
+
+/// 配置中只为 Android Auto 所用的各项；手机一侧的协议是 CarPlay 时没有。
+fn android_auto(config: Config) -> Option<AndroidAuto> {
+    match config.phone {
+        Phone::AndroidAuto(android) => Some(android),
+        Phone::CarPlay(_) => None,
+    }
+}
+
 /// 必须给出的各项，其中名为 `name` 的一行除外。
 fn without(name: &str) -> String {
     let kept = NEEDED.lines().filter(|line| !line.starts_with(name));
@@ -40,23 +59,27 @@ fn the_items_that_must_be_given_are_enough_and_the_rest_have_defaults() {
     assert_eq!(
         config,
         Config {
-            name: "前排的屏".to_string(),
-            device_id: "02:00:5E:10:00:01".to_string(),
-            pin: "3939".to_string(),
-            data: PathBuf::from("/var/lib/castlink"),
-            car_protocol: CarProtocol::EasyConn,
-            car: Some(IpAddr::V4(Ipv4Addr::new(192, 168, 43, 1))),
-            neighbours: None,
-            package: PACKAGE.to_string(),
-            width_mm: 0,
-            right_hand_drive: false,
-            host: HOST.to_string(),
-            announce: None,
-            multicast: None,
-            page: None,
-            browser: None,
-            identity: None,
-            bluetooth: None,
+            phone: Phone::CarPlay(CarPlay {
+                device_id: "02:00:5E:10:00:01".to_string(),
+                pin: "3939".to_string(),
+                announce: None,
+                identity: None,
+                bluetooth: None,
+            }),
+            common: Common {
+                name: "前排的屏".to_string(),
+                data: PathBuf::from("/var/lib/castlink"),
+                car_protocol: CarProtocol::EasyConn,
+                car: Some(IpAddr::V4(Ipv4Addr::new(192, 168, 43, 1))),
+                neighbours: None,
+                package: PACKAGE.to_string(),
+                width_mm: 0,
+                right_hand_drive: false,
+                host: HOST.to_string(),
+                multicast: None,
+                page: None,
+                browser: None,
+            },
         }
     );
     assert_eq!((PACKAGE, HOST), ("org.castlink.box", "castlink"));
@@ -89,29 +112,33 @@ fn every_item_can_be_given_in_any_order_among_comments_and_blank_lines() {
     assert_eq!(
         config,
         Config {
-            // 取值中的等号与空格保留，两端的空白不计。
-            name: "Rear Screen = 2".to_string(),
-            device_id: "02:00:5e:10:00:02".to_string(),
-            pin: "48 26".to_string(),
-            data: PathBuf::from("kept here"),
-            car_protocol: CarProtocol::EasyConn,
-            car: Some("2001:db8::7".parse().expect("是地址")),
-            neighbours: Some(PathBuf::from("/proc/net/arp")),
-            package: "org.example.box".to_string(),
-            width_mm: 310,
-            right_hand_drive: true,
-            host: "box".to_string(),
-            announce: Some(Ipv4Addr::new(192, 168, 50, 1)),
-            multicast: Some(Ipv4Addr::new(192, 168, 50, 1)),
-            page: Some(80),
-            browser: Some(8080),
-            identity: Some(PathBuf::from("/etc/castlink/identity")),
-            bluetooth: None,
+            phone: Phone::CarPlay(CarPlay {
+                device_id: "02:00:5e:10:00:02".to_string(),
+                pin: "48 26".to_string(),
+                announce: Some(Ipv4Addr::new(192, 168, 50, 1)),
+                identity: Some(PathBuf::from("/etc/castlink/identity")),
+                bluetooth: None,
+            }),
+            common: Common {
+                // 取值中的等号与空格保留，两端的空白不计。
+                name: "Rear Screen = 2".to_string(),
+                data: PathBuf::from("kept here"),
+                car_protocol: CarProtocol::EasyConn,
+                car: Some("2001:db8::7".parse().expect("是地址")),
+                neighbours: Some(PathBuf::from("/proc/net/arp")),
+                package: "org.example.box".to_string(),
+                width_mm: 310,
+                right_hand_drive: true,
+                host: "box".to_string(),
+                multicast: Some(Ipv4Addr::new(192, 168, 50, 1)),
+                page: Some(80),
+                browser: Some(8080),
+            },
         }
     );
     let explicit = with("right-hand-drive = no\nbluetooth = no").expect("可以采用");
-    assert!(!explicit.right_hand_drive);
-    assert_eq!(explicit.bluetooth, None);
+    assert!(!explicit.common.right_hand_drive);
+    assert_eq!(carplay(explicit).bluetooth, None);
 }
 
 #[test]
@@ -127,12 +154,12 @@ fn an_item_that_must_be_given_and_is_missing_or_empty_is_named() {
 fn without_the_address_of_the_car_the_car_is_to_be_sought_on_the_network() {
     let sought = Config::parse(&without("car")).expect("可以采用");
 
-    assert_eq!(sought.car, None);
+    assert_eq!(sought.common.car, None);
     // 给出而没有取值时不视为没有给出。
     let emptied = format!("{}car =\n", without("car"));
     assert_eq!(reason(&emptied), "car 应当是一个 IP 地址");
     // 邻居表同样如此。
-    assert_eq!(sought.neighbours, None);
+    assert_eq!(sought.common.neighbours, None);
     let emptied = format!("{NEEDED}neighbours =\n");
     assert_eq!(reason(&emptied), "neighbours 应当是一个文件的路径");
     // 配件身份所在的目录同样如此。
@@ -158,7 +185,7 @@ fn wireless_without(name: &str) -> String {
 
 #[test]
 fn a_device_with_bluetooth_is_given_its_identity_its_address_and_its_hotspot() {
-    let config = with(WIRELESS).expect("可以采用");
+    let config = carplay(with(WIRELESS).expect("可以采用"));
 
     let address = Ipv4Addr::new(192, 168, 50, 1);
     let hotspot = Hotspot::new("CastLink 前排", "box-secret-1", 36, address).expect("热点可用");
@@ -178,7 +205,7 @@ fn a_device_with_bluetooth_is_given_its_identity_its_address_and_its_hotspot() {
 
     // 系统总线的套接字可以另行给出。
     let elsewhere = with(&format!("{WIRELESS}bus = /tmp/bus\n")).expect("可以采用");
-    let bus = elsewhere.bluetooth.map(|bluetooth| bluetooth.bus);
+    let bus = carplay(elsewhere).bluetooth.map(|bluetooth| bluetooth.bus);
     assert_eq!(bus, Some(PathBuf::from("/tmp/bus")));
 }
 
@@ -298,17 +325,20 @@ fn a_value_of_the_wrong_form_is_refused_with_what_it_should_be() {
         ),
     ];
     assert_eq!(
-        with("page = 65535").map(|config| config.page),
+        with("page = 65535").map(|config| config.common.page),
         Ok(Some(65535))
     );
-    assert_eq!(with("page = 1").map(|config| config.page), Ok(Some(1)));
     assert_eq!(
-        with("browser = 65535").map(|config| config.browser),
+        with("page = 1").map(|config| config.common.page),
+        Ok(Some(1))
+    );
+    assert_eq!(
+        with("browser = 65535").map(|config| config.common.browser),
         Ok(Some(65535))
     );
     // 两项均没有给出时不视为同一个端口；给出不同的端口时各自采用。
     assert_eq!(
-        with("page = 80\nbrowser = 81").map(|config| (config.page, config.browser)),
+        with("page = 80\nbrowser = 81").map(|config| (config.common.page, config.common.browser)),
         Ok((Some(80), Some(81)))
     );
     for (line, said) in optional {
@@ -318,7 +348,7 @@ fn a_value_of_the_wrong_form_is_refused_with_what_it_should_be() {
 
 #[test]
 fn the_protocol_toward_the_car_is_one_of_two_and_each_takes_its_own_items() {
-    let protocol = |more: &str| with(more).map(|config| config.car_protocol);
+    let protocol = |more: &str| with(more).map(|config| config.common.car_protocol);
 
     // 没有给出时是亿连；两种协议各有名称，其他取值不被采用。
     assert_eq!(protocol(""), Ok(CarProtocol::EasyConn));
@@ -347,7 +377,8 @@ fn the_protocol_toward_the_car_is_one_of_two_and_each_takes_its_own_items() {
     // CarLife 的车机由转接盒发出的数据报找到转接盒：须得知车机的地址，或有邻居表。
     let carlife = |more: &str| {
         let text = format!("{}car-protocol = carlife\n{more}", without("car"));
-        Config::parse(&text).map(|config| (config.car.is_some(), config.neighbours.is_some()))
+        let config = Config::parse(&text).map(|config| config.common);
+        config.map(|common| (common.car.is_some(), common.neighbours.is_some()))
     };
     assert_eq!(
         carlife(""),
@@ -363,6 +394,95 @@ fn the_protocol_toward_the_car_is_one_of_two_and_each_takes_its_own_items() {
     assert!(Config::parse(&without("car")).is_ok());
 }
 
+/// 手机一侧的协议是 Android Auto 时必须给出的各项，以及车机的地址。
+const ANDROID: &str = "\
+name = 前排的屏
+phone-protocol = androidauto
+androidauto-identity = /etc/castlink/androidauto
+data = /var/lib/castlink
+car = 192.168.43.1
+";
+
+#[test]
+fn the_protocol_toward_the_phone_is_one_of_two_and_each_takes_its_own_items() {
+    // 没有给出时是 CarPlay；两种协议各有名称，其他取值不被采用。
+    let android = |more: &str| with(more).map(android_auto);
+    assert_eq!(android(""), Ok(None));
+    assert_eq!(android("phone-protocol = carplay"), Ok(None));
+    for unknown in ["phone-protocol = AndroidAuto", "phone-protocol ="] {
+        let expected = "phone-protocol 应当是 carplay 或 androidauto".to_string();
+        assert_eq!(android(unknown), Err(expected), "{unknown}");
+    }
+
+    // Android Auto：握手所出示的证书与私钥所在的目录必须给出；默认等待手机连接，报告行驶期间的各项限制。
+    let config = Config::parse(ANDROID).expect("可以采用");
+    let expected = AndroidAuto {
+        identity: PathBuf::from("/etc/castlink/androidauto"),
+        phone: None,
+        parked: false,
+    };
+    assert_eq!(config.phone, Phone::AndroidAuto(expected));
+    assert_eq!(config.common.name, "前排的屏");
+    let with = |more: &str| {
+        let config = Config::parse(&format!("{ANDROID}{more}"));
+        config.map(|config| android_auto(config).expect("是 Android Auto"))
+    };
+    let given = with("androidauto-phone = 127.0.0.1:5277\nandroidauto-parked = yes");
+    let given = given.expect("可以采用");
+    let phone = "127.0.0.1:5277".parse().expect("是地址与端口");
+    assert_eq!((given.phone, given.parked), (Some(phone), true));
+    assert_eq!(
+        with("androidauto-parked = no").map(|given| given.parked),
+        Ok(false)
+    );
+    assert_eq!(
+        with("androidauto-phone = 127.0.0.1"),
+        Err("androidauto-phone 应当是地址与端口，例如 192.0.2.7:5277".to_string())
+    );
+    assert_eq!(
+        with("androidauto-parked = maybe"),
+        Err("androidauto-parked 应当是 yes 或 no".to_string())
+    );
+    let unidentified = ANDROID.replace("androidauto-identity = /etc/castlink/androidauto\n", "");
+    assert_eq!(reason(&unidentified), "缺少 androidauto-identity");
+    let emptied = format!("{unidentified}androidauto-identity =\n");
+    assert_eq!(reason(&emptied), "androidauto-identity 不能为空");
+
+    // 只为 CarPlay 所用的各项此时不得给出。
+    let carplay = [
+        "device-id = 02:00:5E:10:00:01",
+        "pin = 3939",
+        "announce = 192.168.43.9",
+        "identity = /etc/castlink/mfi",
+        "bluetooth = no",
+    ];
+    for line in carplay {
+        let name = line.split(' ').next().expect("有名称");
+        let expected = format!("{name} 只在 phone-protocol 为 carplay 时使用");
+        assert_eq!(with(line), Err(expected));
+    }
+    // 只为 Android Auto 所用的各项在协议是 CarPlay 时不得给出。
+    let android_auto = [
+        "androidauto-identity = /etc/castlink/androidauto",
+        "androidauto-phone = 127.0.0.1:5277",
+        "androidauto-parked = yes",
+    ];
+    for line in android_auto {
+        let name = line.split(' ').next().expect("有名称");
+        let expected = format!("{name} 只在 phone-protocol 为 androidauto 时使用");
+        assert_eq!(android(line), Err(expected));
+    }
+    // 其余各项两种协议通用。
+    let common = "car-protocol = carlife\nright-hand-drive = yes\npage = 80\nbrowser = 8080\n\
+                  screen-width-mm = 310\n";
+    let config = Config::parse(&format!("{ANDROID}{common}")).expect("可以采用");
+    let common = config.common;
+    assert_eq!(common.car_protocol, CarProtocol::CarLife);
+    assert!(common.right_hand_drive);
+    assert_eq!((common.page, common.browser), (Some(80), Some(8080)));
+    assert_eq!(common.width_mm, 310);
+}
+
 #[test]
 fn what_the_phone_is_told_about_the_accessory_comes_from_the_configuration() {
     let text = format!("{NEEDED}screen-width-mm = 310\nright-hand-drive = yes\n");
@@ -371,7 +491,13 @@ fn what_the_phone_is_told_about_the_accessory_comes_from_the_configuration() {
     let public = identity.public();
     let started = UNIX_EPOCH + Duration::from_secs(1_800_000_000);
 
-    let told = settings(&config, identity, [5; 32], started);
+    let told = settings(
+        &config.common,
+        &carplay(config.clone()),
+        identity,
+        [5; 32],
+        started,
+    );
 
     assert_eq!(told.name, "前排的屏");
     assert_eq!(told.device_id, "02:00:5E:10:00:01");
@@ -380,4 +506,29 @@ fn what_the_phone_is_told_about_the_accessory_comes_from_the_configuration() {
     assert_eq!(told.identity.public(), public);
     assert_eq!(told.seed, [5; 32]);
     assert_eq!(told.epoch, epoch(started));
+}
+
+#[test]
+fn what_the_user_changed_on_the_page_takes_the_place_of_what_the_file_gives() {
+    let config = Config::parse(NEEDED).expect("可以采用");
+    let (common, phone) = (config.common.clone(), carplay(config));
+    // 没有更改过时即是配置给出的取值。
+    let untouched = Preferences::default();
+    assert_eq!(common.chosen(&untouched), common);
+    assert_eq!(phone.chosen(&untouched), phone);
+    // 更改过的名称与配对口令各自采用，其余各项不变。
+    let changed = Preferences {
+        name: Some("后排的屏".to_string()),
+        pin: Some("4826".to_string()),
+    };
+    let renamed = Common {
+        name: "后排的屏".to_string(),
+        ..common.clone()
+    };
+    assert_eq!(common.chosen(&changed), renamed);
+    let repinned = CarPlay {
+        pin: "4826".to_string(),
+        ..phone.clone()
+    };
+    assert_eq!(phone.chosen(&changed), repinned);
 }

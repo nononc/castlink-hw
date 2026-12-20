@@ -41,8 +41,8 @@ pub type Managed = Both<Control<Command, Event>, Environment>;
 pub struct Shown<'a> {
     /// 转接盒的名称。
     pub name: &'a str,
-    /// 配对口令。
-    pub pin: &'a str,
+    /// 配对口令。手机不经口令配对时没有。
+    pub pin: Option<&'a str>,
 }
 
 /// 监督器上报的事件中的状态，写成页面上的各行：所处的阶段；有过结束时，最近一次结束的原因。
@@ -58,7 +58,7 @@ fn status(event: &Event) -> Option<Vec<String>> {
     }
 }
 
-/// 为受监督的转接盒 `machine` 加上配置页。`shown` 是页面上显示的名称与配对口令；`port` 是配置页监听的端口，
+/// 为受监督的转接盒 `machine` 加上配置页。`shown` 是页面上显示的名称与配对口令（手机不经口令配对时没有）；`port` 是配置页监听的端口，
 /// 没有给出时不提供配置页；`bonding` 是提供配对的一层，设备不具备相应的硬件时给出 `box_types::Missing`。
 pub fn consoled<M, B>(machine: M, shown: Shown, port: Option<u16>, bonding: B) -> Consoled<M, B>
 where
