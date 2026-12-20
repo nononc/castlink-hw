@@ -24,9 +24,10 @@ use box_runtime::replay::Clip;
 use box_runtime::session::{Command, Event, Origin, Side};
 use box_runtime::supervisor::{self, supervise, Phase, Policy, Supervised};
 use box_sim::{Cable, Full, Node, Roster, Shelf, Signer, Sim, Step};
-use box_types::datagram::Datagrams;
-use box_types::stream::Streams;
-use box_types::{Beside, Machine, Passthrough, Stack};
+use box_types::datagram::{self, Datagrams};
+use box_types::stream::{self, Streams};
+use box_types::{Beside, Either, Instant, Machine, Output, Passthrough, Stack, Strict};
+use bytes::Bytes;
 use link_usbmux::host::Host;
 use proto_carlife::beacon;
 use proto_carlife::head_unit::{Awaiting, HeadUnit, Manner};
@@ -1028,4 +1029,33 @@ fn the_medium_toward_the_car_follows_how_it_is_reached_whatever_the_settings_say
         ..slow
     };
     assert_eq!(carlife::wired(cabled.clone()).sink().settings(), &cabled);
+}
+
+#[test]
+fn the_six_ports_are_listened_on_before_the_car_is_first_called() {
+    // 车机收到数据报之后随即连接六个端口；其中一条连接无法建立时它报告连接失败，须由使用者重试。
+    let car: IpAddr = Ipv4Addr::new(192, 0, 2, 7).into();
+    let mut facing = Strict::new(carlife::wireless(Some(car), carlife()));
+
+    let outputs: Vec<_> = std::iter::from_fn(|| facing.poll_output(Instant::ORIGIN)).collect();
+
+    let listen = |port| Output::Below(Either::Left(stream::Request::Listen { port }));
+    let call = |request| Output::Below(Either::Right(Either::Left(request)));
+    let expected = [
+        listen(7240),
+        listen(8240),
+        listen(9240),
+        listen(9241),
+        listen(9242),
+        listen(9340),
+        call(datagram::Request::Bind {
+            port: beacon::LOCAL,
+        }),
+        call(datagram::Request::Send {
+            port: beacon::LOCAL,
+            to: SocketAddr::new(car, beacon::PORT),
+            payload: Bytes::from_static(&beacon::PAYLOAD),
+        }),
+    ];
+    assert_eq!(outputs, expected);
 }
