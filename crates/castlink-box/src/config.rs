@@ -8,9 +8,10 @@
 //! | `device-id` | 设备标识：六个字节的十六进制，以冒号分隔 | 必须给出 |
 //! | `pin` | 配对口令；使用者在配置页上更改之后以更改的为准 | 必须给出 |
 //! | `data` | 保存配件的身份与已配对的手机的目录，须已存在 | 必须给出 |
-//! | `car` | 车机的地址 | 在所处的网络上查找车机 |
-//! | `neighbours` | 邻居表所在的文件，格式同 Linux 的 `/proc/net/arp`；查找车机时另行试探其中各台主机的邀请端口 | 不试探 |
-//! | `package` | 邀请车机时报告的应用包名 | [`PACKAGE`] |
+//! | `car-protocol` | 车机一侧的协议：`easyconn` 或 `carlife` | `easyconn` |
+//! | `car` | 车机的地址 | 亿连：在所处的网络上查找车机；CarLife：在邻居中寻找车机 |
+//! | `neighbours` | 邻居表所在的文件，格式同 Linux 的 `/proc/net/arp`。亿连：查找车机时另行试探其中各台主机的邀请端口；CarLife：没有给出 `car` 时向其中各台主机发出数据报，车机由此找到转接盒 | 亿连：不试探；CarLife：须给出 `car` |
+//! | `package` | 亿连邀请车机时报告的应用包名 | [`PACKAGE`] |
 //! | `screen-width-mm` | 屏幕的物理宽度，单位为毫米 | 按默认的宽度报告 |
 //! | `right-hand-drive` | 方向盘是否位于右侧：`yes` 或 `no` | `no` |
 //! | `host` | 转接盒在网络上的主机名 | [`HOST`] |
@@ -25,7 +26,8 @@
 //! | `hotspot-password` | 该热点的密码 | `bluetooth` 为 `yes` 时必须给出 |
 //! | `hotspot-channel` | 该热点所在的信道 | `bluetooth` 为 `yes` 时必须给出 |
 //!
-//! `bus` 与热点的三项只在 `bluetooth` 为 `yes` 时使用，否则不得给出。
+//! `bus` 与热点的三项只在 `bluetooth` 为 `yes` 时使用，否则不得给出。`package` 只在车机一侧的协议是亿连时使用，
+//! 否则不得给出；协议是 CarLife 时须给出 `car` 与 `neighbours` 之一。
 
 use std::net::{IpAddr, Ipv4Addr};
 use std::path::PathBuf;
@@ -49,6 +51,15 @@ pub struct Bluetooth {
     pub hotspot: Hotspot,
 }
 
+/// 车机一侧的协议。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CarProtocol {
+    /// 亿连。
+    #[default]
+    EasyConn,
+    CarLife,
+}
+
 /// 转接盒运行所需的各项设定。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Config {
@@ -60,11 +71,14 @@ pub struct Config {
     pub pin: String,
     /// 保存配件的身份与已配对的手机的目录，须已存在。
     pub data: PathBuf,
-    /// 车机的地址。没有给出时在所处的网络上查找车机。
+    /// 车机一侧的协议。
+    pub car_protocol: CarProtocol,
+    /// 车机的地址。没有给出时，亿连在所处的网络上查找车机，CarLife 在邻居中寻找车机。
     pub car: Option<IpAddr>,
-    /// 邻居表所在的文件。给出时，查找车机期间另行试探其中各台主机的邀请端口。
+    /// 邻居表所在的文件。亿连：给出时，查找车机期间另行试探其中各台主机的邀请端口；
+    /// CarLife：没有给出车机的地址时向其中各台主机发出数据报。
     pub neighbours: Option<PathBuf>,
-    /// 邀请车机时报告的应用包名。
+    /// 亿连邀请车机时报告的应用包名。
     pub package: String,
     /// 屏幕的物理宽度，单位为毫米；为零时按默认的宽度报告。
     pub width_mm: u16,
@@ -87,11 +101,12 @@ pub struct Config {
 }
 
 /// 各项的名称，按说明中的次序。
-const NAMES: [&str; 20] = [
+const NAMES: [&str; 21] = [
     "name",
     "device-id",
     "pin",
     "data",
+    "car-protocol",
     "car",
     "neighbours",
     "package",
@@ -163,6 +178,11 @@ impl Config {
         if hardware(&device_id).is_none() {
             return Err("device-id 应当是以冒号分隔的六个字节，例如 02:00:5E:10:00:01".to_string());
         }
+        let car_protocol = match given.take("car-protocol").as_deref() {
+            None | Some("easyconn") => CarProtocol::EasyConn,
+            Some("carlife") => CarProtocol::CarLife,
+            Some(_) => return Err("car-protocol 应当是 easyconn 或 carlife".to_string()),
+        };
         let car = match given.take("car") {
             Some(car) => Some(car.parse().map_err(|_| "car 应当是一个 IP 地址")?),
             None => None,
@@ -173,6 +193,15 @@ impl Config {
             }
             table => table.map(PathBuf::from),
         };
+        let package = given.take("package");
+        if car_protocol == CarProtocol::CarLife {
+            if package.is_some() {
+                return Err("package 只在 car-protocol 为 easyconn 时使用".to_string());
+            }
+            if car.is_none() && neighbours.is_none() {
+                return Err("car-protocol 为 carlife 时须给出 car 或 neighbours".to_string());
+            }
+        }
         let identity = match given.take("identity") {
             Some(directory) if directory.is_empty() => {
                 return Err("identity 应当是一个目录的路径".to_string());
@@ -232,9 +261,10 @@ impl Config {
             device_id,
             pin: given.needed("pin")?,
             data: given.needed("data")?.into(),
+            car_protocol,
             car,
             neighbours,
-            package: given.take("package").unwrap_or(PACKAGE.to_string()),
+            package: package.unwrap_or(PACKAGE.to_string()),
             width_mm,
             right_hand_drive,
             host: given.take("host").unwrap_or(HOST.to_string()),

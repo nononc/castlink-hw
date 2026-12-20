@@ -13,8 +13,12 @@ use box_conformance::model::status::EndReason;
 use box_conformance::model::video::Size;
 use box_conformance::suite::{self, Joined};
 use box_conformance::tone::{is_tone, tone};
+use box_runtime::browser::{self, Shared};
 use box_runtime::carlife;
-use box_runtime::carplay_carlife::{converter, wired, wireless, Converter, Wired};
+use box_runtime::carplay::{direct, Direct};
+use box_runtime::carplay_carlife::{converter, wired, wireless, wireless_shared, Converter, Wired};
+use box_runtime::facing::Facing;
+use box_runtime::journal::NoticedOf;
 use box_runtime::presenter::{Presenter, Soundtrack};
 use box_runtime::replay::Clip;
 use box_runtime::session::{Command, Event, Origin, Side};
@@ -810,6 +814,105 @@ fn a_car_found_by_the_box_comes_again_by_itself_after_every_projection() {
     );
 }
 
+/// 浏览器接收端的端口。
+const PAGE: u16 = 8080;
+
+/// 受监督的、车机经 Wi‑Fi 接入、另设浏览器接收端的转接盒：装到设备上的可执行文件所用的组装。
+type Watched = Supervised<Direct, Shared<carlife::Wireless>>;
+
+#[test]
+fn with_a_browser_receiver_beside_it_the_car_is_found_and_served_and_told_of_all_the_same() {
+    let mut sim = Sim::new(79);
+    let (box_at, car_at) = (Sim::nth_address(0), Sim::nth_address(2));
+    // 朝车机的各个端口之后是浏览器接收端的字节流。
+    let toward_car = Beside::new(
+        Passthrough::<Streams>::new(),
+        Beside::new(Passthrough::<Datagrams>::new(), Roster::new([])),
+    );
+    let ports = Beside::new(
+        Beside::new(Passthrough::<Full>::new(), shelved()),
+        Beside::new(toward_car, Passthrough::<Streams>::new()),
+    );
+    let watched = browser::Settings::on(Some(PAGE), "前排的屏");
+    let source = direct(carplay(), paired());
+    let converting = wireless_shared(source, carlife(), Some(car_at), watched);
+    let supervised: Watched = supervise(converting, Policy::default());
+    let boxed = sim.add_node("box", Stack::new(ports, supervised));
+    let clip = Clip::new(SIZE, 25, &stream(&[SPS, PPS, KEY, SECOND, THIRD])).expect("码流可用");
+    sim.add_node(
+        "phone",
+        Stack::new(phone(box_at), Presenter::new(clip, None)),
+    );
+    let car = sim.add_node("car", Awaiting::new(Manner::default()));
+    sim.command(car, CarCommand::Arrive);
+    let mut noticed = NoticedOf::<Watched>::default();
+
+    // 没有浏览器打开页面：投屏按车机的要求进行，画面送达车机；关于车机的各行取自朝车机的一侧。
+    let mut told = Vec::new();
+    for _ in 0..600 {
+        sim.run_for(Duration::from_millis(10));
+        told.extend(noticed.notice(sim.machine(boxed).upper()));
+    }
+    let seen = sim.take_events(car);
+    assert_eq!(seen.first(), Some(&CarEvent::Began { size: SIZE }));
+    assert!(
+        pictures(&seen).len() > 50,
+        "只有 {} 帧",
+        pictures(&seen).len()
+    );
+    assert_eq!(
+        told.first().map(String::as_str),
+        Some("车机：协议的版本 1.0")
+    );
+    assert!(
+        told.last().is_some_and(|line| line.starts_with("结论：")),
+        "{told:?}"
+    );
+}
+
+/// 每隔 10 毫秒查看一次转接盒，持续 `millis` 毫秒，如同运行它的每一轮：其间为运行日志新给出的各行。
+fn noting(scene: &mut Found, noticed: &mut NoticedOf<Calling>, millis: u64) -> Vec<String> {
+    let mut told = Vec::new();
+    for _ in 0..millis / 10 {
+        scene.sim.run_for(Duration::from_millis(10));
+        told.extend(noticed.notice(scene.sim.machine(scene.boxed).upper()));
+    }
+    told
+}
+
+#[test]
+fn what_is_learned_of_the_car_is_told_for_the_run_log_once_however_often_it_comes() {
+    let mut scene = Found::begin(73, true);
+    scene.sim.command(scene.car, CarCommand::Arrive);
+    let mut noticed = NoticedOf::<Calling>::default();
+
+    // 车机报告的各项各说明一行，最后是由此得出的结论。
+    let told = noting(&mut scene, &mut noticed, 6_000);
+    assert_eq!(scene.phases().last(), Some(&Phase::Projecting));
+    assert_eq!(
+        told,
+        [
+            "车机：协议的版本 1.0",
+            "车机的设备信息：系统 Android 未报告，品牌 未报告，制造商 Example，型号 Head Unit",
+            "车机的功能表：麦克风 0，声音的传送方式 0，媒体声音的采样率 0，内容加密 不要求",
+            "车机的显示区域：1280×720，没有要求帧率",
+            "结论：画面可选 1280×720、800×450、1920×1080、800×480，每秒至多 30 帧，\
+             参数集只随第一个关键帧给出，声音经本连接播放，麦克风有，内容不加密",
+        ]
+    );
+
+    // 每一次投屏各用一次连接：车机重新接入之后报告的内容相同，不再说明。没有变化时查看不分配内存。
+    scene.sim.command(scene.boxed, supervisor::Command::Hold);
+    noting(&mut scene, &mut noticed, 5_000);
+    scene.sim.command(scene.boxed, supervisor::Command::Release);
+    let told = noting(&mut scene, &mut noticed, 6_000);
+    assert_eq!(scene.phases().last(), Some(&Phase::Projecting));
+    assert_eq!(told, [] as [&str; 0]);
+    let watched = scene.sim.machine(scene.boxed).upper();
+    let (lines, usage) = box_budget::measure(|| noticed.notice(watched).len());
+    assert_eq!((lines, usage.allocations), (0, 0));
+}
+
 #[global_allocator]
 static ALLOCATOR: box_budget::MeteredAllocator = box_budget::MeteredAllocator;
 
@@ -908,10 +1011,21 @@ fn the_medium_toward_the_car_follows_how_it_is_reached_whatever_the_settings_say
     };
 
     let over_the_air = carlife::wireless(None, told(Medium::Multiplexed));
-    assert_eq!(
-        over_the_air.lower().left().settings().medium,
-        Medium::Network
-    );
+    assert_eq!(over_the_air.sink().settings().medium, Medium::Network);
     let on_the_cable = carlife::wired(told(Medium::Network));
-    assert_eq!(on_the_cable.upper().settings().medium, Medium::Multiplexed);
+    assert_eq!(on_the_cable.sink().settings().medium, Medium::Multiplexed);
+    // 其余各项取自给出的设定。
+    let slow = carlife::Settings {
+        max_frame_rate: 20,
+        ..carlife()
+    };
+    assert_eq!(
+        carlife::wireless(None, slow.clone()).sink().settings(),
+        &slow
+    );
+    let cabled = carlife::Settings {
+        medium: Medium::Multiplexed,
+        ..slow
+    };
+    assert_eq!(carlife::wired(cabled.clone()).sink().settings(), &cabled);
 }

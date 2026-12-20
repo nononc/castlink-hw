@@ -23,7 +23,7 @@ use box_runtime::discovery::{self, discoverable, Discoverable, Responder};
 use box_runtime::easyconn;
 use box_runtime::hotspot::{self, Unusable};
 use box_runtime::invitee::Invitee;
-use box_runtime::journal::{Noticed, Watched};
+use box_runtime::journal::{Noticed, NoticedOf, Watched};
 use box_runtime::presenter::{Presenter, Soundtrack};
 use box_runtime::replay::Clip;
 use box_runtime::session::{assemble, Command, Event};
@@ -788,7 +788,7 @@ fn a_box_that_loses_power_while_projecting_projects_again_with_the_pairing_it_ha
 fn noting<P, M>(
     sim: &mut Sim,
     boxed: box_sim::Node<Stack<P, M>>,
-    noticed: &mut Noticed,
+    noticed: &mut NoticedOf<M>,
     millis: u64,
 ) -> Vec<String>
 where
@@ -1525,7 +1525,7 @@ fn the_box_recovers_after_damaged_data_and_cut_connections_on_the_usb_cable() {
 
 #[test]
 fn toward_a_car_on_a_usb_cable_the_medium_is_wired_whatever_the_settings_say() {
-    use easyconn::Facing;
+    use box_runtime::facing::Facing;
     use proto_easyconn::car::Medium;
     let given = sink::Settings {
         medium: Medium::Wireless,

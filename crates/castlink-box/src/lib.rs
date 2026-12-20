@@ -1,7 +1,8 @@
-//! 装到设备上的可执行文件：CarPlay 接入、亿连接出的转接盒，经操作系统的套接字与文件运行。
+//! 装到设备上的可执行文件：CarPlay 接入、亿连或 CarLife 接出的转接盒，经操作系统的套接字与文件运行。
 //!
-//! 现有的组合：手机经网络接入；车机经邀请接入，它位于配置给出的地址，配置没有给出时由转接盒在所处的网络上
-//! 查找（车机自行连接转接盒的热点之后公布它的服务）；何时投屏由监督器决定；
+//! 现有的组合：手机经网络接入；车机一侧的协议由配置给出。亿连的车机经邀请接入，它位于配置给出的地址，
+//! 配置没有给出时由转接盒在所处的网络上查找（车机自行连接转接盒的热点之后公布它的服务）；CarLife 的车机
+//! 由转接盒发出的数据报找到转接盒，数据报发往配置给出的地址，配置没有给出时发往各台邻居；何时投屏由监督器决定；
 //! 配置给出了公布所用的地址时，在网络上公布 CarPlay 的服务；配置给出了配置页的端口时，在该端口上提供配置页；
 //! 配置给出了浏览器接收端的端口时，在该端口上提供接收页面：车机在场时浏览器观看车机的画面，
 //! 车机不在场时浏览器独自接收。
@@ -42,9 +43,11 @@ use box_model::endpoint::SourceEnd;
 use box_ports::storage::Keeper;
 use box_ports::{Absent, Port, Unidentified};
 use box_runtime::browser::{self, Shared};
+use box_runtime::carlife;
 use box_runtime::carplay::{
     self, amend, direct, epoch, invited, restore, service, Identity, Preferences, Records, PHONES,
 };
+use box_runtime::carplay_carlife::wireless_shared;
 use box_runtime::carplay_easyconn::{inviting_shared, seeking_shared};
 use box_runtime::console::{consoled, Change, Consoled, Managed, Shown};
 use box_runtime::discovery::{discoverable, Command, Discoverable, Event, Host, Service};
@@ -57,6 +60,7 @@ use box_types::{Both, Control, Either, Machine, Missing, Passthrough};
 use mfi_identity::{Attestor, Signer};
 
 use bluetooth::SystemBus;
+use config::CarProtocol;
 pub use config::Config;
 
 /// 命令行的用法。
@@ -65,6 +69,12 @@ pub const USAGE: &str = "用法：castlink-box <配置文件>";
 pub const SEEKING: &str = "没有给出车机的地址：在所处的网络上查找车机";
 /// 配置给出了邻居表时说明的一行的开头，其后是邻居表所在的文件。
 pub const PROBING: &str = "在邻居中试探等待邀请的车机：";
+/// 车机一侧的协议是 CarLife、配置给出了车机的地址时说明的一行的开头，其后是该地址。
+pub const CALLING: &str = "车机一侧的协议是 CarLife：向车机发出数据报，车机的地址 ";
+/// 车机一侧的协议是 CarLife、配置没有给出车机的地址时说明的一行的开头，其后是邻居表所在的文件。
+pub const CALLING_AROUND: &str = "车机一侧的协议是 CarLife：向各台邻居发出数据报，邻居表 ";
+/// 车机一侧的协议是 CarLife，而配置既没有给出车机的地址、也没有给出邻居表时的原因：数据报无处可发。
+pub const UNREACHABLE_CAR: &str = "车机一侧的协议是 CarLife 时须给出车机的地址或邻居表";
 /// 配置给出了配件身份时说明的一行的开头，其后是配件身份所在的目录。
 pub const IDENTIFIED: &str = "配件身份：取自 ";
 /// 配置说明设备具备蓝牙时说明的一行的开头，其后是热点的名称与转接盒在其上的地址。
@@ -114,6 +124,8 @@ type Ports<P, Q, G> = (((P, (Q, Tcp)), Console<G>), Udp);
 /// 车机由转接盒查找时朝车机的各个端口：朝车机的字节流，两处没有边界（设备不具备的低功耗蓝牙与无线网络的
 /// 客户端一侧），邀请所用的字节流，以及查找车机所用的各个端口（多播 DNS 所用的数据报、试探邻居所用的字节流、邻居表）。
 type Seeking = (Tcp, (Absent, (Absent, (Tcp, (Udp, (Tcp, Arp))))));
+/// 车机一侧的协议是 CarLife 时朝车机的各个端口：朝车机的字节流，寻找车机所用的数据报与邻居表。
+type Calling = (Tcp, (Udp, Arp));
 /// 受监督、带有配置页并在网络上公布服务的转接盒：内容源是 `S`，朝车机的一侧是 `K`，提供配对的一层是 `B`。
 type Boxed<S, K, B> = Discoverable<Consoled<Supervised<S, Shared<K>>, B>>;
 
@@ -235,7 +247,8 @@ where
 /// 使用者在配置页上提出更改时，把更改之后的内容保存到存放处，然后重新读回、重新组装并继续运行：
 /// 此前的各条连接随之断开，由对端重新接入。更改未能保存时说明原因，按原有的内容重新组装。
 ///
-/// 监听的端口无法绑定时 panic；反应器或端口无法创建、配件的身份无法读回或保存时返回错误。
+/// 监听的端口无法绑定时 panic；反应器或端口无法创建、配件的身份无法读回或保存时返回错误；
+/// 车机一侧的协议是 CarLife 而车机的地址与邻居表均没有给出时同样返回错误。
 pub fn serve(
     config: &Config,
     limit: Option<Duration>,
@@ -297,6 +310,8 @@ impl Assembly<'_> {
         Ports<P, (Tcp, Tcp), G>: Port<<Boxed<S, Invited, B> as Machine>::Down>,
         Boxed<S, Sought, B>: Watched<Up = Both<Managed, Control<Command, Event>>>,
         Ports<P, Seeking, G>: Port<<Boxed<S, Sought, B> as Machine>::Down>,
+        Boxed<S, carlife::Wireless, B>: Watched<Up = Both<Managed, Control<Command, Event>>>,
+        Ports<P, Calling, G>: Port<<Boxed<S, carlife::Wireless, B> as Machine>::Down>,
     {
         let config = self.config;
         if let Some(address) = config.multicast {
@@ -331,11 +346,40 @@ impl Assembly<'_> {
         }
         let watched = browser::Settings::on(config.browser, &config.name);
         let viewers = self.reactor.streams()?.optional();
-        let toward_car = easyconn::Settings::default();
         let seed = u64::from_le_bytes(entropy()?);
-        let (sink, invites) = (self.reactor.streams()?, self.reactor.streams()?);
         let found = self.reactor.datagrams();
         let (source, bonding) = (equipment.source, equipment.bonding);
+        if config.car_protocol == CarProtocol::CarLife {
+            let calling = match (config.car, &config.neighbours) {
+                (Some(car), _) => format!("{CALLING}{car}"),
+                (None, Some(table)) => format!("{CALLING_AROUND}{}", table.display()),
+                (None, None) => return Err(io::Error::other(UNREACHABLE_CAR)),
+            };
+            self.say(&[calling]);
+            let toward_car = carlife::Settings::new(entropy()?);
+            let converting = wireless_shared(source, toward_car, config.car, watched);
+            let supervised = supervise(converting, Policy::default());
+            let machine = discoverable(consoled(supervised, shown, config.page, bonding), seed);
+            let neighbours = Arp::new(config.neighbours.clone());
+            let car: Calling = (
+                self.reactor.streams()?,
+                (self.reactor.datagrams(), neighbours),
+            );
+            let ports = (((equipment.toward_phone, (car, viewers)), console), found);
+            let (reactor, preface) = (self.reactor, &self.preface);
+            let told = attend(
+                machine,
+                ports,
+                reactor,
+                publish,
+                self.limit,
+                preface,
+                self.report,
+            );
+            return Ok(told);
+        }
+        let toward_car = easyconn::Settings::default();
+        let (sink, invites) = (self.reactor.streams()?, self.reactor.streams()?);
         let told = match config.car {
             Some(car) => {
                 let converting = inviting_shared(source, toward_car, car, &config.package, watched);

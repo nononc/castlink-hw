@@ -12,6 +12,8 @@
 //!
 //! 车机每一次投屏各用一次连接：会话要求停止之后它被告知手机退出并断开，随即再次被找到、重新接入。
 
+mod describe;
+
 use std::convert::Infallible;
 use std::net::IpAddr;
 
@@ -20,10 +22,26 @@ use box_supervisor::Usher;
 use box_types::{Beside, Stack};
 use link_usbmux::device::Device;
 use proto_carlife::beacon::{self, Beacon};
+use proto_carlife::car::Car;
 use proto_carlife::sink::Medium;
 
+use crate::facing::{Facing, Telling};
+
+pub use describe::describe;
 /// 对车机扮演手机的状态机及其设定。
 pub use proto_carlife::sink::{Settings, Sink};
+
+impl Telling for Sink {
+    type Known = Car;
+
+    fn known(&self) -> &Car {
+        self.car()
+    }
+
+    fn told(&self, known: &Car) -> Vec<String> {
+        describe(known, self.settings())
+    }
+}
 
 /// CarLife 扮演手机的状态机与让车机找到转接盒的状态机并排，其上是转告车机去留的一层。
 pub type Wireless = Stack<Beside<Sink, Beacon>, Usher<SinkEnd, beacon::Command, Infallible>>;
@@ -54,4 +72,20 @@ pub fn wired(settings: Settings) -> Wired {
         ..settings
     };
     Stack::new(Device::new(), Sink::new(settings))
+}
+
+impl Facing for Wireless {
+    type Sink = Sink;
+
+    fn sink(&self) -> &Sink {
+        self.lower().left()
+    }
+}
+
+impl Facing for Wired {
+    type Sink = Sink;
+
+    fn sink(&self) -> &Sink {
+        self.upper()
+    }
 }

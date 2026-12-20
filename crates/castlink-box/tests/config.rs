@@ -6,7 +6,7 @@ use std::time::{Duration, UNIX_EPOCH};
 
 use box_runtime::carplay::{epoch, Identity};
 use box_runtime::hotspot::Hotspot;
-use castlink_box::config::{Bluetooth, BUS, HOST, PACKAGE};
+use castlink_box::config::{Bluetooth, CarProtocol, BUS, HOST, PACKAGE};
 use castlink_box::{settings, Config};
 
 /// 必须给出的各项，以及车机的地址。
@@ -44,6 +44,7 @@ fn the_items_that_must_be_given_are_enough_and_the_rest_have_defaults() {
             device_id: "02:00:5E:10:00:01".to_string(),
             pin: "3939".to_string(),
             data: PathBuf::from("/var/lib/castlink"),
+            car_protocol: CarProtocol::EasyConn,
             car: Some(IpAddr::V4(Ipv4Addr::new(192, 168, 43, 1))),
             neighbours: None,
             package: PACKAGE.to_string(),
@@ -93,6 +94,7 @@ fn every_item_can_be_given_in_any_order_among_comments_and_blank_lines() {
             device_id: "02:00:5e:10:00:02".to_string(),
             pin: "48 26".to_string(),
             data: PathBuf::from("kept here"),
+            car_protocol: CarProtocol::EasyConn,
             car: Some("2001:db8::7".parse().expect("是地址")),
             neighbours: Some(PathBuf::from("/proc/net/arp")),
             package: "org.example.box".to_string(),
@@ -312,6 +314,53 @@ fn a_value_of_the_wrong_form_is_refused_with_what_it_should_be() {
     for (line, said) in optional {
         assert_eq!(with(line).expect_err("应当无法采用"), said, "{line}");
     }
+}
+
+#[test]
+fn the_protocol_toward_the_car_is_one_of_two_and_each_takes_its_own_items() {
+    let protocol = |more: &str| with(more).map(|config| config.car_protocol);
+
+    // 没有给出时是亿连；两种协议各有名称，其他取值不被采用。
+    assert_eq!(protocol(""), Ok(CarProtocol::EasyConn));
+    assert_eq!(
+        protocol("car-protocol = easyconn"),
+        Ok(CarProtocol::EasyConn)
+    );
+    assert_eq!(protocol("car-protocol = carlife"), Ok(CarProtocol::CarLife));
+    for unknown in [
+        "car-protocol = CarLife",
+        "car-protocol = hicar",
+        "car-protocol =",
+    ] {
+        assert_eq!(
+            protocol(unknown),
+            Err("car-protocol 应当是 easyconn 或 carlife".to_string()),
+            "{unknown}"
+        );
+    }
+
+    // 应用包名只用于亿连的邀请。
+    assert_eq!(
+        protocol("car-protocol = carlife\npackage = org.example.box"),
+        Err("package 只在 car-protocol 为 easyconn 时使用".to_string())
+    );
+    // CarLife 的车机由转接盒发出的数据报找到转接盒：须得知车机的地址，或有邻居表。
+    let carlife = |more: &str| {
+        let text = format!("{}car-protocol = carlife\n{more}", without("car"));
+        Config::parse(&text).map(|config| (config.car.is_some(), config.neighbours.is_some()))
+    };
+    assert_eq!(
+        carlife(""),
+        Err("car-protocol 为 carlife 时须给出 car 或 neighbours".to_string())
+    );
+    assert_eq!(carlife("car = 192.168.43.1"), Ok((true, false)));
+    assert_eq!(carlife("neighbours = /proc/net/arp"), Ok((false, true)));
+    assert_eq!(
+        carlife("car = 192.168.43.1\nneighbours = /proc/net/arp"),
+        Ok((true, true))
+    );
+    // 亿连没有这一要求：二者均没有给出时在所处的网络上查找车机。
+    assert!(Config::parse(&without("car")).is_ok());
 }
 
 #[test]

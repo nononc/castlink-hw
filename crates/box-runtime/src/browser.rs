@@ -10,9 +10,8 @@
 use box_model::endpoint::SinkEnd;
 use box_supervisor::Together;
 use box_types::{Beside, Machine, Stack};
-use proto_easyconn::sink::Sink;
 
-use crate::easyconn::Facing;
+use crate::facing::Facing;
 
 /// 浏览器接收端的状态机及其设定。
 pub use browser_receiver::sink::{Browser, Settings};
@@ -37,7 +36,9 @@ where
     K: Facing,
     Shared<K>: Machine<Up = SinkEnd>,
 {
-    fn sink(&self) -> &Sink {
+    type Sink = K::Sink;
+
+    fn sink(&self) -> &K::Sink {
         self.lower().left().sink()
     }
 }

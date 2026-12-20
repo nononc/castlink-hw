@@ -17,14 +17,12 @@ use box_types::{Both, Boundary, Control, Either, Instant, Machine, Never, Notice
 use proto_carplay::audio::Codec as Coding;
 use proto_carplay::receiver::Receiver;
 use proto_carplay::streams::{Microphone, Opened};
-use proto_easyconn::car::Car;
-use proto_easyconn::sink::Sink;
 
 use crate::carplay::Receiving;
 use crate::console::{Change, Consoled, Managed};
 use crate::discovery::{self, Discoverable};
 use crate::driver::Driver;
-use crate::easyconn::{describe, Facing};
+use crate::facing::{Facing, Telling};
 use crate::session::{Assembled, Event, Origin, Side};
 use crate::supervisor::{self, Phase, Status, Supervised};
 
@@ -278,7 +276,7 @@ type Publishing = Control<discovery::Command, discovery::Event>;
 /// 无法公布服务时给出的说明。
 const UNPUBLISHED: &str = "服务无法公布：名称或附加说明不符合要求";
 
-/// 可以留意的一台状态机：其中有一台受监督的、以亿连接入车机的转接盒。
+/// 可以留意的一台状态机：其中有一台受监督的转接盒。
 pub trait Watched: Machine<Up: Boundary<Lane: Never>> {
     /// 转接盒的内容源。
     type Source: Receiving;
@@ -373,15 +371,13 @@ where
     }
 }
 
-/// 朝车机的一侧对车机的了解为 `known` 时的各行说明。结论按该侧实际所用的设定得出。
-fn learned(facing: &Sink, known: &Car) -> Vec<String> {
-    describe(facing.reported(), known, facing.settings())
-}
+/// 留意转接盒 `M` 时所用的 [`Noticed`]：对车机的了解的类型取自它朝车机的一侧。
+pub type NoticedOf<M> = Noticed<<<<M as Watched>::Car as Facing>::Sink as Telling>::Known>;
 
-/// 运行期间留意到的内容：转接盒对车机的了解，以及手机已打开的各路声音。
+/// 运行期间留意到的内容：转接盒对车机的了解（类型为 `K`），以及手机已打开的各路声音。
 #[derive(Default)]
-pub struct Noticed {
-    known: Car,
+pub struct Noticed<K> {
+    known: K,
     /// 关于车机已经给出的各行。
     told: Vec<String>,
     /// 至今开始过的投屏的次数。
@@ -391,14 +387,18 @@ pub struct Noticed {
     voiced: Vec<String>,
 }
 
-impl Noticed {
-    /// 自上一次查看以来，关于车机新得知的内容（见 [`describe`]）与手机已打开的各路声音的变化
+impl<K: Clone + PartialEq> Noticed<K> {
+    /// 自上一次查看以来，关于车机新得知的内容（见 [`Telling::told`]）与手机已打开的各路声音的变化
     /// （见 [`sounds`]），逐行说明。关于车机的一行，内容相同的只给出一次；关于声音的一行，内容相同的在
     /// 一次投屏之内只给出一次。
     ///
     /// 得知新的一次投屏已经开始时，该次查看不说明声音：已打开的各路声音自下一次查看起重新说明，
     /// 其时投屏开始的事件已经交给调用方。二者均没有变化时没有任何一行：只是逐项比较，不分配内存。
-    pub fn notice<M: Watched>(&mut self, machine: &M) -> Vec<String> {
+    pub fn notice<M>(&mut self, machine: &M) -> Vec<String>
+    where
+        M: Watched,
+        <M::Car as Facing>::Sink: Telling<Known = K>,
+    {
         let assembled: &Assembled<M::Source, M::Car> = machine.supervised().lower();
         let mut news = self.car(assembled.lower().right().sink());
         let projections = assembled.upper().projections();
@@ -415,12 +415,12 @@ impl Noticed {
     }
 
     /// 车机的报告有变化时，关于车机尚未给出的各行。
-    fn car(&mut self, facing: &Sink) -> Vec<String> {
-        if *facing.car() == self.known {
+    fn car(&mut self, facing: &impl Telling<Known = K>) -> Vec<String> {
+        if *facing.known() == self.known {
             return Vec::new();
         }
-        self.known = facing.car().clone();
-        unsaid(learned(facing, &self.known), &mut self.told)
+        self.known = facing.known().clone();
+        unsaid(facing.told(&self.known), &mut self.told)
     }
 
     /// 手机已打开的各路声音有变化时，关于声音在本次投屏之内尚未给出的各行。
@@ -467,7 +467,7 @@ where
     P: Port<M::Down>,
     R: Reactor,
 {
-    let mut noticed = Noticed::default();
+    let mut noticed = NoticedOf::<M>::default();
     loop {
         // 本轮得知的每一件事交给调用方，并记入转接盒的运行日志。
         let mut notes = Vec::new();
@@ -517,7 +517,8 @@ mod tests {
     use crate::replay::{Clip, Replay};
     use crate::replay_easyconn::player;
     use crate::supervisor::{supervise, Policy};
-    use proto_easyconn::sink::Settings;
+    use proto_easyconn::car::Car;
+    use proto_easyconn::sink::{Settings, Sink};
 
     use super::*;
 
@@ -780,7 +781,7 @@ mod tests {
         let mut known = Car::default();
         known.configure(Config::h264(800, 480));
 
-        let told = learned(&Sink::new(wired), &known);
+        let told = Sink::new(wired).told(&known);
 
         let concluded = told.last().expect("有结论");
         assert!(concluded.contains("每秒至多 20 帧"), "{concluded}");

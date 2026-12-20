@@ -33,10 +33,12 @@ use link_usbmux::device::Device;
 use proto_easyconn::approach::{self, Approach};
 use proto_easyconn::ble::message::AccessPoint;
 use proto_easyconn::ble::negotiator::{self, Negotiator};
-use proto_easyconn::car::Medium;
+use proto_easyconn::car::{Car, Medium};
 use proto_easyconn::invite::{self, Inviter};
 use proto_easyconn::probe::Prober;
 use proto_easyconn::sink::{self, Sink};
+
+use crate::facing::{Facing, Telling};
 
 pub use describe::describe;
 /// 对车机扮演手机时的设定。
@@ -155,19 +157,29 @@ pub fn wired(settings: sink::Settings) -> Wired {
     Stack::new(Device::new(), Sink::new(settings))
 }
 
-/// 朝车机的一侧的各种组装：其中对车机扮演手机的状态机可供查看。
-pub trait Facing: Machine<Up = SinkEnd> {
-    /// 其中对车机扮演手机的状态机，供查看它对车机的了解。
-    fn sink(&self) -> &Sink;
+impl Telling for Sink {
+    type Known = Car;
+
+    fn known(&self) -> &Car {
+        self.car()
+    }
+
+    fn told(&self, known: &Car) -> Vec<String> {
+        describe(self.reported(), known, self.settings())
+    }
 }
 
 impl Facing for Invited {
+    type Sink = Sink;
+
     fn sink(&self) -> &Sink {
         self.lower().left()
     }
 }
 
 impl Facing for Wired {
+    type Sink = Sink;
+
     fn sink(&self) -> &Sink {
         self.upper()
     }
@@ -179,6 +191,8 @@ where
     S: Machine<Up = Station>,
     Reaching<N, S>: Machine<Up = SinkEnd>,
 {
+    type Sink = Sink;
+
     fn sink(&self) -> &Sink {
         self.lower().left()
     }

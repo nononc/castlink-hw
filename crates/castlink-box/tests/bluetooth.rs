@@ -21,7 +21,7 @@ use std::time::Duration;
 
 use box_runtime::hotspot::Hotspot;
 use box_runtime::journal::{lines, Seen};
-use castlink_box::config::{Bluetooth, HOST, PACKAGE};
+use castlink_box::config::{Bluetooth, CarProtocol, HOST, PACKAGE};
 use castlink_box::{serve, Config, IDENTIFIED, INVITING};
 use support::{bus, target, Bus, GUID};
 use zbus::message::Message;
@@ -49,6 +49,7 @@ fn config(data: &Path) -> Config {
         device_id: "02:00:5E:10:00:01".to_string(),
         pin: "3939".to_string(),
         data: data.to_path_buf(),
+        car_protocol: CarProtocol::EasyConn,
         // 该地址上没有车机：邀请无法送达。
         car: Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
         neighbours: None,

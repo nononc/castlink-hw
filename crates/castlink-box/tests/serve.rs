@@ -6,9 +6,10 @@
 //! 各个端口由协议规定，同一台机器上同一时刻只能有一处使用，因此本文件只有一条用例。
 //! 公布服务由联调工具的用例核对。没有给出车机的地址时，转接盒在多播 DNS 的端口上查找车机；
 //! 找到并邀请车机由仿真中的用例核对。配置给出了邻居表时，其中在邀请端口上监听的主机收到邀请。
+//! 车机一侧的协议是 CarLife 时，转接盒向车机的地址、或向邻居表中的各台主机发出数据报。
 
 use std::io::{Read, Write};
-use std::net::{IpAddr, Ipv4Addr, TcpListener, TcpStream};
+use std::net::{IpAddr, Ipv4Addr, TcpListener, TcpStream, UdpSocket};
 use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::Duration;
@@ -17,8 +18,10 @@ use box_ports::storage::{save, Keeper};
 use box_ports::Port;
 use box_runtime::carplay::{Phones, PHONES};
 use box_runtime::journal::{lines, Seen};
-use castlink_box::config::{HOST, PACKAGE};
-use castlink_box::{run, serve, Config, Troubles, PROBING, SEEKING, USAGE};
+use castlink_box::config::{CarProtocol, HOST, PACKAGE};
+use castlink_box::{
+    run, serve, Config, Troubles, CALLING, CALLING_AROUND, PROBING, SEEKING, UNREACHABLE_CAR, USAGE,
+};
 
 fn config(data: &Path) -> Config {
     Config {
@@ -26,6 +29,7 @@ fn config(data: &Path) -> Config {
         device_id: "02:00:5E:10:00:01".to_string(),
         pin: "3939".to_string(),
         data: data.to_path_buf(),
+        car_protocol: CarProtocol::EasyConn,
         // 该地址上没有车机：邀请无法送达。
         car: Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
         neighbours: None,
@@ -95,6 +99,22 @@ fn awaiting_invitation() -> thread::JoinHandle<Option<Vec<u8>>> {
             }
         }
         None
+    })
+}
+
+/// CarLife 的车机等待数据报的端口。
+const BEACON: u16 = 7999;
+
+/// 在另一个线程上充当等待数据报的 CarLife 车机：在本机的数据报端口上等待，返回到达的第一个数据报的内容。
+/// 两秒之内没有数据报到达时没有结果。
+fn awaiting_datagram() -> thread::JoinHandle<Option<Vec<u8>>> {
+    let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, BEACON)).expect("数据报端口可以绑定");
+    let patience = Some(Duration::from_secs(2));
+    socket.set_read_timeout(patience).expect("可以设定");
+    thread::spawn(move || {
+        let mut bytes = [0; 64];
+        let (count, _) = socket.recv_from(&mut bytes).ok()?;
+        Some(bytes[..count].to_vec())
     })
 }
 
@@ -248,6 +268,46 @@ fn with_nobody_there_the_box_restores_what_it_keeps_and_waits_for_both_sides() {
     let invitation = String::from_utf8_lossy(&invitation);
     let package = format!("\"packageName\":\"{PACKAGE}\"");
     assert!(invitation.contains(&package), "{invitation}");
+
+    // 车机一侧的协议是 CarLife：转接盒向配置给出的地址发出数据报，车机在该端口上等待。
+    let car = awaiting_datagram();
+    let calling = Config {
+        car_protocol: CarProtocol::CarLife,
+        ..config(&data)
+    };
+    let called = told(&calling).expect("可以运行");
+    assert_eq!(called[..2], second[..2]);
+    assert_eq!(
+        called[2..],
+        [
+            format!("{CALLING}127.0.0.1"),
+            "状态：等待车机与手机".to_string()
+        ]
+    );
+    assert_eq!(car.join().expect("线程正常结束"), Some(vec![1]));
+    // 没有给出车机的地址：数据报发往邻居表中的各台主机。
+    let car = awaiting_datagram();
+    let around = Config {
+        car: None,
+        neighbours: Some(table.clone()),
+        ..calling
+    };
+    let called = told(&around).expect("可以运行");
+    assert_eq!(
+        called[2..],
+        [
+            format!("{CALLING_AROUND}{}", table.display()),
+            "状态：等待车机与手机".to_string()
+        ]
+    );
+    assert_eq!(car.join().expect("线程正常结束"), Some(vec![1]));
+    // 车机的地址与邻居表均没有给出：数据报无处可发，不运行。配置文件中的这种写法在读取时即被拒绝。
+    let nowhere = Config {
+        neighbours: None,
+        ..around
+    };
+    let error = told(&nowhere).expect_err("数据报无处可发");
+    assert_eq!(error.to_string(), UNREACHABLE_CAR);
 
     // 配置给出了配置页的端口：运行期间浏览器可以打开配置页与它的样式。设备不具备配对所用的硬件。
     let paged = Config {

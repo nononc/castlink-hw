@@ -4,7 +4,7 @@
 use std::io;
 
 use box_runtime::journal::Seen;
-use castlink_box::config::HOST;
+use castlink_box::config::{CarProtocol, HOST};
 use castlink_box::{serve, Config};
 
 use crate::options::Convert;
@@ -27,6 +27,7 @@ pub fn convert(options: Convert, report: impl FnMut(Seen)) -> io::Result<()> {
         device_id: DEVICE_ID.to_string(),
         pin: options.pin,
         data: options.data,
+        car_protocol: CarProtocol::EasyConn,
         car: Some(options.car),
         neighbours: None,
         package: options.package,

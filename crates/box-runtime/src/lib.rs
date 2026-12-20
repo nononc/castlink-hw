@@ -23,6 +23,7 @@ pub mod console;
 pub mod discovery;
 pub mod driver;
 pub mod easyconn;
+pub mod facing;
 pub mod hotspot;
 pub mod invitee;
 pub mod journal;
