@@ -76,6 +76,7 @@ mfi-identity = { path = "crates/mfi-identity" }
 mio = { version = "1", features = ["net", "os-ext", "os-poll"] }
 opus-rs = { version = "=0.1.42", default-features = false }
 p256 = { version = "0.14", default-features = false, features = ["alloc", "ecdh"] }
+proto-androidauto = { path = "crates/proto-androidauto" }
 proto-carlife = { path = "crates/proto-carlife" }
 proto-carplay = { path = "crates/proto-carplay" }
 proto-easyconn = { path = "crates/proto-easyconn" }

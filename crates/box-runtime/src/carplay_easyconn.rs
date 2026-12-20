@@ -4,21 +4,19 @@
 //! 下方自左至右依次是：朝手机的字节流、朝手机的数据报、配对记录的存放处、配件身份、朝车机的字节流。
 //! 车机须经邀请才会接入时（[`inviting`]），其后还有邀请所用的字节流。
 //!
-//! 两侧各自的组装见 [`crate::carplay`] 与 [`crate::easyconn`]。两侧均经转接盒自身的热点接入时（[`hosting`]），
+//! 两侧各自的组装见 [`crate::carplay`] 与 [`crate::easyconn`]；朝车机的一侧之外另设浏览器接收端时，
+//! 由 [`crate::browser::sharing`] 把两侧组装在一起。两侧均经转接盒自身的热点接入时（[`hosting`]），
 //! 手机经配件通道邀请，车机的网络经低功耗蓝牙商定；下方自左至右依次是：朝手机的字节流、朝手机的数据报、
 //! 配对记录的存放处、配件身份、配件通道的字节流、配件通道所用的配件身份、朝车机的字节流、低功耗蓝牙的中心一侧、
 //! 无线网络的客户端一侧、邀请所用的字节流、查找车机所用的数据报、试探邻居所用的字节流、邻居。
 
 use std::net::IpAddr;
 
-use box_model::endpoint::SourceEnd;
 use box_session::{assemble, Assembled};
-use box_types::Machine;
 use proto_carplay::pairing::Phones;
 use proto_carplay::receiver::{self, Receiver};
 use proto_easyconn::sink::{self, Sink};
 
-use crate::browser::{self, shared, Shared};
 use crate::carplay;
 use crate::easyconn::{invited, negotiated, sought, Invited, Negotiated, Negotiation, Sought};
 use crate::hotspot::Hotspot;
@@ -71,48 +69,6 @@ pub fn seeking(
     package: &str,
 ) -> Seeking {
     assemble(Receiver::new(carplay, phones), sought(package, easyconn))
-}
-
-/// 同 [`Inviting`]，朝车机的一侧之外另设浏览器接收端。内容源 `S` 是朝手机的一侧。
-pub type InvitingShared<S> = Assembled<S, Shared<Invited>>;
-
-/// 同 [`inviting`]，另设浏览器接收端（见 [`crate::browser`]）：投屏按车机的要求进行，浏览器观看同一路画面；
-/// 车机不在场时浏览器独自接收。
-/// 下方在朝车机的各处边界之后多出浏览器接收端的字节流。
-///
-/// `source` 是朝手机的一侧：手机经网络自行接入时是 [`carplay::direct`] 给出的状态机，
-/// 手机须经配件通道邀请时是 [`carplay::invited`] 给出的状态机，下方相应地多出配件通道的各处边界。
-pub fn inviting_shared<S>(
-    source: S,
-    easyconn: sink::Settings,
-    car: IpAddr,
-    package: &str,
-    browser: browser::Settings,
-) -> InvitingShared<S>
-where
-    S: Machine<Up = SourceEnd>,
-{
-    let car = invited(car, package, easyconn);
-    assemble(source, shared(car, browser))
-}
-
-/// 同 [`Seeking`]，朝车机的一侧之外另设浏览器接收端。内容源 `S` 是朝手机的一侧。
-pub type SeekingShared<S> = Assembled<S, Shared<Sought>>;
-
-/// 同 [`seeking`]，另设浏览器接收端（见 [`crate::browser`]）：投屏按车机的要求进行，浏览器观看同一路画面；
-/// 车机不在场时浏览器独自接收。
-/// 下方在朝车机的各处边界之后多出浏览器接收端的字节流。`source` 同 [`inviting_shared`]。
-pub fn seeking_shared<S>(
-    source: S,
-    easyconn: sink::Settings,
-    package: &str,
-    browser: browser::Settings,
-) -> SeekingShared<S>
-where
-    S: Machine<Up = SourceEnd>,
-{
-    let car = sought(package, easyconn);
-    assemble(source, shared(car, browser))
 }
 
 /// 两侧均经转接盒自身的热点接入的转接盒。

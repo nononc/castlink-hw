@@ -1,5 +1,5 @@
-//! 运行日志：运行一台受监督的转接盒，其间留意它的状态、会话上报的事件、它对车机的了解与手机打开的各路声音，
-//! 逐项交给调用方。
+//! 运行日志：运行一台受监督的转接盒，其间留意它的状态、会话上报的事件、它对车机与手机的了解、
+//! 手机打开的各路声音，逐项交给调用方。
 //!
 //! 何时投屏由监督器决定。转接盒可以带有配置页，旁边可以并排有公布服务的状态机。各项内容可以写成文字（[`lines`]）：
 //! 指示灯、配置页与命令行读取的是同一份状态，文字只是其中一种呈现。
@@ -18,11 +18,10 @@ use proto_carplay::audio::Codec as Coding;
 use proto_carplay::receiver::Receiver;
 use proto_carplay::streams::{Microphone, Opened};
 
-use crate::carplay::Receiving;
 use crate::console::{Change, Consoled, Managed};
 use crate::discovery::{self, Discoverable};
 use crate::driver::Driver;
-use crate::facing::{Facing, Telling};
+use crate::facing::{Facing, Hosting, Telling};
 use crate::session::{Assembled, Event, Origin, Side};
 use crate::supervisor::{self, Phase, Status, Supervised};
 
@@ -279,7 +278,7 @@ const UNPUBLISHED: &str = "服务无法公布：名称或附加说明不符合�
 /// 可以留意的一台状态机：其中有一台受监督的转接盒。
 pub trait Watched: Machine<Up: Boundary<Lane: Never>> {
     /// 转接盒的内容源。
-    type Source: Receiving;
+    type Source: Hosting;
     /// 转接盒朝车机的一侧。
     type Car: Facing;
 
@@ -296,7 +295,7 @@ pub trait Watched: Machine<Up: Boundary<Lane: Never>> {
 
 impl<S, C> Watched for Supervised<S, C>
 where
-    S: Receiving,
+    S: Hosting,
     C: Facing,
     Supervised<S, C>: Machine<Up = Control<supervisor::Command, supervisor::Event>>,
 {
@@ -371,15 +370,25 @@ where
     }
 }
 
-/// 留意转接盒 `M` 时所用的 [`Noticed`]：对车机的了解的类型取自它朝车机的一侧。
-pub type NoticedOf<M> = Noticed<<<<M as Watched>::Car as Facing>::Sink as Telling>::Known>;
+/// 一台状态机对对端的了解的类型。
+type KnownOf<T> = <T as Telling>::Known;
 
-/// 运行期间留意到的内容：转接盒对车机的了解（类型为 `K`），以及手机已打开的各路声音。
+/// 留意转接盒 `M` 时所用的 [`Noticed`]：对车机与对手机的了解的类型分别取自它朝车机与朝手机的一侧。
+pub type NoticedOf<M> = Noticed<
+    KnownOf<<<M as Watched>::Car as Facing>::Sink>,
+    KnownOf<<<M as Watched>::Source as Hosting>::Host>,
+>;
+
+/// 运行期间留意到的内容：转接盒对车机的了解（类型为 `K`）、对手机的了解（类型为 `P`），
+/// 以及手机已打开的各路声音。
 #[derive(Default)]
-pub struct Noticed<K> {
+pub struct Noticed<K, P = ()> {
     known: K,
     /// 关于车机已经给出的各行。
     told: Vec<String>,
+    phone: P,
+    /// 关于手机已经给出的各行。
+    introduced: Vec<String>,
     /// 至今开始过的投屏的次数。
     projections: u32,
     heard: Vec<Opened>,
@@ -387,20 +396,36 @@ pub struct Noticed<K> {
     voiced: Vec<String>,
 }
 
-impl<K: Clone + PartialEq> Noticed<K> {
-    /// 自上一次查看以来，关于车机新得知的内容（见 [`Telling::told`]）与手机已打开的各路声音的变化
-    /// （见 [`sounds`]），逐行说明。关于车机的一行，内容相同的只给出一次；关于声音的一行，内容相同的在
-    /// 一次投屏之内只给出一次。
+/// 一侧的了解有变化时，关于该侧的对端尚未给出的各行：`known` 是上一次查看时的了解，`told` 是已经给出的各行。
+fn learned<T: Telling>(telling: &T, known: &mut T::Known, told: &mut Vec<String>) -> Vec<String> {
+    if telling.known() == known {
+        return Vec::new();
+    }
+    *known = telling.known().clone();
+    unsaid(telling.told(known), told)
+}
+
+impl<K: Clone + PartialEq, P: Clone + PartialEq> Noticed<K, P> {
+    /// 自上一次查看以来，关于车机与手机新得知的内容（见 [`Telling::told`]）与手机已打开的各路声音的变化
+    /// （见 [`sounds`]），逐行说明。关于车机或手机的一行，内容相同的只给出一次；关于声音的一行，
+    /// 内容相同的在一次投屏之内只给出一次。
     ///
     /// 得知新的一次投屏已经开始时，该次查看不说明声音：已打开的各路声音自下一次查看起重新说明，
-    /// 其时投屏开始的事件已经交给调用方。二者均没有变化时没有任何一行：只是逐项比较，不分配内存。
+    /// 其时投屏开始的事件已经交给调用方。各项均没有变化时没有任何一行：只是逐项比较，不分配内存。
     pub fn notice<M>(&mut self, machine: &M) -> Vec<String>
     where
         M: Watched,
         <M::Car as Facing>::Sink: Telling<Known = K>,
+        <M::Source as Hosting>::Host: Telling<Known = P>,
     {
         let assembled: &Assembled<M::Source, M::Car> = machine.supervised().lower();
-        let mut news = self.car(assembled.lower().right().sink());
+        let (source, car) = (assembled.lower().left(), assembled.lower().right());
+        let mut news = learned(car.sink(), &mut self.known, &mut self.told);
+        news.append(&mut learned(
+            source.host(),
+            &mut self.phone,
+            &mut self.introduced,
+        ));
         let projections = assembled.upper().projections();
         if projections != self.projections {
             self.projections = projections;
@@ -408,19 +433,10 @@ impl<K: Clone + PartialEq> Noticed<K> {
             self.voiced.clear();
             return news;
         }
-        if let Some(receiver) = assembled.lower().left().receiver() {
+        if let Some(receiver) = source.receiver() {
             news.extend(self.sounds(receiver));
         }
         news
-    }
-
-    /// 车机的报告有变化时，关于车机尚未给出的各行。
-    fn car(&mut self, facing: &impl Telling<Known = K>) -> Vec<String> {
-        if *facing.known() == self.known {
-            return Vec::new();
-        }
-        self.known = facing.known().clone();
-        unsaid(facing.told(&self.known), &mut self.told)
     }
 
     /// 手机已打开的各路声音有变化时，关于声音在本次投屏之内尚未给出的各行。
@@ -434,8 +450,8 @@ impl<K: Clone + PartialEq> Noticed<K> {
     }
 }
 
-/// 运行到时刻 `until`，不给出时一直运行；其间监督器上报的状态、会话上报的事件，以及关于车机新得知的内容
-/// 与手机新打开的各路声音（见 [`Noticed`]），交给 `report`。
+/// 运行到时刻 `until`，不给出时一直运行；其间监督器上报的状态、会话上报的事件，以及关于车机与手机
+/// 新得知的内容、手机新打开的各路声音（见 [`Noticed`]），交给 `report`。
 ///
 /// 使用者在配置页上提出更改时不再运行，返回该项更改：它须重新组装转接盒方能生效，由调用方办理。
 /// 运行到 `until` 时没有。

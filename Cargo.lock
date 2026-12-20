@@ -217,6 +217,7 @@ dependencies = [
  "link-iap2",
  "link-mdns",
  "link-usbmux",
+ "proto-androidauto",
  "proto-carlife",
  "proto-carplay",
  "proto-easyconn",

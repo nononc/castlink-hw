@@ -257,7 +257,14 @@
 手机的认证请求随之被告知不支持。
 
 `box_runtime::carplay_carlife::converter` 以同样的方式组装 CarPlay 接入、CarLife 接出的转接盒：内容源、会话与
-中间模型同前者所用的是同一份，只有接收端不同（见 4.11）。
+中间模型同前者所用的是同一份，只有接收端不同（见 4.11）。`box_runtime::androidauto_easyconn` 与
+`box_runtime::androidauto_carlife` 中的 `converter` 组装 Android Auto 接入的转接盒：只有内容源不同（见 4.12），
+它的下方只有朝手机的字节流。朝车机的一侧之外另设浏览器接收端时，两侧由 `box_runtime::browser::sharing`
+组装在一起，不论两侧各是哪一种协议。
+
+运行日志说明转接盒对两侧对端的了解（`box_runtime::facing`）：朝车机的一侧与朝手机的一侧各有一台对对端
+扮演另一方的状态机，它对对端的了解可以逐行说明（`Telling`）；各种组装指明其中是哪一台
+（朝车机的一侧是 `Facing`，朝手机的一侧是 `Hosting`）。内容相同的一行只写出一次，没有变化时查看不分配内存。
 
 须保留到下一次上电的内容有三种，各自如何保存由 `box_runtime::carplay` 中的 `IDENTITY`（配件的长期身份）、
 `PHONES`（已配对的手机）与 `PREFERENCES`（使用者在配置页上更改过的名称与配对口令）说明，保存的格式与步骤见 6.3。
@@ -902,11 +909,11 @@ BlueZ 上的后端在 `ble-bluez` 中，经 D-Bus 与本机的 `bluetoothd` 往�
 配件通道上的认证使用同一份配件身份。
 
 车机一侧的协议由配置给出（`car-protocol`）。CarLife 的车机由转接盒发出的数据报找到转接盒
-（`box_runtime::carplay_carlife::wireless_shared`，见 4.11）：配置给出了车机的地址时发往该地址，
+（`box_runtime::carlife::wireless`，见 4.11）：配置给出了车机的地址时发往该地址，
 没有给出时发往邻居表中的各台主机。
 
 亿连的车机经邀请接入：配置给出了车机的地址时邀请该地址上的车机；没有给出时，
-转接盒在所处的网络上查找车机，查找到即邀请（`box_runtime::carplay_easyconn::seeking`）——车机连接过
+转接盒在所处的网络上查找车机，查找到即邀请（`box_runtime::easyconn::sought`）——车机连接过
 转接盒的热点之后，每次自行连接该热点并公布它的服务，热点由操作系统提供。配置给出了邻居表（`neighbours`）时，
 另在邻居中试探等待邀请的车机，车机不公布服务时由此得知。查找车机与公布服务均使用多播：
 配置中的 `multicast` 给出多播所经的接口的地址；没有给出时由操作系统按路由选取接口，

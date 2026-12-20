@@ -42,13 +42,11 @@ use ble_bluez::channel::Channel;
 use box_model::endpoint::SourceEnd;
 use box_ports::storage::Keeper;
 use box_ports::{Absent, Port, Unidentified};
-use box_runtime::browser::{self, Shared};
+use box_runtime::browser::{self, sharing, Shared};
 use box_runtime::carlife;
 use box_runtime::carplay::{
     self, amend, direct, epoch, invited, restore, service, Identity, Preferences, Records, PHONES,
 };
-use box_runtime::carplay_carlife::wireless_shared;
-use box_runtime::carplay_easyconn::{inviting_shared, seeking_shared};
 use box_runtime::console::{consoled, Change, Consoled, Managed, Shown};
 use box_runtime::discovery::{discoverable, Command, Discoverable, Event, Host, Service};
 use box_runtime::driver::Driver;
@@ -357,7 +355,8 @@ impl Assembly<'_> {
             };
             self.say(&[calling]);
             let toward_car = carlife::Settings::new(entropy()?);
-            let converting = wireless_shared(source, toward_car, config.car, watched);
+            let toward_car = carlife::wireless(config.car, toward_car);
+            let converting = sharing(source, toward_car, watched);
             let supervised = supervise(converting, Policy::default());
             let machine = discoverable(consoled(supervised, shown, config.page, bonding), seed);
             let neighbours = Arp::new(config.neighbours.clone());
@@ -382,7 +381,8 @@ impl Assembly<'_> {
         let (sink, invites) = (self.reactor.streams()?, self.reactor.streams()?);
         let told = match config.car {
             Some(car) => {
-                let converting = inviting_shared(source, toward_car, car, &config.package, watched);
+                let toward_car = easyconn::invited(car, &config.package, toward_car);
+                let converting = sharing(source, toward_car, watched);
                 let supervised = supervise(converting, Policy::default());
                 let machine = discoverable(consoled(supervised, shown, config.page, bonding), seed);
                 let toward_car = ((sink, invites), viewers);
@@ -403,7 +403,8 @@ impl Assembly<'_> {
                 if let Some(table) = &config.neighbours {
                     self.say(&[format!("{PROBING}{}", table.display())]);
                 }
-                let converting = seeking_shared(source, toward_car, &config.package, watched);
+                let toward_car = easyconn::sought(&config.package, toward_car);
+                let converting = sharing(source, toward_car, watched);
                 let supervised = supervise(converting, Policy::default());
                 let machine = discoverable(consoled(supervised, shown, config.page, bonding), seed);
                 // 查找车机所用的各个端口：多播 DNS 所用的数据报、试探邻居所用的字节流、邻居表。

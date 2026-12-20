@@ -20,7 +20,7 @@ use box_model::endpoint::SourceEnd;
 use box_ports::storage::{load, save, Disk, Fault};
 use box_ports::Format;
 use box_supervisor::Usher;
-use box_types::{Beside, Machine, Stack};
+use box_types::{Beside, Stack};
 use link_iap2::accessory::{DeviceId, Wifi};
 use link_iap2::session::{self, Accessory, Invitation};
 use proto_carplay::info;
@@ -30,6 +30,7 @@ use proto_carplay::tlv8;
 
 use crate::console::Change;
 use crate::discovery::Service;
+use crate::facing::{Hosting, Untold};
 
 /// 配件的长期身份，以及已配对的手机。
 pub use proto_carplay::pairing::{Identity, Phones};
@@ -133,19 +134,7 @@ impl Restored {
             Ok(phones) => format!("已配对的手机：{} 部", phones.iter().count()),
             Err(fault) => format!("已配对的手机无法读回（{fault}），按没有处理"),
         };
-        let preferences = match &self.preferences {
-            Ok(preferences) => {
-                let name = preferences.name.as_ref();
-                let name = name.map(|name| format!("名称「{name}」"));
-                let pin = preferences.pin.as_ref().map(|_| "配对口令".to_string());
-                let changed: Vec<String> = name.into_iter().chain(pin).collect();
-                let told = format!("使用者更改过的设定：{}", changed.join("、"));
-                (!changed.is_empty()).then_some(told)
-            }
-            Err(fault) => Some(format!(
-                "使用者更改过的设定无法读回（{fault}），沿用配置给出的取值"
-            )),
-        };
+        let preferences = changed(&self.preferences);
         let lines = [Some(identity.to_string()), Some(phones), preferences];
         lines.into_iter().flatten().collect()
     }
@@ -159,6 +148,28 @@ impl Restored {
     pub fn chosen(&self) -> Preferences {
         self.preferences.as_ref().cloned().unwrap_or_default()
     }
+}
+
+/// 说明读回的使用者更改过的设定：更改过哪几项，或无法读回的原因。没有更改过时没有。配对口令不写出。
+pub fn changed(preferences: &Result<Preferences, Fault>) -> Option<String> {
+    match preferences {
+        Ok(preferences) => {
+            let name = preferences.name.as_ref();
+            let name = name.map(|name| format!("名称「{name}」"));
+            let pin = preferences.pin.as_ref().map(|_| "配对口令".to_string());
+            let changed: Vec<String> = name.into_iter().chain(pin).collect();
+            let told = format!("使用者更改过的设定：{}", changed.join("、"));
+            (!changed.is_empty()).then_some(told)
+        }
+        Err(fault) => Some(format!(
+            "使用者更改过的设定无法读回（{fault}），沿用配置给出的取值"
+        )),
+    }
+}
+
+/// 自存放处读回使用者更改过的设定。尚未保存过时没有更改过的项。
+pub fn preferred(disk: &mut impl Disk) -> Result<Preferences, Fault> {
+    load(disk, &PREFERENCES).map(Option::unwrap_or_default)
 }
 
 /// 自存放处读回配件的身份、已配对的手机与使用者更改过的设定。身份尚未保存过时，以 `random` 给出的
@@ -183,7 +194,7 @@ pub fn restore(
         }
     };
     let phones = load(disk, &PHONES).map(Option::unwrap_or_default);
-    let preferences = load(disk, &PREFERENCES).map(Option::unwrap_or_default);
+    let preferences = preferred(disk);
     Ok(Restored {
         identity,
         fresh,
@@ -233,19 +244,25 @@ pub fn direct(carplay: Settings, phones: Phones) -> Direct {
 pub type Invited =
     Stack<Beside<Receiver, Accessory>, Usher<SourceEnd, session::Command, session::Event>>;
 
-/// 内容源的各种组装：其中对手机扮演车机的状态机可供查看。
-pub trait Receiving: Machine<Up = SourceEnd> {
-    /// 其中对手机扮演车机的状态机，供查看手机已打开的各路声音。内容源不由它构成时没有。
-    fn receiver(&self) -> Option<&Receiver>;
-}
+impl Hosting for Direct {
+    type Host = Untold;
 
-impl Receiving for Direct {
+    fn host(&self) -> &Untold {
+        &Untold
+    }
+
     fn receiver(&self) -> Option<&Receiver> {
         Some(self)
     }
 }
 
-impl Receiving for Invited {
+impl Hosting for Invited {
+    type Host = Untold;
+
+    fn host(&self) -> &Untold {
+        &Untold
+    }
+
     fn receiver(&self) -> Option<&Receiver> {
         Some(self.lower().left())
     }

@@ -5,17 +5,15 @@
 //! 下方自左至右依次是：朝手机的字节流、朝手机的数据报、配对记录的存放处、配件身份、朝车机的字节流。
 //! 车机经 Wi‑Fi 接入时（[`wireless`]），其后还有寻找车机所用的数据报与邻居。
 //!
-//! 两侧各自的组装见 [`crate::carplay`] 与 [`crate::carlife`]。
+//! 两侧各自的组装见 [`crate::carplay`] 与 [`crate::carlife`]；朝车机的一侧之外另设浏览器接收端时，
+//! 由 [`crate::browser::sharing`] 把两侧组装在一起。
 
 use std::net::IpAddr;
 
-use box_model::endpoint::SourceEnd;
 use box_session::{assemble, Assembled};
-use box_types::Machine;
 use proto_carplay::pairing::Phones;
 use proto_carplay::receiver::{self, Receiver};
 
-use crate::browser::{self, shared, Shared};
 use crate::carlife::{self, Sink};
 
 /// CarPlay 接入、CarLife 接出的转接盒。
@@ -56,24 +54,4 @@ pub fn wireless(
         Receiver::new(carplay, phones),
         carlife::wireless(car, carlife),
     )
-}
-
-/// 同 [`Wireless`]，朝车机的一侧之外另设浏览器接收端。内容源 `S` 是朝手机的一侧。
-pub type WirelessShared<S> = Assembled<S, Shared<carlife::Wireless>>;
-
-/// 同 [`wireless`]，另设浏览器接收端（见 [`crate::browser`]）：投屏按车机的要求进行，浏览器观看同一路画面；
-/// 车机不在场时浏览器独自接收。下方在朝车机的各处边界之后多出浏览器接收端的字节流。
-///
-/// `source` 是朝手机的一侧：手机经网络自行接入时是 [`crate::carplay::direct`] 给出的状态机，
-/// 手机须经配件通道邀请时是 [`crate::carplay::invited`] 给出的状态机，下方相应地多出配件通道的各处边界。
-pub fn wireless_shared<S>(
-    source: S,
-    carlife: carlife::Settings,
-    car: Option<IpAddr>,
-    browser: browser::Settings,
-) -> WirelessShared<S>
-where
-    S: Machine<Up = SourceEnd>,
-{
-    assemble(source, shared(carlife::wireless(car, carlife), browser))
 }

@@ -13,10 +13,9 @@ use box_conformance::model::peer::{CarCommand, CarEvent, PhoneEvent};
 use box_conformance::model::status::EndReason;
 use box_conformance::model::video::Size;
 use box_conformance::suite;
-use box_runtime::browser::{Settings, Shared};
+use box_runtime::browser::{sharing, Settings, Shared, Sharing};
 use box_runtime::carplay::{direct, Direct};
-use box_runtime::carplay_easyconn::{inviting_shared, InvitingShared};
-use box_runtime::easyconn::Invited;
+use box_runtime::easyconn::{invited, Invited};
 use box_runtime::presenter::Presenter;
 use box_runtime::replay::Clip;
 use box_runtime::session::{Command, Event, Origin, Side};
@@ -99,7 +98,7 @@ type Ports = Beside<
     Beside<Passthrough<Both<Streams, Streams>>, Passthrough<Streams>>,
 >;
 
-type Boxed = Stack<Ports, InvitingShared<Direct>>;
+type Boxed = Stack<Ports, Sharing<Direct, Invited>>;
 /// 已配对的虚拟 iPhone，接入之后放映一段码流。
 type Showing = Stack<Stack<Phone, phone::Interpreter>, Presenter>;
 
@@ -156,19 +155,19 @@ fn ports() -> Ports {
 }
 
 /// 手机自行接入、邀请 `car_at` 处的车机、另设浏览器接收端的转接盒。
-fn converting(car_at: IpAddr) -> InvitingShared<Direct> {
+fn converting(car_at: IpAddr) -> Sharing<Direct, Invited> {
     converting_with(car_at, Settings::on(Some(PAGE), "前排的屏"))
 }
 
 /// 同 [`converting`]，浏览器接收端的设定是 `watched`。
-fn converting_with(car_at: IpAddr, watched: Settings) -> InvitingShared<Direct> {
+fn converting_with(car_at: IpAddr, watched: Settings) -> Sharing<Direct, Invited> {
     let toward_car = sink::Settings {
         cushion: None,
         ..sink::Settings::default()
     };
     let package = "org.example.box";
     let source = direct(carplay(), paired());
-    inviting_shared(source, toward_car, car_at, package, watched)
+    sharing(source, invited(car_at, package, toward_car), watched)
 }
 
 /// 在给定的仿真中：转接盒、按 `seat` 设置的车机，以及放映大小为 `clip` 的码流的虚拟 iPhone。
