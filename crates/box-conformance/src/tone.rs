@@ -2,6 +2,9 @@
 //!
 //! 经过有损编解码的声音无法逐字节核对。编码之前是正弦波的声音，解码之后仍然是振幅相同的同一个正弦波，
 //! 其余的成分只占能量的很小一部分：用例据此判断声音是否如实送达。
+//!
+//! 仿真中的声音连续不断，整段核对（[`is_tone`]）。按真实的时钟送达的声音可能有间断：送出的一方一时未被调度，
+//! 接收的一方垫入静音或略过若干采样，其后的相位随之错开。这样的声音分段核对（[`mostly_tone`]）。
 
 use std::f32::consts::TAU;
 
@@ -9,6 +12,8 @@ use std::f32::consts::TAU;
 pub const FREQUENCY: u32 = 440;
 /// [`tone`] 给出的正弦波的振幅：满幅的一半。
 pub const AMPLITUDE: f64 = 16384.0;
+/// [`mostly_tone`] 核对时每一段的时长，以毫秒计：正弦波在其中恰有整数个周期。
+pub const SPAN_MS: u32 = 50;
 
 /// 第 `frame` 个采样帧处相位的正弦与余弦。
 fn phase(sample_rate: u32, frame: usize) -> (f64, f64) {
@@ -61,16 +66,101 @@ pub fn measured(samples: &[i16], sample_rate: u32) -> (f64, f64) {
     (amplitude, amplitude * amplitude / 2.0 / (energy / count))
 }
 
+/// 各个采样是否为 [`tone`] 给出的正弦波：振幅与之相差不到百分之五，其余的成分占能量不到百分之二。
+fn like(samples: &[i16], sample_rate: u32) -> bool {
+    let (amplitude, share) = measured(samples, sample_rate);
+    share > 0.98 && (0.95..1.05).contains(&(amplitude / AMPLITUDE))
+}
+
+/// 一段声音中第 `which` 个声道略去开头的五分之二之后的各个采样：开头是编解码器尚未稳定的部分，不计入。
+fn settled(sound: &[u8], channels: u8, which: u8) -> Vec<i16> {
+    let mut samples = channel(sound, channels, which);
+    samples.drain(..samples.len() * 2 / 5);
+    samples
+}
+
 /// 一段声音是否为 [`tone`] 给出的正弦波，每个声道均如此：振幅与之相差不到百分之五，其余的成分占能量不到
 /// 百分之二。开头的五分之二是编解码器尚未稳定的部分，不计入。
 pub fn is_tone(sound: &[u8], sample_rate: u32, channels: u8) -> bool {
-    let like = |which: u8| {
+    (0..channels).all(|which| like(&settled(sound, channels, which), sample_rate))
+}
+
+/// 各个采样与频率为 [`FREQUENCY`] 的正弦波的拟合：拟合所得的振幅，以及它在这些采样的能量中所占的比例。
+/// 各个采样不必恰为整数个周期。无从拟合（采样过少或全部为零）时二者均为零。
+pub fn fitted(samples: &[i16], sample_rate: u32) -> (f64, f64) {
+    // 最小二乘：采样写成余弦与正弦两个分量之和，解两个未知数的方程组。
+    let (mut cc, mut cs, mut ss) = (0.0, 0.0, 0.0);
+    let (mut yc, mut ys, mut energy) = (0.0, 0.0, 0.0);
+    for (frame, sample) in samples.iter().enumerate() {
+        let (sine, cosine) = phase(sample_rate, frame);
+        let sample = f64::from(*sample);
+        cc += cosine * cosine;
+        cs += cosine * sine;
+        ss += sine * sine;
+        yc += sample * cosine;
+        ys += sample * sine;
+        energy += sample * sample;
+    }
+    let determinant = cc * ss - cs * cs;
+    if energy == 0.0 || determinant.abs() < 1e-9 {
+        return (0.0, 0.0);
+    }
+    let along = (yc * ss - ys * cs) / determinant;
+    let across = (ys * cc - yc * cs) / determinant;
+    // 拟合所得的正弦波与各个采样的内积，即它所解释的能量。
+    let explained = along * yc + across * ys;
+    ((along * along + across * across).sqrt(), explained / energy)
+}
+
+/// 各个采样中相连的各段：其间以不少于 `gap` 个为零的采样分隔。分隔处的零不在任何一段之内。
+fn runs(samples: &[i16], gap: usize) -> Vec<&[i16]> {
+    let mut runs = Vec::new();
+    let (mut start, mut zeros) = (0, 0);
+    for (at, sample) in samples.iter().enumerate() {
+        if *sample != 0 {
+            zeros = 0;
+            continue;
+        }
+        zeros += 1;
+        if zeros == gap {
+            // 该段止于相连的这些零之前。
+            runs.push(samples.get(start..at + 1 - gap).unwrap_or_default());
+        }
+        if zeros >= gap {
+            start = at + 1;
+        }
+    }
+    runs.push(samples.get(start..).unwrap_or_default());
+    runs.retain(|run| !run.is_empty());
+    runs
+}
+
+/// 一段按真实的时钟送达的声音是否为 [`tone`] 给出的正弦波，每个声道均如此。
+///
+/// 垫入的静音（相连的不少于一毫秒的零）把声音分为相连的各段，静音不计；每一段再按 [`SPAN_MS`] 分为各小段，
+/// 各小段单独与正弦波拟合，标准同 [`is_tone`]，不足 [`SPAN_MS`] 的五分之一的不计。是该正弦波的各小段
+/// 须占四分之三以上，合计不少于半秒：间断所在的一小段、开头编解码器尚未稳定的一两小段不是正弦波，
+/// 其余各小段不受它们影响。
+pub fn mostly_tone(sound: &[u8], sample_rate: u32, channels: u8) -> bool {
+    let span = (sample_rate * SPAN_MS / 1000) as usize;
+    let gap = (sample_rate / 1000) as usize;
+    (0..channels).all(|which| {
         let samples = channel(sound, channels, which);
-        let settled = samples.get(samples.len() * 2 / 5..).unwrap_or_default();
-        let (amplitude, share) = measured(settled, sample_rate);
-        share > 0.98 && (0.95..1.05).contains(&(amplitude / AMPLITUDE))
-    };
-    (0..channels).all(like)
+        let (mut good, mut all) = (0, 0);
+        for run in runs(&samples, gap.max(1)) {
+            for span in run
+                .chunks(span.max(1))
+                .filter(|part| part.len() >= span / 5)
+            {
+                let (amplitude, share) = fitted(span, sample_rate);
+                all += span.len();
+                if share > 0.98 && (0.95..1.05).contains(&(amplitude / AMPLITUDE)) {
+                    good += span.len();
+                }
+            }
+        }
+        good * 2 >= sample_rate as usize && good * 4 >= all * 3
+    })
 }
 
 #[cfg(test)]
@@ -150,5 +240,126 @@ mod tests {
             .flatten()
             .collect();
         assert!(!is_tone(&lopsided, rate, 2));
+    }
+
+    #[test]
+    fn a_fit_does_not_need_whole_periods() {
+        let rate = 16_000;
+        // 任意一处起、不足一个周期到若干周期的各段，拟合所得均是该正弦波。
+        for (from, frames) in [(0, 30), (7, 55), (123, 160), (9_999, 801), (5, 3_201)] {
+            let samples = channel(&tone(rate, 1, from, frames), 1, 0);
+            let (amplitude, share) = fitted(&samples, rate);
+            assert!(
+                (amplitude / AMPLITUDE - 1.0).abs() < 0.001,
+                "{frames}：{amplitude}"
+            );
+            assert!((0.999..1.001).contains(&share), "{frames}：{share}");
+        }
+        // 无从拟合的各种情形。
+        assert_eq!(fitted(&[], rate), (0.0, 0.0));
+        assert_eq!(fitted(&[0; 100], rate), (0.0, 0.0));
+        assert_eq!(fitted(&[5], rate), (0.0, 0.0));
+        // 另一种声音：拟合所得只解释其中很小的一部分。
+        let square: Vec<i16> = (0..800)
+            .map(|at| if at / 8 % 2 == 0 { 8_000 } else { -8_000 })
+            .collect();
+        assert!(fitted(&square, rate).1 < 0.1);
+    }
+
+    #[test]
+    fn a_sound_is_split_where_silence_was_padded() {
+        let lengths = |samples: &[i16], gap| -> Vec<usize> {
+            runs(samples, gap).iter().map(|run| run.len()).collect()
+        };
+        // 不少于 3 个相连的零才是分隔；分隔处的零不属于任何一段。
+        let sound = [1, 2, 0, 0, 3, 0, 0, 0, 4, 5, 0, 0, 0, 0, 0, 6];
+        assert_eq!(lengths(&sound, 3), [5, 2, 1]);
+        assert_eq!(runs(&sound, 3)[0], [1, 2, 0, 0, 3]);
+        assert_eq!(lengths(&sound, 2), [2, 1, 2, 1]);
+        assert_eq!(lengths(&sound, 6), [16]);
+        // 开头与末尾的零；全部为零；没有采样。
+        assert_eq!(lengths(&[0, 0, 0, 7, 8, 0, 0, 0], 3), [2]);
+        assert_eq!(lengths(&[0, 0, 7, 8, 0, 0], 3), [6]);
+        assert_eq!(lengths(&[0; 9], 3), Vec::<usize>::new());
+        assert_eq!(lengths(&[], 3), Vec::<usize>::new());
+    }
+
+    #[test]
+    fn a_tone_with_gaps_is_still_mostly_the_tone() {
+        let rate = 16_000;
+        let span = (rate * SPAN_MS / 1000) as usize;
+        assert_eq!((SPAN_MS, span), (50, 800));
+        let whole = tone(rate, 1, 0, 5 * rate as usize);
+        assert!(mostly_tone(&whole, rate, 1) && is_tone(&whole, rate, 1));
+
+        // 其间三次间断：垫入一段静音、略过若干采样、重复若干采样。整段核对不再通过，分段核对通过。
+        let piece = |from: usize, frames: usize| tone(rate, 1, from, frames);
+        let silence = |frames: usize| vec![0; 2 * frames];
+        let broken = [
+            piece(0, 40_000),
+            silence(1_234),
+            piece(40_000, 9_000),
+            piece(49_777, 10_000),
+            piece(59_000, 21_000),
+        ]
+        .concat();
+        assert!(!is_tone(&broken, rate, 1));
+        assert!(mostly_tone(&broken, rate, 1));
+        // 垫入的静音再长、再多也不计：每 20 毫秒的声音之后垫入 7 毫秒的静音。
+        let padded = [piece(0, 40_000), silence(80_000), piece(40_000, 40_000)].concat();
+        assert!(mostly_tone(&padded, rate, 1));
+        let starved: Vec<u8> = (0..400)
+            .flat_map(|index| [piece(index * 320, 320), silence(112)].concat())
+            .collect();
+        assert!(!is_tone(&starved, rate, 1));
+        assert!(mostly_tone(&starved, rate, 1));
+
+        // 没有静音相隔的间断遍布各处：不是该正弦波。
+        let shredded: Vec<u8> = (0..200)
+            .flat_map(|index| piece(index * 1_000, 500))
+            .collect();
+        assert!(!mostly_tone(&shredded, rate, 1));
+        // 是正弦波的部分须占四分之三以上。
+        let square = |frames: usize| -> Vec<u8> {
+            let samples = (0..frames).map(|at| if at / 8 % 2 == 0 { 8_000i16 } else { -8_000 });
+            samples.flat_map(i16::to_le_bytes).collect()
+        };
+        let half = [piece(0, 48_000), square(48_000)].concat();
+        assert!(!mostly_tone(&half, rate, 1));
+        let most = [piece(0, 36_000), square(12_000)].concat();
+        assert!(mostly_tone(&most, rate, 1));
+        let fewer = [piece(0, 35_200), square(12_800)].concat();
+        assert!(!mostly_tone(&fewer, rate, 1));
+        // 开头尚未稳定的一两小段不妨碍其余的部分。
+        let late = [square(1_600), piece(0, 16_000)].concat();
+        assert!(mostly_tone(&late, rate, 1));
+
+        // 合计须不少于半秒。
+        let enough = piece(0, rate as usize / 2);
+        assert!(mostly_tone(&enough, rate, 1));
+        let short = piece(0, rate as usize / 2 - 1);
+        assert!(!mostly_tone(&short, rate, 1));
+        // 不足十毫秒的各段不计：每段 9 毫秒的正弦波，其间是静音。
+        let slivers: Vec<u8> = (0..1_000)
+            .flat_map(|index| [piece(index * 144, 144), silence(16)].concat())
+            .collect();
+        assert!(!mostly_tone(&slivers, rate, 1));
+        // 静音、振幅不符、频率不符的声音均不是。
+        assert!(!mostly_tone(&silence(80_000), rate, 1));
+        let quiet: Vec<u8> = channel(&whole, 1, 0)
+            .into_iter()
+            .flat_map(|sample| (sample / 2).to_le_bytes())
+            .collect();
+        assert!(!mostly_tone(&quiet, rate, 1));
+        assert!(!mostly_tone(&whole, 24_000, 1));
+        // 双声道中只要有一个声道不是。
+        let stereo = tone(rate, 2, 0, 5 * rate as usize);
+        assert!(mostly_tone(&stereo, rate, 2));
+        let lopsided: Vec<u8> = channel(&whole, 1, 0)
+            .into_iter()
+            .flat_map(|sample| [sample.to_le_bytes(), [0, 0]])
+            .flatten()
+            .collect();
+        assert!(!mostly_tone(&lopsided, rate, 2));
     }
 }

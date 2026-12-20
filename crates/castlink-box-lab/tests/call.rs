@@ -5,9 +5,9 @@
 
 use std::path::PathBuf;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use box_conformance::tone::is_tone;
+use box_conformance::tone::mostly_tone;
 use box_model::audio::{Format, Lane};
 use box_model::peer::{CarEvent, PhoneEvent};
 use castlink_box_lab::{car, phone, role, run, Role};
@@ -24,6 +24,13 @@ const SPEECH: Format = Format {
 };
 /// 一秒的声音的字节数。
 const SECOND_OF_SPEECH: usize = 32_000;
+
+/// 时长 `ran` 之内按实际的速率送出的声音至多有多少字节，另计十分之一秒的余量。
+///
+/// 时长须是实际经过的，而不是要求各方运行的：机器繁忙时各方实际运行得更久。
+fn at_most(ran: Duration) -> usize {
+    (ran.as_millis() as usize + 100) * SECOND_OF_SPEECH / 1000
+}
 
 /// 以 4 字节起始码分隔的各个单元。
 fn stream(units: &[&[u8]]) -> Vec<u8> {
@@ -63,9 +70,9 @@ fn on_a_call_the_voices_pass_both_ways_through_the_box_and_the_run_log_tells_eac
         let Role::Car(options) = parsed(&["car", "--box", "127.0.0.1", "--seconds", "8"]) else {
             panic!("应当是车机");
         };
-        let mut seen = Vec::new();
+        let (mut seen, began) = (Vec::new(), Instant::now());
         car(options, |event| seen.push(event.clone())).expect("虚拟车机可以运行");
-        seen
+        (seen, began.elapsed())
     });
     // 虚拟手机：放映的同时进行一次通话，以通话的用途送出对方的声音，并使用车机的麦克风。
     // 它稍晚开始：转接盒其时已在监听。
@@ -89,9 +96,9 @@ fn on_a_call_the_voices_pass_both_ways_through_the_box_and_the_run_log_tells_eac
         let Role::Phone(options) = parsed(&words) else {
             panic!("应当是手机");
         };
-        let mut seen = Vec::new();
+        let (mut seen, began) = (Vec::new(), Instant::now());
         phone(options, |event| seen.push(event.clone())).expect("虚拟手机可以运行");
-        seen
+        (seen, began.elapsed())
     });
     let words = [
         "convert",
@@ -112,8 +119,8 @@ fn on_a_call_the_voices_pass_both_ways_through_the_box_and_the_run_log_tells_eac
         &mut out,
         &mut err,
     );
-    let observed = calling.join().expect("虚拟手机正常结束");
-    let seen = driving.join().expect("虚拟车机正常结束");
+    let (observed, phone_ran) = calling.join().expect("虚拟手机正常结束");
+    let (seen, car_ran) = driving.join().expect("虚拟车机正常结束");
     let out = String::from_utf8(out).expect("是文字");
     let told: Vec<&str> = out.lines().collect();
 
@@ -155,10 +162,9 @@ fn on_a_call_the_voices_pass_both_ways_through_the_box_and_the_run_log_tells_eac
         .copied()
         .collect();
     let far = sounding(&far);
-    // 不少于一秒；手机运行了 6 秒，各段按实际的速率送出，因此不多于 6 秒。
-    let lasting = SECOND_OF_SPEECH..=6 * SECOND_OF_SPEECH;
-    assert!(lasting.contains(&far.len()), "共 {} 个字节", far.len());
-    assert!(is_tone(far, SPEECH.sample_rate, SPEECH.channels));
+    // 各段按实际的速率送出：不多于车机运行的时长所能容纳的；其中是正弦波的部分不少于半秒。
+    assert!(far.len() <= at_most(car_ran), "共 {} 个字节", far.len());
+    assert!(mostly_tone(far, SPEECH.sample_rate, SPEECH.channels));
 
     // 手机：转接盒给出了画面；收到的麦克风的声音是车机送出的正弦波。
     let planned = |event: &PhoneEvent| matches!(event, PhoneEvent::Planned { .. });
@@ -172,6 +178,6 @@ fn on_a_call_the_voices_pass_both_ways_through_the_box_and_the_run_log_tells_eac
         .flatten()
         .copied()
         .collect();
-    assert!(lasting.contains(&near.len()), "共 {} 个字节", near.len());
-    assert!(is_tone(&near, SPEECH.sample_rate, SPEECH.channels));
+    assert!(near.len() <= at_most(phone_ran), "共 {} 个字节", near.len());
+    assert!(mostly_tone(&near, SPEECH.sample_rate, SPEECH.channels));
 }
