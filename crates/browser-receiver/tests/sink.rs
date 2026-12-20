@@ -18,8 +18,8 @@ use box_types::{Input, InputOf, Instant, Machine, Output, Segments, Strict, Top}
 use browser_receiver::fmp4::{self, Track};
 use browser_receiver::page;
 use browser_receiver::sink::{
-    fitted, Browser, Settings, KEYFRAME_EVERY, LINGER, MOST_CONNECTIONS, MOST_MESSAGE,
-    MOST_POINTERS, MOST_UNSENT, MOST_VIEWERS, PATIENCE, SILENCE,
+    accepted, fitted, Browser, Settings, COMMON, KEYFRAME_EVERY, LINGER, MOST_CONNECTIONS,
+    MOST_MESSAGE, MOST_POINTERS, MOST_UNSENT, MOST_VIEWERS, PATIENCE, SILENCE,
 };
 use browser_receiver::wire::View;
 use bytes::{Bytes, BytesMut};
@@ -530,12 +530,16 @@ fn the_first_viewer_to_be_ready_brings_the_offer() {
     let offer = offered(&reported);
     let video = offer.video.as_ref().expect("有画面");
     assert_eq!(video.codecs, [Codec::H264]);
+    // 首先是窗口的大小；内容源无法提供它时，是几种常见的大小之一。
+    let sized = |width, height| Size { width, height };
     assert_eq!(
         video.sizes,
-        [Size {
-            width: 1280,
-            height: 800
-        }]
+        [
+            sized(1280, 800),
+            sized(1280, 720),
+            sized(1920, 1080),
+            sized(800, 480)
+        ]
     );
     assert_eq!(video.max_frame_rate, 30);
     let pcm = |sample_rate, channels| Format {
@@ -574,11 +578,11 @@ fn a_window_that_is_too_small_gets_the_smallest_picture() {
     let reported = driven.reported();
     let video = offered(&reported).video.as_ref().expect("有画面");
     assert_eq!(
-        video.sizes,
-        [Size {
+        video.sizes[0],
+        Size {
             width: 320,
             height: 320
-        }]
+        }
     );
 }
 
@@ -637,6 +641,51 @@ fn the_picture_is_sized_to_the_window_within_the_largest_size() {
         321,
     );
     assert_eq!((odd.width, odd.height), (320, 320));
+}
+
+#[test]
+fn common_sizes_follow_the_size_of_the_window_in_the_order_of_preference() {
+    let sized = |width, height| Size { width, height };
+    let most = sized(1920, 1080);
+    let (small, middle, large) = (sized(800, 480), sized(1280, 720), sized(1920, 1080));
+    assert_eq!(COMMON, [small, middle, large]);
+    let listed = |view: Option<(u32, u32)>, most| {
+        let view = view.map(|(width, height)| View { width, height });
+        accepted(view, most, 320)
+    };
+    // 首先是按窗口得出的大小；其后有一边不小于它的各种由小到大，余下的由大到小。
+    assert_eq!(
+        listed(Some((1200, 600)), most),
+        [sized(1200, 600), middle, large, small]
+    );
+    assert_eq!(
+        listed(Some((700, 400)), most),
+        [sized(700, 400), small, middle, large]
+    );
+    assert_eq!(
+        listed(Some((1900, 1000)), most),
+        [sized(1900, 1000), large, middle, small]
+    );
+    // 只要有一边不小于：竖放的窗口按比例缩小为宽 540、高 1080，各种大小的宽均不小于它。
+    assert_eq!(
+        listed(Some((1000, 2000)), most),
+        [sized(540, 1080), small, middle, large]
+    );
+    // 一边恰好相等时视为不小于。
+    assert_eq!(
+        listed(Some((800, 600)), most),
+        [sized(800, 600), small, middle, large]
+    );
+    // 按窗口得出的大小恰是其中一种时不重复列出；没有给出窗口时即是上限。
+    assert_eq!(listed(Some((1280, 720)), most), [middle, large, small]);
+    assert_eq!(listed(None, most), [large, middle, small]);
+    // 超出上限的各种不列出：上限小于最小的一种时只有按窗口得出的大小。
+    assert_eq!(
+        listed(Some((1200, 600)), sized(1280, 720)),
+        [sized(1200, 600), middle, small]
+    );
+    assert_eq!(listed(None, sized(1000, 720)), [sized(1000, 720), small]);
+    assert_eq!(listed(None, sized(640, 360)), [sized(640, 360)]);
 }
 
 #[test]

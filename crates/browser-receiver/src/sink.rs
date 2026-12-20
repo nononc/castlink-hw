@@ -16,9 +16,10 @@
 //! 无法借一个解析到本机的域名读取画面。升级的请求带有 `Origin` 时，它须与 `Host` 指向同一处。
 //!
 //! 观众发来的第一条消息（[`Inbound::Ready`]）给出它解码的途径与窗口的大小。此前没有观众时，向上层
-//! 报告一次能力（[`SinkNotice::Offer`]）：画面的大小取该观众的窗口，按比例缩小到设定的大小之内；
-//! 其后到来的观众沿用已定的大小，由页面缩放。计划中画面的大小不是报告的大小时（计划由另一个接收端
-//! 决定）同样由页面缩放。会话下达计划与内容之后：
+//! 报告一次能力（[`SinkNotice::Offer`]）：画面的大小首先取该观众的窗口，按比例缩小到设定的大小之内；
+//! 内容源无法提供该大小时（有的协议只有固定的几种画面大小），可以是几种常见的大小之一（见 [`accepted`]），
+//! 由页面缩放到窗口之内。其后到来的观众沿用已定的大小，同样由页面缩放。计划中画面的大小由另一个接收端
+//! 决定时亦然。会话下达计划与内容之后：
 //!
 //! - 画面的配置到达时，向每个观众告知格式；以分片的 MP4 播放的观众另得到初始化段（见 [`crate::fmp4`]）。
 //! - 每个观众自一个关键帧起接收画面。观众到来时、它需要关键帧时，向上层请求一个关键帧。
@@ -144,6 +145,42 @@ pub fn fitted(view: Option<View>, most: Size, least: u16) -> Size {
         width: even(scaled_wide, most.width),
         height: even(scaled_tall, most.height),
     }
+}
+
+/// 只有固定的几种画面大小的内容源通常也能提供的大小，由小到大。
+pub const COMMON: [Size; 3] = [
+    Size {
+        width: 800,
+        height: 480,
+    },
+    Size {
+        width: 1280,
+        height: 720,
+    },
+    Size {
+        width: 1920,
+        height: 1080,
+    },
+];
+
+/// 接收端可以接收的各种画面大小，依优先的次序。
+///
+/// 首先是按窗口得出的大小（见 [`fitted`]）。其后是 [`COMMON`] 中不超出 `most` 的各种，由页面缩放到窗口之内：
+/// 有一边不小于按窗口得出的大小的（显示时不必放大）在前，由小到大；其余的在后，由大到小。
+pub fn accepted(view: Option<View>, most: Size, least: u16) -> Vec<Size> {
+    let wanted = fitted(view, most, least);
+    let within = |size: &Size| size.width <= most.width && size.height <= most.height;
+    let enough = |size: &Size| size.width >= wanted.width || size.height >= wanted.height;
+    let common = COMMON
+        .iter()
+        .filter(|size| within(size) && **size != wanted);
+    let larger = common.clone().filter(|size| enough(size));
+    let smaller = common.rev().filter(|size| !enough(size));
+    core::iter::once(&wanted)
+        .chain(larger)
+        .chain(smaller)
+        .copied()
+        .collect()
 }
 
 /// 一个观众处于按下状态的一个触点。
@@ -348,7 +385,7 @@ impl Browser {
         self.outputs.push_back(Output::Below(close));
     }
 
-    /// 向上层报告的能力：画面的大小由 `view` 得出；各路声音为未压缩的若干种格式；没有麦克风；只有触控。
+    /// 向上层报告的能力：画面可取的各种大小由 `view` 得出；各路声音为未压缩的若干种格式；没有麦克风；只有触控。
     fn offer(&self, view: Option<View>) -> SinkOffer {
         let pcm = |sample_rate, channels| Format {
             sample_rate,
@@ -358,7 +395,7 @@ impl Browser {
         SinkOffer {
             video: Some(VideoWanted {
                 codecs: Vec::from([Codec::H264]),
-                sizes: Vec::from([fitted(view, self.settings.size, 320)]),
+                sizes: accepted(view, self.settings.size, 320),
                 max_frame_rate: self.settings.frame_rate,
             }),
             audio: PerLane {
