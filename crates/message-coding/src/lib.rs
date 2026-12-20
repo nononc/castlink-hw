@@ -192,9 +192,12 @@ impl<'a> Fields<'a> {
 }
 
 /// 写出正文。各个方法依次追加一个字段；编号不在允许的范围之内的字段不被写出。
+///
+/// 通常写在自行分配的一段内存之中（[`Writer::new`]），写完之后取得正文（[`Writer::finish`]）。
+/// 反复写出的短小正文可以写在调用方给出的缓冲之中（[`Writer::onto`]）：缓冲的容量足够时不分配内存。
 #[derive(Debug, Default)]
-pub struct Writer {
-    out: BytesMut,
+pub struct Writer<B = BytesMut> {
+    out: B,
 }
 
 impl Writer {
@@ -202,6 +205,20 @@ impl Writer {
         Writer::default()
     }
 
+    /// 写出的正文。
+    pub fn finish(self) -> Bytes {
+        self.out.freeze()
+    }
+}
+
+impl<'a> Writer<&'a mut BytesMut> {
+    /// 在 `out` 已有的内容之后写出。
+    pub fn onto(out: &'a mut BytesMut) -> Self {
+        Writer { out }
+    }
+}
+
+impl<B: BufMut> Writer<B> {
     fn varint(&mut self, mut value: u64) {
         loop {
             let low = (value & 0x7F) as u8;
@@ -273,10 +290,5 @@ impl Writer {
             group.varint(value);
         }
         self.message(number, group)
-    }
-
-    /// 写出的正文。
-    pub fn finish(self) -> Bytes {
-        self.out.freeze()
     }
 }

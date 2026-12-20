@@ -1,0 +1,33 @@
+[package]
+name = "proto-androidauto"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+aes-gcm.workspace = true
+box-entropy.workspace = true
+box-model.workspace = true
+box-types.workspace = true
+bytes.workspace = true
+chacha20poly1305.workspace = true
+hmac.workspace = true
+message-coding.workspace = true
+p256.workspace = true
+rsa.workspace = true
+rustls.workspace = true
+sha2.workspace = true
+spin.workspace = true
+video-framing.workspace = true
+x25519-dalek.workspace = true
+
+[dev-dependencies]
+box-budget.workspace = true
+box-conformance.workspace = true
+box-sim.workspace = true
+# 用例中与之对接的另一份实现：rustls 带缓冲的接口，算法取自另一家的胶水。
+rustls = { workspace = true, features = ["std"] }
+rustls-rustcrypto.workspace = true
+
+[lints]
+workspace = true

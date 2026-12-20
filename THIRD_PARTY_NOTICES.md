@@ -5,7 +5,7 @@
 
 ## 依赖
 
-下表列出 `Cargo.lock` 中的全部第三方包及其各自声明的许可。可以接受的许可是 MIT、Apache-2.0、BSD-3-Clause 与
+下表列出 `Cargo.lock` 中的全部第三方包及其各自声明的许可。可以接受的许可是 MIT、Apache-2.0、BSD-3-Clause、ISC 与
 Unicode-3.0：许可表达式中由 `OR` 连接的各项有一项可以接受即可，由 `AND` 连接的各项须全部可以接受。
 门禁核对此表与 `Cargo.lock` 一致，并核对每个包的许可可以接受。依赖有增减或升级时，用以下命令重新生成此表：
 
@@ -17,19 +17,23 @@ tools/toolchain.sh cargo run --package xtask -- notices --table
 | --- | --- | --- |
 | `aead` | 0.6.1 | MIT OR Apache-2.0 |
 | `aes` | 0.9.4 | MIT OR Apache-2.0 |
+| `aes-gcm` | 0.11.1 | Apache-2.0 OR MIT |
 | `autocfg` | 1.5.2 | Apache-2.0 OR MIT |
 | `base16ct` | 0.2.0 | Apache-2.0 OR MIT |
 | `base16ct` | 1.0.0 | Apache-2.0 OR MIT |
+| `base64ct` | 1.8.3 | Apache-2.0 OR MIT |
 | `bitflags` | 2.13.2 | MIT OR Apache-2.0 |
 | `block-buffer` | 0.10.4 | MIT OR Apache-2.0 |
 | `block-buffer` | 0.12.2 | MIT OR Apache-2.0 |
 | `bumpalo` | 3.20.4 | MIT OR Apache-2.0 |
 | `bytes` | 1.12.2 | MIT |
+| `cc` | 1.15.0 | MIT OR Apache-2.0 |
 | `cfg-if` | 1.0.5 | MIT OR Apache-2.0 |
 | `chacha20` | 0.10.2 | MIT OR Apache-2.0 |
 | `chacha20poly1305` | 0.11.0 | Apache-2.0 OR MIT |
 | `cipher` | 0.5.2 | MIT OR Apache-2.0 |
 | `cmov` | 0.5.4 | Apache-2.0 OR MIT |
+| `const-oid` | 0.10.3 | Apache-2.0 OR MIT |
 | `const-oid` | 0.9.6 | Apache-2.0 OR MIT |
 | `cpubits` | 0.1.1 | MIT OR Apache-2.0 |
 | `cpufeatures` | 0.2.17 | MIT OR Apache-2.0 |
@@ -38,25 +42,36 @@ tools/toolchain.sh cargo run --package xtask -- notices --table
 | `crypto-bigint` | 0.7.12 | Apache-2.0 OR MIT |
 | `crypto-common` | 0.1.6 | MIT OR Apache-2.0 |
 | `crypto-common` | 0.2.2 | MIT OR Apache-2.0 |
+| `crypto-primes` | 0.7.2 | Apache-2.0 OR MIT |
+| `ctr` | 0.10.1 | MIT OR Apache-2.0 |
 | `ctutils` | 0.4.9 | Apache-2.0 OR MIT |
 | `curve25519-dalek` | 5.1.0 | BSD-3-Clause |
 | `curve25519-dalek-derive` | 0.1.1 | MIT/Apache-2.0 |
 | `der` | 0.7.10 | Apache-2.0 OR MIT |
+| `der` | 0.8.3 | Apache-2.0 OR MIT |
 | `digest` | 0.10.7 | MIT OR Apache-2.0 |
 | `digest` | 0.11.3 | MIT OR Apache-2.0 |
 | `ecdsa` | 0.16.9 | Apache-2.0 OR MIT |
+| `ecdsa` | 0.17.1 | Apache-2.0 OR MIT |
 | `ed25519` | 3.0.0 | Apache-2.0 OR MIT |
 | `ed25519-dalek` | 3.0.0 | BSD-3-Clause |
 | `elliptic-curve` | 0.13.8 | Apache-2.0 OR MIT |
+| `elliptic-curve` | 0.14.3 | Apache-2.0 OR MIT |
 | `endi` | 1.1.1 | MIT |
 | `errno` | 0.3.15 | MIT OR Apache-2.0 |
 | `ff` | 0.13.1 | MIT/Apache-2.0 |
+| `ff` | 0.14.0 | MIT/Apache-2.0 |
 | `fiat-crypto` | 0.3.0 | MIT OR Apache-2.0 OR BSD-1-Clause |
+| `find-msvc-tools` | 0.1.18 | MIT OR Apache-2.0 |
 | `futures-core` | 0.3.34 | MIT OR Apache-2.0 |
 | `futures-task` | 0.3.34 | MIT OR Apache-2.0 |
 | `futures-util` | 0.3.34 | MIT OR Apache-2.0 |
 | `generic-array` | 0.14.9 | MIT |
+| `getrandom` | 0.2.17 | MIT OR Apache-2.0 |
+| `getrandom` | 0.4.4 | MIT OR Apache-2.0 |
+| `ghash` | 0.6.0 | Apache-2.0 OR MIT |
 | `group` | 0.13.0 | MIT/Apache-2.0 |
+| `group` | 0.14.0 | MIT/Apache-2.0 |
 | `hex` | 0.4.3 | MIT OR Apache-2.0 |
 | `hkdf` | 0.13.0 | MIT OR Apache-2.0 |
 | `hmac` | 0.12.1 | MIT OR Apache-2.0 |
@@ -73,20 +88,39 @@ tools/toolchain.sh cargo run --package xtask -- notices --table
 | `memchr` | 2.8.4 | Unlicense OR MIT |
 | `mio` | 1.2.6 | MIT |
 | `num-traits` | 0.2.19 | MIT OR Apache-2.0 |
+| `once_cell` | 1.21.4 | MIT OR Apache-2.0 |
 | `opus-rs` | 0.1.42 | BSD-3-Clause |
 | `p256` | 0.13.2 | Apache-2.0 OR MIT |
+| `p256` | 0.14.0 | Apache-2.0 OR MIT |
+| `p384` | 0.14.0 | Apache-2.0 OR MIT |
+| `paste` | 1.0.15 | MIT OR Apache-2.0 |
+| `pem-rfc7468` | 1.0.0 | Apache-2.0 OR MIT |
 | `pin-project-lite` | 0.2.19 | Apache-2.0 OR MIT |
+| `pkcs1` | 0.8.0 | Apache-2.0 OR MIT |
+| `pkcs8` | 0.11.0 | Apache-2.0 OR MIT |
 | `poly1305` | 0.9.1 | Apache-2.0 OR MIT |
+| `polyval` | 0.7.3 | Apache-2.0 OR MIT |
+| `primefield` | 0.14.0 | Apache-2.0 OR MIT |
 | `primeorder` | 0.13.6 | Apache-2.0 OR MIT |
+| `primeorder` | 0.14.0 | Apache-2.0 OR MIT |
 | `proc-macro2` | 1.0.107 | MIT OR Apache-2.0 |
 | `quote` | 1.0.47 | MIT OR Apache-2.0 |
+| `r-efi` | 7.2.0 | MIT OR Apache-2.0 OR LGPL-2.1-or-later |
 | `rand_core` | 0.10.1 | MIT OR Apache-2.0 |
 | `rand_core` | 0.6.4 | MIT OR Apache-2.0 |
 | `rfc6979` | 0.4.0 | Apache-2.0 OR MIT |
+| `rfc6979` | 0.6.0 | Apache-2.0 OR MIT |
+| `ring` | 0.17.14 | Apache-2.0 AND ISC |
+| `rsa` | 0.10.0 | MIT OR Apache-2.0 |
 | `rustc_version` | 0.4.1 | MIT OR Apache-2.0 |
 | `rustix` | 1.1.6 | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT |
+| `rustls` | 0.23.49 | Apache-2.0 OR ISC OR MIT |
+| `rustls-pki-types` | 1.16.0 | MIT OR Apache-2.0 |
+| `rustls-rustcrypto` | 0.1.0-pre.0 | MIT OR Apache-2.0 |
+| `rustls-webpki` | 0.103.17 | ISC |
 | `rustversion` | 1.0.23 | MIT OR Apache-2.0 |
 | `sec1` | 0.7.3 | Apache-2.0 OR MIT |
+| `sec1` | 0.8.1 | Apache-2.0 OR MIT |
 | `semver` | 1.0.28 | MIT OR Apache-2.0 |
 | `serde` | 1.0.230 | MIT OR Apache-2.0 |
 | `serde_core` | 1.0.230 | MIT OR Apache-2.0 |
@@ -97,16 +131,20 @@ tools/toolchain.sh cargo run --package xtask -- notices --table
 | `sha1` | 0.11.0 | MIT OR Apache-2.0 |
 | `sha2` | 0.10.9 | MIT OR Apache-2.0 |
 | `sha2` | 0.11.3 | MIT OR Apache-2.0 |
+| `shlex` | 2.0.1 | MIT OR Apache-2.0 |
 | `signature` | 2.2.0 | Apache-2.0 OR MIT |
 | `signature` | 3.0.0 | Apache-2.0 OR MIT |
 | `slab` | 0.4.12 | MIT |
 | `socket2` | 0.6.7 | MIT OR Apache-2.0 |
+| `spin` | 0.10.1 | MIT |
+| `spki` | 0.8.1 | Apache-2.0 OR MIT |
 | `subtle` | 2.6.1 | BSD-3-Clause |
 | `syn` | 2.0.119 | MIT OR Apache-2.0 |
 | `syn` | 3.0.10 | MIT OR Apache-2.0 |
 | `typenum` | 1.20.1 | MIT OR Apache-2.0 |
 | `unicode-ident` | 1.0.27 | (MIT OR Apache-2.0) AND Unicode-3.0 |
 | `universal-hash` | 0.6.1 | MIT OR Apache-2.0 |
+| `untrusted` | 0.9.0 | ISC |
 | `uuid` | 1.29.3 | Apache-2.0 OR MIT |
 | `version_check` | 0.9.5 | MIT/Apache-2.0 |
 | `wasi` | 0.11.1+wasi-snapshot-preview1 | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT |
@@ -115,8 +153,19 @@ tools/toolchain.sh cargo run --package xtask -- notices --table
 | `wasm-bindgen-macro-support` | 0.2.130 | MIT OR Apache-2.0 |
 | `wasm-bindgen-shared` | 0.2.130 | MIT OR Apache-2.0 |
 | `windows-link` | 0.2.1 | MIT OR Apache-2.0 |
+| `windows-sys` | 0.52.0 | MIT OR Apache-2.0 |
 | `windows-sys` | 0.61.2 | MIT OR Apache-2.0 |
+| `windows-targets` | 0.52.6 | MIT OR Apache-2.0 |
+| `windows_aarch64_gnullvm` | 0.52.6 | MIT OR Apache-2.0 |
+| `windows_aarch64_msvc` | 0.52.6 | MIT OR Apache-2.0 |
+| `windows_i686_gnu` | 0.52.6 | MIT OR Apache-2.0 |
+| `windows_i686_gnullvm` | 0.52.6 | MIT OR Apache-2.0 |
+| `windows_i686_msvc` | 0.52.6 | MIT OR Apache-2.0 |
+| `windows_x86_64_gnu` | 0.52.6 | MIT OR Apache-2.0 |
+| `windows_x86_64_gnullvm` | 0.52.6 | MIT OR Apache-2.0 |
+| `windows_x86_64_msvc` | 0.52.6 | MIT OR Apache-2.0 |
 | `winnow` | 1.0.5 | MIT |
+| `wnaf` | 0.14.1 | Apache-2.0 OR MIT |
 | `x25519-dalek` | 3.0.0 | BSD-3-Clause |
 | `zbus` | 6.7.0 | MIT |
 | `zbus_macros` | 6.7.0 | MIT |
@@ -388,6 +437,35 @@ tools/toolchain.sh cargo run --package xtask -- notices --table
   Copyright (C) 2014 Mikkel Kamstrup Erlandsen <mikkel.kamstrup@xamarin.com>
   SPDX-License-Identifier: GPL-2.0-only OR GPL-3.0-only
   ```
+
+- `crates/proto-androidauto/src/` 之下的 `wire.rs`（帧头、各个标志、消息在一帧所能承载之处的拆分、加密的帧中
+  各项长度的含义）参照 aasdk（<https://github.com/opencardev/aasdk>，GPL-3.0-or-later）的 `src/Messenger/` 之下的
+  `FrameHeader.cpp`、`FrameSize.cpp`、`MessageInStream.cpp` 与 `MessageOutStream.cpp` 写成；`message.rs`
+  （各个消息号、正文中各字段的编号与各项取值）参照 aa-proxy-rs（<https://github.com/aa-proxy/aa-proxy-rs>，GPL-2.0）的
+  `src/protos/protos.proto` 与 aasdk 的 `src/Channel/` 写成；`source.rs`（版本、握手与各项服务的先后，握手的字节
+  装在控制通道的消息中、握手中车机是发起的一方，哪些消息不加密，各条通道上各条消息的往来与对每一段数据的确认）
+  参照 aasdk 的 `src/Channel/` 与 `src/Messenger/Cryptor.cpp` 写成，其中请求关键帧的做法（接连告知两种画面的焦点）
+  参照 aa-proxy-rs 的 `src/display.rs`，声音的未确认段数上限取自 android-auto
+  （<https://github.com/uglyoldbob/android-auto>，LGPL-3.0-or-later）的 `src/mediaaudio.rs`。
+  上述各项目实现的是车机一侧，或居于车机与手机之间；此处的 `phone.rs` 是按手机一侧的行为另行写成的虚拟手机，
+  供仿真与用例使用。各文件沿用的是线上的格式与往来的次序，没有沿用其中的代码。aasdk 的源文件的文件头中的
+  版权与许可声明如下，署名因文件而异；aa-proxy-rs 与 android-auto 的源文件没有文件头，许可见各自的 `Cargo.toml`：
+
+  ```text
+  // This file is part of aasdk library project.
+  // Copyright (C) 2018 f1x.studio (Michal Szwaj)
+  // Copyright (C) 2024 CubeOne (Simon Dean - simon.dean@cubeone.co.uk)
+  //
+  // aasdk is free software: you can redistribute it and/or modify
+  // it under the terms of the GNU General Public License as published by
+  // the Free Software Foundation; either version 3 of the License, or
+  // (at your option) any later version.
+  ```
+
+  `crates/proto-androidauto/src/secure/provider.rs`（把 RustCrypto 的各个包接入 rustls 规定的接口：握手的消息
+  加密时随机数与附加数据的构成，密钥交换与签名的接入）参照 rustls-rustcrypto
+  （<https://github.com/RustCrypto/rustls-rustcrypto>，MIT OR Apache-2.0）的 `src/` 写成；
+  `crates/proto-androidauto/tests/secure.rs` 以该包充当握手的另一方，核对二者互通。
 
 - `crates/audio-coding/tests/support/reference.rs` 中的各个包与对照的采样由 libopus
   （<https://opus-codec.org>，BSD-3-Clause）经 FFmpeg 对一段正弦波编码、解码生成。

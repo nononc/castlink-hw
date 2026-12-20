@@ -40,7 +40,7 @@ pub const UNTRUSTED_INPUT_LINTS: &[&str] = &[
 ];
 
 /// 第三方依赖可以采用的许可。依赖的许可表达式中有一个可选项全部由这些许可组成即可。
-pub const ALLOWED_LICENSES: &[&str] = &["MIT", "Apache-2.0", "BSD-3-Clause", "Unicode-3.0"];
+pub const ALLOWED_LICENSES: &[&str] = &["MIT", "Apache-2.0", "BSD-3-Clause", "ISC", "Unicode-3.0"];
 
 /// 不得出现在中立 crate 源码中的词，比较时不区分大小写。
 pub const PROTOCOL_WORDS: &[&str] = &[

@@ -1,6 +1,7 @@
 //! 消息正文的编码：对照该编码的公开文档中的例子，以及任意的字节。
 
 use box_sim::Rng;
+use bytes::BytesMut;
 use message_coding::{Fields, Malformed, Value, Writer, MOST_FIELD};
 
 fn parsed(body: &[u8]) -> Fields<'_> {
@@ -128,6 +129,32 @@ fn a_nested_message_is_written_as_its_bytes() {
         .sint(0, 1)
         .finish();
     assert!(refused.is_empty());
+}
+
+#[test]
+fn a_body_can_be_written_after_what_a_buffer_already_holds() {
+    let inner = || Writer::new().number(1, 150);
+    let alone = Writer::new()
+        .number(1, 150)
+        .text(2, "x")
+        .message(3, inner())
+        .packed(4, [1, 300])
+        .finish();
+    let mut buffer = BytesMut::from(&b"head"[..]);
+    Writer::onto(&mut buffer)
+        .number(1, 150)
+        .text(2, "x")
+        .message(3, inner())
+        .packed(4, [1, 300]);
+    assert_eq!(&buffer[..4], b"head");
+    assert_eq!(buffer[4..], alone[..]);
+
+    // 清空之后再次写出时沿用原有的内存。
+    let place = buffer.as_ptr();
+    buffer.clear();
+    Writer::onto(&mut buffer).sint(1, -1).flag(2, true);
+    assert_eq!(&buffer[..], [0x08, 0x01, 0x10, 0x01]);
+    assert_eq!(buffer.as_ptr(), place);
 }
 
 #[test]

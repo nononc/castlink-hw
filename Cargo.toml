@@ -15,6 +15,7 @@ members = [
     "crates/video-framing",
     "crates/audio-coding",
     "crates/message-coding",
+    "crates/proto-androidauto",
     "crates/proto-carlife",
     "crates/proto-carplay",
     "crates/proto-easyconn",
@@ -54,6 +55,7 @@ box-supervisor = { path = "crates/box-supervisor" }
 box-types = { path = "crates/box-types" }
 browser-receiver = { path = "crates/browser-receiver" }
 aes = { version = "0.9", default-features = false }
+aes-gcm = { version = "0.11", default-features = false, features = ["aes", "zeroize"] }
 audio-coding = { path = "crates/audio-coding" }
 bytes = { version = "1", default-features = false }
 castlink-box = { path = "crates/castlink-box" }
@@ -61,6 +63,7 @@ chacha20poly1305 = { version = "0.11", default-features = false }
 crypto-bigint = { version = "0.7", default-features = false, features = ["zeroize"] }
 ed25519-dalek = { version = "3", default-features = false, features = ["zeroize"] }
 hkdf = { version = "0.13", default-features = false }
+hmac = { version = "0.13", default-features = false }
 sha1 = { version = "0.11", default-features = false }
 sha2 = { version = "0.11", default-features = false }
 link-iap2 = { path = "crates/link-iap2" }
@@ -72,11 +75,16 @@ message-coding = { path = "crates/message-coding" }
 mfi-identity = { path = "crates/mfi-identity" }
 mio = { version = "1", features = ["net", "os-ext", "os-poll"] }
 opus-rs = { version = "=0.1.42", default-features = false }
+p256 = { version = "0.14", default-features = false, features = ["alloc", "ecdh"] }
 proto-carlife = { path = "crates/proto-carlife" }
 proto-carplay = { path = "crates/proto-carplay" }
 proto-easyconn = { path = "crates/proto-easyconn" }
+rsa = { version = "0.10", default-features = false, features = ["encoding", "pkcs1v15"] }
+rustls = { version = "0.23.49", default-features = false, features = ["tls12"] }
+rustls-rustcrypto = { version = "=0.1.0-pre.0", default-features = false, features = ["std", "tls12"] }
 serde_json = { version = "1", default-features = false, features = ["alloc"] }
 socket2 = "0.6"
+spin = { version = "0.10", default-features = false, features = ["mutex", "spin_mutex"] }
 video-framing = { path = "crates/video-framing" }
 x25519-dalek = { version = "3", default-features = false, features = ["static_secrets", "zeroize"] }
 zeroize = { version = "1", default-features = false }
