@@ -70,6 +70,7 @@ md-5 = { version = "0.11", default-features = false }
 mfi-identity = { path = "crates/mfi-identity" }
 mio = { version = "1", features = ["net", "os-ext", "os-poll"] }
 opus-rs = { version = "=0.1.42", default-features = false }
+proto-carlife = { path = "crates/proto-carlife" }
 proto-carplay = { path = "crates/proto-carplay" }
 proto-easyconn = { path = "crates/proto-easyconn" }
 serde_json = { version = "1", default-features = false, features = ["alloc"] }

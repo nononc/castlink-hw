@@ -17,6 +17,7 @@ link-http.workspace = true
 link-iap2.workspace = true
 link-mdns.workspace = true
 link-usbmux.workspace = true
+proto-carlife.workspace = true
 proto-carplay.workspace = true
 proto-easyconn.workspace = true
 video-framing.workspace = true
