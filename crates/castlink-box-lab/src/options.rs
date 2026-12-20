@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use box_model::video::Size;
 use box_runtime::replay::Clip;
+use castlink_box::config::CarProtocol;
 
 /// 命令行的用法。
 pub const USAGE: &str = "用法：
@@ -14,9 +15,12 @@ pub const USAGE: &str = "用法：
                      [--package <包名>]
   castlink-box-lab convert --car <地址> --data <目录> --seconds <秒数> [--package <包名>] [--pin <口令>] \
                      [--announce <本机的地址>] [--browser <端口>|off]
+  castlink-box-lab convert --protocol carlife --car <地址> --data <目录> --seconds <秒数> [--pin <口令>] \
+                     [--announce <本机的地址>] [--browser <端口>|off]
   castlink-box-lab phone   --box <地址> --clip <文件> --size <宽>x<高> --fps <帧率> --seconds <秒数> \
                      [--pin <口令>] [--sound media|call]
-  castlink-box-lab car     --box <地址> --seconds <秒数> [--announce <本机的地址>]";
+  castlink-box-lab car     --box <地址> --seconds <秒数> [--announce <本机的地址>]
+  castlink-box-lab car     --protocol carlife --seconds <秒数>";
 /// 未指定时邀请中报告的应用包名。
 pub const PACKAGE: &str = "org.castlink.box";
 /// 未指定时的配对口令。
@@ -36,11 +40,13 @@ pub struct Play {
     pub duration: Duration,
 }
 
-/// CarPlay 接入、亿连接出：等待手机接入，邀请亿连车机，把手机的内容转给车机。
+/// CarPlay 接入、亿连或 CarLife 接出：等待手机接入，使车机接入，把手机的内容转给车机。
 pub struct Convert {
+    /// 车机一侧的协议。
+    pub protocol: CarProtocol,
     /// 车机的地址。
     pub car: IpAddr,
-    /// 邀请中报告的应用包名。
+    /// 亿连的邀请中报告的应用包名。
     pub package: String,
     /// 保存配件的身份与已配对的手机的目录，须已存在。
     pub data: PathBuf,
@@ -79,12 +85,19 @@ pub struct Car {
     pub duration: Duration,
 }
 
+/// 虚拟 CarLife 车机：等待转接盒发出的数据报，连接发出它的地址，接收画面与声音。
+pub struct CarLifeCar {
+    /// 运行的时长。
+    pub duration: Duration,
+}
+
 /// 一次运行的用途及其参数。
 pub enum Role {
     Play(Play),
     Convert(Convert),
     Phone(Phone),
     Car(Car),
+    CarLifeCar(CarLifeCar),
 }
 
 /// 命令行中成对出现的 `--名称 值`。各项被读取之后从中移除，最后剩余的即为该用途不接受的参数。
@@ -136,6 +149,15 @@ impl Given {
                 Ok(port) if port != 0 => Ok(Some(port)),
                 _ => Err("浏览器接收端的端口应当是 1 至 65535 的整数，或 off".to_string()),
             },
+        }
+    }
+
+    /// `--protocol` 给出的车机一侧的协议：没有该项或取值为 `easyconn` 时是亿连，取值为 `carlife` 时是 CarLife。
+    fn protocol(&mut self) -> Result<CarProtocol, String> {
+        match self.optional("protocol").as_deref() {
+            None | Some("easyconn") => Ok(CarProtocol::EasyConn),
+            Some("carlife") => Ok(CarProtocol::CarLife),
+            Some(_) => Err("车机一侧的协议应当是 easyconn 或 carlife".to_string()),
         }
     }
 
@@ -193,9 +215,16 @@ fn play(given: &mut Given) -> Result<Role, String> {
 }
 
 fn convert(given: &mut Given) -> Result<Role, String> {
+    let protocol = given.protocol()?;
+    // 应用包名只用于亿连的邀请：车机一侧是其他协议时不接受该项。
+    let package = match protocol {
+        CarProtocol::EasyConn => given.optional("package"),
+        CarProtocol::CarLife => None,
+    };
     Ok(Role::Convert(Convert {
+        protocol,
         car: given.address("car", "车机")?,
-        package: given.optional("package").unwrap_or(PACKAGE.to_string()),
+        package: package.unwrap_or(PACKAGE.to_string()),
         data: given.needed("data")?.into(),
         pin: given.optional("pin").unwrap_or(PIN.to_string()),
         announce: given.announce()?,
@@ -215,6 +244,11 @@ fn phone(given: &mut Given) -> Result<Role, String> {
 }
 
 fn car(given: &mut Given) -> Result<Role, String> {
+    // CarLife 的车机由转接盒发出的数据报得知转接盒的地址，也不公布服务：只接受运行的时长。
+    if given.protocol()? == CarProtocol::CarLife {
+        let duration = given.duration()?;
+        return Ok(Role::CarLifeCar(CarLifeCar { duration }));
+    }
     Ok(Role::Car(Car {
         boxed: given.address("box", "转接盒")?,
         announce: given.announce()?,

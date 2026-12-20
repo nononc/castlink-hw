@@ -294,6 +294,7 @@ dependencies = [
  "box-types",
  "castlink-box",
  "link-mdns",
+ "proto-carlife",
  "proto-carplay",
  "proto-easyconn",
 ]

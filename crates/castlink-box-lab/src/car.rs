@@ -1,6 +1,8 @@
-//! 一台虚拟亿连车机，经真实的套接字运行：等待邀请，反向连接转接盒，接收画面与声音。
+//! 虚拟车机，经真实的套接字运行：接入转接盒，接收画面与声音；转接盒请求麦克风的声音期间送出一段正弦波。
 //!
-//! 给出公布所用的地址时，它在所处的网络上公布车机的服务，转接盒据此找到它；多播经该地址所在的接口收发。
+//! - 虚拟亿连车机（[`car`]）等待邀请，反向连接转接盒。给出公布所用的地址时，它在所处的网络上公布车机的服务，
+//!   转接盒据此找到它；多播经该地址所在的接口收发。
+//! - 虚拟 CarLife 车机（[`carlife_car`]）等待转接盒发出的数据报，连接发出它的地址。
 
 use std::io;
 use std::time::Duration;
@@ -8,13 +10,15 @@ use std::time::Duration;
 use adapters_linux::{entropy, Reactor};
 use box_conformance::tone::tone;
 use box_model::peer::{CarCommand, CarEvent};
+use box_ports::Port;
 use box_runtime::discovery::{Command, Host, Responder, Service};
 use box_runtime::driver::Driver;
-use box_types::{Beside, Either, Stack};
+use box_types::{Beside, Boundary, Either, Machine, Never, NoticeOf, RequestOf, Stack};
+use proto_carlife::head_unit::{self as carlife, Awaiting};
 use proto_easyconn::head_unit::{Car as Virtual, Interpreter, Manner};
 use proto_easyconn::{discovery, invite};
 
-use crate::options::Car;
+use crate::options::{Car, CarLifeCar};
 
 /// 公布的服务的实例名称。
 pub const INSTANCE: &str = "EasyConn";
@@ -37,12 +41,12 @@ const VOICE_RATE: u32 = 16_000;
 const VOICE_FRAMES: usize = 320;
 const VOICE_EVERY: Duration = Duration::from_millis(20);
 
-/// 运行虚拟车机，持续 `options.duration`；它观察到的每一件事交给 `report`。
+/// 运行虚拟亿连车机，持续 `options.duration`；它观察到的每一件事交给 `report`。
 ///
 /// 转接盒请求麦克风的声音期间，它每 20 毫秒送出一段 440 赫兹的正弦波（16 千赫、单声道），各段首尾相接。
 ///
 /// 监听的端口无法绑定、多播组无法加入时 panic；反应器或端口无法创建时返回错误。
-pub fn car(options: Car, mut report: impl FnMut(&CarEvent)) -> io::Result<()> {
+pub fn car(options: Car, report: impl FnMut(&CarEvent)) -> io::Result<()> {
     let reactor = Reactor::new()?;
     let manner = Manner::default();
     let interpreter = Interpreter::new(&manner);
@@ -62,26 +66,61 @@ pub fn car(options: Car, mut report: impl FnMut(&CarEvent)) -> io::Result<()> {
         let service = service();
         driver.command(Either::Right(Command::Publish { host, service }));
     }
-    let end = driver.now() + options.duration;
+    // 公布服务的一方只在服务无法公布时上报，此处公布的服务总是可以公布。
+    let seen = |event| match event {
+        Either::Left(event) => Some(event),
+        Either::Right(_) => None,
+    };
+    attend(driver, options.duration, Either::Left, seen, report);
+    Ok(())
+}
+
+/// 运行虚拟 CarLife 车机，持续 `options.duration`；它观察到的每一件事交给 `report`。
+///
+/// 它在数据报端口上等待：转接盒发出的数据报到达时，连接发出它的地址。转接盒请求麦克风的声音期间，
+/// 它送出的声音同 [`car`]。
+///
+/// 数据报端口无法绑定时 panic；反应器或端口无法创建时返回错误。
+pub fn carlife_car(options: CarLifeCar, report: impl FnMut(&CarEvent)) -> io::Result<()> {
+    let reactor = Reactor::new()?;
+    let machine = Awaiting::new(carlife::Manner::default());
+    let ports = (reactor.streams()?, reactor.datagrams());
+    let mut driver = Driver::new(machine, ports, reactor);
+    driver.command(CarCommand::Arrive);
+    attend(driver, options.duration, |command| command, Some, report);
+    Ok(())
+}
+
+/// 运行接在端口上的虚拟车机，持续 `duration`；它观察到的每一件事交给 `report`。
+/// `command` 把对虚拟车机下达的命令写成该状态机接受的命令，`seen` 自它上报的事件中取出虚拟车机观察到的事。
+///
+/// 转接盒请求麦克风的声音期间，每 20 毫秒送出一段 440 赫兹的正弦波（16 千赫、单声道），各段首尾相接。
+fn attend<M, P>(
+    mut driver: Driver<M, P, Reactor>,
+    duration: Duration,
+    command: impl Fn(CarCommand) -> RequestOf<M::Up>,
+    seen: impl Fn(NoticeOf<M::Up>) -> Option<CarEvent>,
+    mut report: impl FnMut(&CarEvent),
+) where
+    M: Machine<Up: Boundary<Lane: Never>>,
+    P: Port<M::Down>,
+{
+    let end = driver.now() + duration;
     // 转接盒请求麦克风的声音期间：已送出的采样帧数，以及下一段应当送出的时刻。
     let mut speaking = None;
     while driver.now() < end {
         let now = driver.now();
         if let Some((spoken, due)) = speaking.as_mut().filter(|(_, due)| *due <= now) {
             let voice = tone(VOICE_RATE, 1, *spoken, VOICE_FRAMES);
-            driver.command(Either::Left(CarCommand::Speak(voice)));
+            driver.command(command(CarCommand::Speak(voice)));
             (*spoken, *due) = (*spoken + VOICE_FRAMES, *due + VOICE_EVERY);
         }
         driver.turn_until(speaking.map_or(end, |(_, due)| end.min(due)));
-        for event in driver.take_events() {
-            // 公布服务的一方只在服务无法公布时上报，此处公布的服务总是可以公布。
-            if let Either::Left(event) = event {
-                if let CarEvent::Listening(listening) = event {
-                    speaking = listening.then(|| (0, driver.now()));
-                }
-                report(&event);
+        for event in driver.take_events().into_iter().filter_map(&seen) {
+            if let CarEvent::Listening(listening) = event {
+                speaking = listening.then(|| (0, driver.now()));
             }
+            report(&event);
         }
     }
-    Ok(())
 }

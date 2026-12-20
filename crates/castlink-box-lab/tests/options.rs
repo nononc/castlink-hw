@@ -4,6 +4,7 @@ use std::net::{IpAddr, Ipv4Addr};
 use std::path::PathBuf;
 use std::time::Duration;
 
+use castlink_box::config::CarProtocol;
 use castlink_box_lab::{role, run, Convert, Phone, Play, Role, BROWSER, PACKAGE, PIN, USAGE};
 
 /// 一段可以回放的码流：参数集与一个关键帧。
@@ -390,4 +391,83 @@ fn a_command_line_for_the_car_says_where_the_box_is_and_may_ask_to_announce() {
     assert_eq!(reason(given(&["--clip", "x"])), "无法识别的参数 --clip");
     let missing = role(["car", "--seconds", "20"].into_iter().map(str::to_string));
     assert_eq!(reason(missing), "缺少 --box");
+}
+
+#[test]
+fn the_protocol_toward_the_car_is_easyconn_unless_carlife_is_asked_for() {
+    let clip = clip("protocol.h264", STREAM);
+    let converting = |more: &[&'static str]| {
+        let words = [
+            "convert",
+            "--car",
+            "192.0.2.7",
+            "--data",
+            "kept",
+            "--seconds",
+            "5",
+        ];
+        parsed(&[&words[..], more].concat())
+    };
+
+    assert_eq!(convert(converting(&[])).protocol, CarProtocol::EasyConn);
+    let named = convert(converting(&["--protocol", "easyconn"]));
+    assert_eq!(named.protocol, CarProtocol::EasyConn);
+    let carlife = convert(converting(&["--protocol", "carlife"]));
+    assert_eq!(carlife.protocol, CarProtocol::CarLife);
+    assert_eq!(carlife.car, address("192.0.2.7"));
+    for unknown in ["CarLife", "hicar", ""] {
+        assert_eq!(
+            reason(converting(&["--protocol", unknown])),
+            "车机一侧的协议应当是 easyconn 或 carlife",
+            "{unknown}"
+        );
+    }
+    // 应用包名只用于亿连的邀请：以 CarLife 接出时不接受该项。
+    let packaged = ["--protocol", "carlife", "--package", "org.example.box"];
+    assert_eq!(reason(converting(&packaged)), "无法识别的参数 --package");
+    let packaged = ["--protocol", "easyconn", "--package", "org.example.box"];
+    assert_eq!(convert(converting(&packaged)).package, "org.example.box");
+
+    // 其余用途没有朝车机的一侧可选。
+    for purpose in ["play", "phone"] {
+        let mut words = vec![purpose, "--protocol", "carlife"];
+        words.extend(
+            needed(purpose, &clip)
+                .into_iter()
+                .flat_map(<[&str; 2]>::from),
+        );
+        assert_eq!(
+            reason(parsed(&words)),
+            "无法识别的参数 --protocol",
+            "{purpose}"
+        );
+    }
+}
+
+#[test]
+fn a_carlife_car_takes_only_how_long_it_runs() {
+    let given = |more: &[&'static str]| {
+        let words = ["car", "--protocol", "carlife"];
+        parsed(&[&words[..], more].concat())
+    };
+
+    let Ok(Role::CarLifeCar(car)) = given(&["--seconds", "20"]) else {
+        panic!("应当得出虚拟 CarLife 车机的参数");
+    };
+    assert_eq!(car.duration, Duration::from_secs(20));
+    assert_eq!(reason(given(&[])), "缺少 --seconds");
+    // 它由转接盒发出的数据报得知转接盒的地址，也不公布服务。
+    for (name, value) in [("--box", "192.0.2.1"), ("--announce", "192.0.2.2")] {
+        assert_eq!(
+            reason(given(&["--seconds", "20", name, value])),
+            format!("无法识别的参数 {name}")
+        );
+    }
+
+    // 写明亿连时仍是虚拟亿连车机；其他取值不被采用。
+    let easyconn = ["car", "--protocol", "easyconn", "--box", "192.0.2.1"];
+    let easyconn = parsed(&[&easyconn[..], &["--seconds", "20"]].concat());
+    assert!(matches!(easyconn, Ok(Role::Car(_))));
+    let unknown = parsed(&["car", "--protocol", "hicar", "--seconds", "20"]);
+    assert_eq!(reason(unknown), "车机一侧的协议应当是 easyconn 或 carlife");
 }

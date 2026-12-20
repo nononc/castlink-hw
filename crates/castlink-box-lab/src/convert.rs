@@ -1,10 +1,10 @@
-//! CarPlay 接入、亿连接出，经真实的套接字运行：所运行的即装到设备上的转接盒（见 `castlink_box`），
+//! CarPlay 接入、亿连或 CarLife 接出，经真实的套接字运行：所运行的即装到设备上的转接盒（见 `castlink_box`），
 //! 各项设定取联调所用的固定值与命令行给出的参数。
 
 use std::io;
 
 use box_runtime::journal::Seen;
-use castlink_box::config::{CarProtocol, HOST};
+use castlink_box::config::HOST;
 use castlink_box::{serve, Config};
 
 use crate::options::Convert;
@@ -16,7 +16,8 @@ const DEVICE_ID: &str = "02:00:5E:10:00:01";
 /// 报告给手机的屏幕物理宽度，单位为毫米。
 const WIDTH_MM: u16 = 300;
 
-/// 等待手机接入、邀请车机并转换，持续 `options.duration`；其间得知的每一件事交给 `report`。
+/// 等待手机接入、使车机接入并转换，持续 `options.duration`；其间得知的每一件事交给 `report`。
+/// 车机一侧的协议是亿连时邀请 `options.car` 处的车机，是 CarLife 时向该地址发出数据报。
 /// `options.announce` 给出了地址时，以该地址在网络上公布服务；`options.browser` 给出了端口时，
 /// 在该端口上提供浏览器接收端。
 ///
@@ -27,7 +28,7 @@ pub fn convert(options: Convert, report: impl FnMut(Seen)) -> io::Result<()> {
         device_id: DEVICE_ID.to_string(),
         pin: options.pin,
         data: options.data,
-        car_protocol: CarProtocol::EasyConn,
+        car_protocol: options.protocol,
         car: Some(options.car),
         neighbours: None,
         package: options.package,

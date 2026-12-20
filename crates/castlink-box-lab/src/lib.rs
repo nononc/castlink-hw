@@ -6,11 +6,13 @@
 //! - `convert`：CarPlay 接入、亿连接出。等待手机接入，邀请亿连车机，把手机的内容转给车机；
 //!   配件的身份与已配对的手机保存在给定的目录中；给出 `--announce` 时在网络上公布服务，手机据此找到转接盒；
 //!   另在一个端口上提供浏览器接收端（`--browser`，默认提供），以浏览器打开即可观看投屏。
+//!   `--protocol carlife` 时以 CarLife 接出：向车机发出数据报，车机由此找到转接盒。
 //! - `phone`：一部虚拟 iPhone。接入转接盒，放映一段码流与一段声音。声音默认是以媒体的用途送出的音调；
 //!   `--sound call` 时是一次通话：以通话的用途送出对方的声音，并使用车机的麦克风，收到的麦克风声音
 //!   每满一秒写出一行。
 //! - `car`：一台虚拟亿连车机。等待邀请，反向连接转接盒，接收画面与声音；转接盒请求麦克风的声音期间
 //!   送出一段正弦波；给出 `--announce` 时在网络上公布车机的服务，转接盒据此找到它。
+//!   `--protocol carlife` 时是一台虚拟 CarLife 车机：等待转接盒发出的数据报，连接发出它的地址。
 //!
 //! 车机可以是真实的车机应用，也可以是 `car`；`phone` 面对的转接盒可以是 `convert`，也可以是装到设备上的
 //! 可执行文件。
@@ -27,9 +29,11 @@ use box_model::peer::{CarEvent, PhoneEvent};
 use box_runtime::journal::{lines, Seen};
 use box_runtime::session::Event;
 
-pub use car::{car, service, HOST, INSTANCE};
+pub use car::{car, carlife_car, service, HOST, INSTANCE};
 pub use convert::convert;
-pub use options::{role, Car, Convert, Phone, Play, Role, BROWSER, PACKAGE, PIN, USAGE};
+pub use options::{
+    role, Car, CarLifeCar, Convert, Phone, Play, Role, BROWSER, PACKAGE, PIN, USAGE,
+};
 pub use phone::phone;
 pub use play::play;
 
@@ -117,6 +121,7 @@ pub fn run(
             phone(options, |event| reached |= observe(out, &mut voice, event))
         }
         Role::Car(options) => car(options, |event| reached |= witness(out, event)),
+        Role::CarLifeCar(options) => carlife_car(options, |event| reached |= witness(out, event)),
     };
     match ran {
         Ok(()) if reached => 0,
