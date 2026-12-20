@@ -12,6 +12,7 @@ box-types.workspace = true
 bytes.workspace = true
 crypto-bigint = { workspace = true, features = ["alloc"] }
 md-5.workspace = true
+message-coding.workspace = true
 video-framing.workspace = true
 
 [dev-dependencies]

@@ -1,10 +1,10 @@
 //! 各种消息的正文：对照逐字节写出的例子，以及缺失、越界与多余的字段。
 
+use message_coding::{Malformed, Writer};
 use proto_carlife::message::{
     self, car, key, phone, Action, Contact, Contacts, Device, Encoder, Feature, FrameRate, Matched,
     Module, Pcm, Pressed, Sound, Spot, Version, MOST_CONTACTS, MOST_LISTED, MOST_TEXT,
 };
-use proto_carlife::proto::{Malformed, Writer};
 use proto_carlife::wire::{from_car, Channel};
 
 /// 车机发出的各个消息号及其所在的通道。

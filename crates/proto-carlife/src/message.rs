@@ -1,6 +1,6 @@
 //! CarLife 的各种消息：消息号，以及正文的读写。
 //!
-//! 正文采用 [`crate::proto`] 的编码，画面与声音的数据除外：它们的正文即是数据本身。
+//! 正文采用 `message_coding` 的编码，画面与声音的数据除外：它们的正文即是数据本身。
 //! 读取时必需的字段缺失、取值为负或超出范围，均视为格式不符；未知的字段被略过。
 //!
 //! 各个消息号、正文中各字段的编号、车机各项功能的名称与按键的键码参照 Apollo-DuerOS 中车机一侧的实现写成；
@@ -12,8 +12,8 @@ use alloc::vec::Vec;
 
 use bytes::Bytes;
 
-use crate::proto::{Fields, Malformed, Writer};
 use crate::wire::Channel;
+use message_coding::{Fields, Malformed, Writer};
 
 /// 车机发出的消息的消息号。
 pub mod car {
@@ -593,7 +593,7 @@ pub struct Contact {
 
 /// 全部触点的位置，连同一个动作码（含义同 [`Action`]）。
 ///
-/// 正文不采用 [`crate::proto`] 的编码：4 字节大端的动作码，其后每个触点 5 字节
+/// 正文不采用 `message_coding` 的编码：4 字节大端的动作码，其后每个触点 5 字节
 /// （编号 1 字节，横、纵坐标各 2 字节大端）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Contacts {

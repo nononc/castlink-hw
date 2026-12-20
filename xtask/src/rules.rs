@@ -105,6 +105,8 @@ pub const RULES: &[Rule] = &[
     parser("audio-coding", &[]),
     // 由种子生成随机字节的来源：各协议共用，不依赖工作区内的其他 crate。
     core("box-entropy", &[]),
+    // 消息正文的编码：解析对端发来的正文，正文采用该编码的各协议共用，不依赖工作区内的其他 crate。
+    parser("message-coding", &[]),
     // 协议之间互不依赖；协议与链路互不依赖。
     parser(
         "proto-*",
@@ -114,6 +116,7 @@ pub const RULES: &[Rule] = &[
             "box-entropy",
             "video-framing",
             "audio-coding",
+            "message-coding",
         ],
     ),
     parser("link-*", &["box-types"]),

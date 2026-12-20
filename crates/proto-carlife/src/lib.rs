@@ -24,7 +24,6 @@ pub mod cipher;
 pub mod head_unit;
 pub mod key;
 pub mod message;
-pub mod proto;
 pub mod sink;
 pub mod video;
 pub mod wire;

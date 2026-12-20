@@ -14,6 +14,7 @@ members = [
     "crates/box-supervisor",
     "crates/video-framing",
     "crates/audio-coding",
+    "crates/message-coding",
     "crates/proto-carlife",
     "crates/proto-carplay",
     "crates/proto-easyconn",
@@ -67,6 +68,7 @@ link-http = { path = "crates/link-http" }
 link-mdns = { path = "crates/link-mdns" }
 link-usbmux = { path = "crates/link-usbmux" }
 md-5 = { version = "0.11", default-features = false }
+message-coding = { path = "crates/message-coding" }
 mfi-identity = { path = "crates/mfi-identity" }
 mio = { version = "1", features = ["net", "os-ext", "os-poll"] }
 opus-rs = { version = "=0.1.42", default-features = false }

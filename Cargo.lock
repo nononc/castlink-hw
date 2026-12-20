@@ -767,6 +767,14 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4566d79b1fa17cb1520b5ec00f8d8865b2121b8e2e27a6ebbac504f45d86eb36"
 
 [[package]]
+name = "message-coding"
+version = "0.1.0"
+dependencies = [
+ "box-sim",
+ "bytes",
+]
+
+[[package]]
 name = "mfi-identity"
 version = "0.1.0"
 dependencies = [
@@ -866,6 +874,7 @@ dependencies = [
  "bytes",
  "crypto-bigint 0.7.12",
  "md-5",
+ "message-coding",
  "video-framing",
 ]
 

@@ -1,7 +1,7 @@
 //! 消息正文的编码：对照该编码的公开文档中的例子，以及任意的字节。
 
 use box_sim::Rng;
-use proto_carlife::proto::{Fields, Malformed, Value, Writer, MOST_FIELD};
+use message_coding::{Fields, Malformed, Value, Writer, MOST_FIELD};
 
 fn parsed(body: &[u8]) -> Fields<'_> {
     Fields::parse(body).expect("正文合乎编码")
@@ -46,6 +46,88 @@ fn a_negative_number_takes_ten_bytes_and_reads_back_negative() {
         let body = Writer::new().int(5, value).finish();
         assert_eq!(parsed(&body).int(5), Some(value));
     }
+}
+
+#[test]
+fn a_zigzag_number_alternates_between_the_signs() {
+    // 公开文档中的对照：0、-1、1、-2、最大与最小的 32 位整数。
+    let cases: [(i32, u64); 6] = [
+        (0, 0),
+        (-1, 1),
+        (1, 2),
+        (-2, 3),
+        (i32::MAX, 4_294_967_294),
+        (i32::MIN, 4_294_967_295),
+    ];
+    for (value, written) in cases {
+        let body = Writer::new().sint(1, value).finish();
+        assert_eq!(body, Writer::new().number(1, written).finish(), "{value}");
+        assert_eq!(parsed(&body).sint(1), Some(value));
+    }
+    // 绝对值较小的负数只占一个字节，按补码写出时占十个字节。
+    assert_eq!(&Writer::new().sint(1, -1).finish()[..], [0x08, 0x01]);
+    // 只取低 32 位：高位上的内容不改变读出的取值。
+    let wide = Writer::new().number(1, (7 << 32) | 3).finish();
+    assert_eq!(parsed(&wide).sint(1), Some(-2));
+    assert_eq!(parsed(&[]).sint(1), None);
+}
+
+#[test]
+fn repeated_numbers_are_read_whether_written_one_by_one_or_packed() {
+    // 公开文档中的例子：编号 4，成组写出的 3、270、86942。
+    let packed = Writer::new().packed(4, [3, 270, 86_942]).finish();
+    assert_eq!(
+        &packed[..],
+        [0x22, 0x06, 0x03, 0x8E, 0x02, 0x9E, 0xA7, 0x05]
+    );
+    let numbers = |body: &[u8]| parsed(body).numbers(4).collect::<Vec<_>>();
+    assert_eq!(numbers(&packed), [3, 270, 86_942]);
+
+    let single = Writer::new()
+        .number(4, 3)
+        .number(5, 9)
+        .number(4, 270)
+        .finish();
+    assert_eq!(numbers(&single), [3, 270]);
+
+    // 两种写法混用时，依出现的先后。
+    let mixed = Writer::new()
+        .number(4, 1)
+        .packed(4, [2, 3])
+        .number(4, 4)
+        .packed(4, [])
+        .packed(4, [5])
+        .finish();
+    assert_eq!(numbers(&mixed), [1, 2, 3, 4, 5]);
+
+    // 成组的一段中不完整的整数及其后的字节不予读取；其后的字段仍然读取。
+    let torn = Writer::new()
+        .bytes(4, &[0x07, 0x80])
+        .number(4, 8)
+        .bytes(4, &[0x80])
+        .bytes(4, &[0x80, 0x09])
+        .finish();
+    assert_eq!(numbers(&torn), [7, 8, 9 << 7]);
+
+    assert_eq!(numbers(&[]), [] as [u64; 0]);
+    assert_eq!(parsed(&packed).numbers(5).count(), 0);
+}
+
+#[test]
+fn a_nested_message_is_written_as_its_bytes() {
+    let inner = || Writer::new().number(1, 150).text(2, "x");
+    let nested = Writer::new().message(3, inner()).finish();
+    assert_eq!(nested, Writer::new().bytes(3, &inner().finish()).finish());
+    let read = parsed(parsed(&nested).bytes(3).expect("有嵌套的消息"));
+    assert_eq!((read.number(1), read.text(2)), (Some(150), Some("x")));
+
+    // 编号不在允许的范围之内时，嵌套的消息与成组的整数均不写出。
+    let refused = Writer::new()
+        .message(0, inner())
+        .packed(MOST_FIELD + 1, [1])
+        .sint(0, 1)
+        .finish();
+    assert!(refused.is_empty());
 }
 
 #[test]
@@ -243,10 +325,13 @@ fn arbitrary_bytes_are_refused_or_read_without_reaching_past_the_end() {
             let _ = (
                 fields.number(number),
                 fields.int(number),
+                fields.sint(number),
                 fields.count(number),
                 fields.text(number),
                 fields.each(number).count(),
             );
+            let numbers: u64 = fields.numbers(number).map(|_| 1).sum();
+            assert!(numbers <= body.len() as u64);
         }
     }
     assert!(

@@ -337,9 +337,9 @@ tools/toolchain.sh cargo run --package xtask -- notices --table
   `Tests/EasyConnProtocolTests/EasyConnTouchTests.swift`。CastLink 的该文件注明其中两处（业务端口命令 `0x40010`
   的解码、坐标反映射）改写自 DashCast.Ford，此处未使用这两部分。
 
-- `crates/proto-carlife/src/` 之下的 `wire.rs`、`proto.rs`、`message.rs` 分别参照 CastLink
+- `crates/proto-carlife/src/` 之下的 `wire.rs`、`message.rs` 与 `crates/message-coding/src/lib.rs` 分别参照 CastLink
   （<https://github.com/nononc/castlink>，AGPL-3.0）的 `Sources/Protocols/CarLifeProtocol/` 之下的
-  `CarLifeFraming.swift`、`CarLifeProto.swift`、`CarLifeSession.swift` 写成。其中第一个与第三个文件的开头注明
+  `CarLifeFraming.swift`、`CarLifeSession.swift`、`CarLifeProto.swift` 写成。其中前两个文件的开头注明
   其做法对照 CarWithin 与 OpenXPlay 的实现；CastLink 的 `THIRD_PARTY_NOTICES.md` 记载这三个文件改写自
   CarWithin（<https://github.com/xmz28/CarWithin>）的 `App/CarLifeOutput.swift`，后者的文件头原文如下：
 
