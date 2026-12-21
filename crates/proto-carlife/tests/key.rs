@@ -6,8 +6,8 @@ use box_entropy::Random;
 use box_sim::Rng;
 use proto_carlife::cipher::KEY;
 use proto_carlife::key::{
-    decode, encode, exchange, generate, PublicKey, Unusable, LEAST_MODULUS, MOST_EXPONENT,
-    MOST_MODULUS, MOST_TEXT,
+    decode, encode, exchange, generate, Private, PublicKey, Unusable, LEAST_MODULUS, MODULUS_BITS,
+    MOST_EXPONENT, MOST_MODULUS, MOST_TEXT,
 };
 
 const SPKI_1024: &str =
@@ -136,6 +136,12 @@ fn cycling(cycle: &'static [u8]) -> impl Random {
             at += 1;
         }
     })
+}
+
+/// 由一把确定的测试随机数充当的随机字节的来源：相同的种子给出相同的字节串。
+fn seeded(seed: u64) -> impl Random {
+    let mut rng = Rng::new(seed);
+    source(move |out: &mut [u8]| out.copy_from_slice(&rng.bytes(out.len())))
 }
 
 /// 一个 DER 元素。
@@ -373,6 +379,54 @@ fn the_exchange_gives_the_key_and_the_text_for_the_car() {
     assert_eq!(decode(&text, MOST_TEXT), Some(sealed));
 
     assert_eq!(exchange("不是公钥", &mut counting(1)), Err(Unusable));
+}
+
+#[test]
+fn a_generated_key_gives_a_public_key_the_phone_can_read_and_recovers_what_it_seals() {
+    let car = Private::generate(&mut seeded(61)).expect("密钥可以生成");
+    let text = car.public_text().expect("公钥可以写出");
+
+    // 手机可以读取这把公钥，其模数恰为约定的位数。
+    let public = PublicKey::from_text(&text).expect("公钥可以使用");
+    assert_eq!(public.size(), MODULUS_BITS / 8);
+
+    // 手机据此生成内容加密的密钥、封好交回；车机以私钥还原，得到同一把密钥。
+    let (secret, sealed) = exchange(&text, &mut counting(1)).expect("公钥可以使用");
+    assert_eq!(car.unseal(&sealed), Some(secret));
+}
+
+#[test]
+fn the_same_seed_gives_the_same_key_and_another_seed_a_different_one() {
+    let text = |seed| {
+        Private::generate(&mut seeded(seed))
+            .expect("密钥可以生成")
+            .public_text()
+            .expect("公钥可以写出")
+    };
+    assert_eq!(text(61), text(61));
+    assert_ne!(text(61), text(62));
+}
+
+#[test]
+fn only_a_sealed_text_that_recovers_to_a_key_of_the_right_length_is_accepted() {
+    let car = Private::generate(&mut seeded(63)).expect("密钥可以生成");
+    let text = car.public_text().expect("公钥可以写出");
+    let public = PublicKey::from_text(&text).expect("公钥可以使用");
+    let seal = |plain: &[u8]| encode(&public.encrypt(plain, &mut counting(1)).expect("明文不过长"));
+
+    // 恰为 16 个字符的密钥：还原得到它本身。
+    let secret = *b"0123456789abcdef";
+    assert_eq!(car.unseal(&seal(&secret)), Some(secret));
+
+    // 还原所得不是 16 个字符：空明文、15 个字符、17 个字符都不是密钥。
+    assert_eq!(car.unseal(&seal(&[])), None);
+    assert_eq!(car.unseal(&seal(b"0123456789abcde")), None);
+    assert_eq!(car.unseal(&seal(b"0123456789abcdefg")), None);
+    // 还原所得不是一段文本：含有不成字符的字节。
+    assert_eq!(car.unseal(&seal(&[0xFF; KEY])), None);
+    // 文本不是 base64，或密文与模数不等长：一概没有结果。
+    assert_eq!(car.unseal("不是文本"), None);
+    assert_eq!(car.unseal(&encode(&[0x11; 200])), None);
 }
 
 #[test]

@@ -1019,6 +1019,7 @@ dependencies = [
  "crypto-bigint",
  "md-5",
  "message-coding",
+ "rsa",
  "video-framing",
 ]
 

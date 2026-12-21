@@ -18,6 +18,8 @@ use alloc::vec::Vec;
 use box_entropy::Random;
 use crypto_bigint::modular::{BoxedMontyForm, BoxedMontyParams};
 use crypto_bigint::{BoxedUint, Odd};
+use rsa::pkcs8::EncodePublicKey;
+use rsa::rand_core::{TryCryptoRng, TryRng};
 
 use crate::cipher::KEY;
 
@@ -318,4 +320,67 @@ pub fn exchange(public: &str, random: &mut dyn Random) -> Result<([u8; KEY], Str
     let key = generate(&mut *random);
     let sealed = public.encrypt(&key, random)?;
     Ok((key, encode(&sealed)))
+}
+
+/// 车机一侧 RSA 密钥的位数：交给手机的公钥是一把 2048 位的 RSA 公钥。
+pub const MODULUS_BITS: usize = 2048;
+
+/// 把随机字节的来源接入 RSA 密钥生成所要求的随机数接口。
+struct Rng<'a>(&'a mut dyn Random);
+
+impl Rng<'_> {
+    fn word<const N: usize>(&mut self) -> [u8; N] {
+        let mut word = [0; N];
+        self.0.fill(&mut word);
+        word
+    }
+}
+
+impl TryRng for Rng<'_> {
+    type Error = core::convert::Infallible;
+
+    fn try_next_u32(&mut self) -> Result<u32, Self::Error> {
+        Ok(u32::from_le_bytes(self.word()))
+    }
+
+    fn try_next_u64(&mut self) -> Result<u64, Self::Error> {
+        Ok(u64::from_le_bytes(self.word()))
+    }
+
+    fn try_fill_bytes(&mut self, out: &mut [u8]) -> Result<(), Self::Error> {
+        self.0.fill(out);
+        Ok(())
+    }
+}
+
+impl TryCryptoRng for Rng<'_> {}
+
+/// 车机一侧内容加密的 RSA 私钥：向手机给出公钥，还原手机以该公钥加密之后交来的内容加密密钥。
+///
+/// 转接盒对车机扮演手机，此处扮演的却是加密中车机的一方：密钥由手机生成，车机出示公钥、以私钥还原。
+/// 私钥每次现生成，不写出、不落盘。
+#[derive(Clone)]
+pub struct Private(rsa::PrivateKey);
+
+impl Private {
+    /// 生成一把 [`MODULUS_BITS`] 位的 RSA 私钥。随机字节的来源失常、密钥无法生成时没有。
+    pub fn generate(random: &mut dyn Random) -> Option<Private> {
+        let key = rsa::PrivateKey::new(&mut Rng(random), MODULUS_BITS).ok()?;
+        Some(Private(key))
+    }
+
+    /// 交给手机的公钥文本：X.509 的公钥结构，DER 编码之后按 base64 写出，不折行。
+    pub fn public_text(&self) -> Option<String> {
+        let der = self.0.to_public_key().to_public_key_der().ok()?;
+        Some(encode(der.as_bytes()))
+    }
+
+    /// 还原手机以本密钥的公钥加密、写成文本交来的内容加密密钥。车机把还原所得的字节当作一段文本保存，
+    /// 使用时取该文本的字节。文本不是 base64、密文无法还原、或还原所得不是 [`KEY`] 个字符的文本时没有结果。
+    pub fn unseal(&self, text: &str) -> Option<[u8; KEY]> {
+        let sealed = decode(text, MOST_TEXT)?;
+        let plain = self.0.decrypt(rsa::Pkcs1v15Encrypt, &sealed).ok()?;
+        let text = core::str::from_utf8(&plain).ok()?;
+        <[u8; KEY]>::try_from(text.as_bytes()).ok()
+    }
 }
