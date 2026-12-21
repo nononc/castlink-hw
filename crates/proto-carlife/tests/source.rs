@@ -4,6 +4,7 @@
 //! 它报告可输出的内容；用例下达计划之后，它把画面的大小告知用例，用例答复输出的大小，它要求开始发送画面；
 //! 用例在画面通道上发来一帧，它向上层报告参数集与画面。
 
+use std::collections::BTreeSet;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::OnceLock;
 use std::time::Duration;
@@ -188,6 +189,8 @@ struct Phone {
     source: Strict<Source>,
     now: Instant,
     conns: [Option<ConnId>; 6],
+    /// 此刻存在的连接：已建立，尚未由任何一方关闭。
+    open: BTreeSet<ConnId>,
     decoders: Vec<Decoder>,
     next: u32,
     stash: Vec<Out>,
@@ -205,6 +208,7 @@ impl Phone {
             source: Strict::new(Source::new(settings, private())),
             now: Instant::ORIGIN,
             conns: [None; 6],
+            open: BTreeSet::new(),
             decoders: Channel::ALL
                 .map(|channel| Decoder::new(channel, 8 * 1024 * 1024))
                 .into(),
@@ -223,11 +227,28 @@ impl Phone {
         phone
     }
 
+    /// 取尽状态机给出的各项动作。它关闭的连接须是此刻存在的连接。
     fn drain(&mut self) -> Vec<Out> {
-        std::iter::from_fn(|| self.source.poll_output(self.now)).collect()
+        let outputs: Vec<Out> = std::iter::from_fn(|| self.source.poll_output(self.now)).collect();
+        for output in &outputs {
+            if let Output::Below(Either::Left(Request::Close { conn })) = output {
+                assert!(self.open.remove(conn), "关闭了不存在的连接：{conn:?}");
+            }
+        }
+        outputs
     }
 
+    /// 交付一项输入。连接的建立与断开同时记入此刻存在的连接。
     fn feed(&mut self, input: In) -> Vec<Out> {
+        match &input {
+            Input::Below(Either::Left(Notice::Connected { conn, .. })) => {
+                self.open.insert(*conn);
+            }
+            Input::Below(Either::Left(Notice::Closed { conn })) => {
+                assert!(self.open.remove(conn), "断开的须是存在的连接：{conn:?}");
+            }
+            _ => {}
+        }
         self.source.handle(self.now, input);
         self.drain()
     }
@@ -923,11 +944,13 @@ fn the_phone_exiting_or_a_connection_closing_ends_the_projection() {
         let mut phone = Phone::new();
         phone.greeted();
         phone.projecting(1280, 720);
-        let outputs = match ending {
-            "exit" => phone.say(Channel::Command, phone::EXIT, &[]),
+        // 手机告知退出时六条连接均由转接盒关闭；一条连接已断开时，该连接不再存在，只关闭其余五条。
+        let (outputs, closing) = match ending {
+            "exit" => (phone.say(Channel::Command, phone::EXIT, &[]), 6),
             _ => {
                 let conn = phone.conns[place(Channel::Video)].expect("已建立");
-                phone.feed(Input::Below(Either::Left(Notice::Closed { conn })))
+                let closed = Notice::Closed { conn };
+                (phone.feed(Input::Below(Either::Left(closed))), 5)
             }
         };
         assert_eq!(
@@ -935,6 +958,8 @@ fn the_phone_exiting_or_a_connection_closing_ends_the_projection() {
             [SourceNotice::Ended(EndReason::PeerClosed)],
             "{ending}"
         );
+        assert_eq!(outputs.len(), closing + 1, "{ending}：{outputs:?}");
+        assert!(phone.open.is_empty(), "{ending}：各条连接均应关闭");
     }
 }
 
@@ -974,12 +999,6 @@ fn stopping_drops_the_connections_without_reporting_an_end_and_the_phone_is_offe
     let mut held: Vec<ConnId> = phone.conns.iter().flatten().copied().collect();
     held.sort();
     assert_eq!(closed, held, "停止时应当关闭全部六条连接");
-
-    // 已关闭的连接上此后到达的通知不再有任何作用。
-    let conn = phone.conns[place(Channel::Video)].expect("已建立");
-    assert!(phone
-        .feed(Input::Below(Either::Left(Notice::Closed { conn })))
-        .is_empty());
 
     // 手机重新接入：再次握手、再次得到能力，计划再次告知手机。
     assert_eq!(phone.greeted(), offer());

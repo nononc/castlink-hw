@@ -838,11 +838,15 @@ impl Source {
         }
     }
 
-    /// 一条连接被关闭，或已失效。
+    /// 一条连接被关闭，或已失效：本次连接到此结束。该连接的编号此后不再有效，只关闭其余各条。
     fn closed(&mut self, id: ConnId) {
-        if self.channel_of(id).is_some() {
-            self.end(EndReason::PeerClosed);
+        let Some(channel) = self.channel_of(id) else {
+            return;
+        };
+        if let Some(slot) = self.link.conns.get_mut(place(channel)) {
+            *slot = None;
         }
+        self.end(EndReason::PeerClosed);
     }
 
     /// 查看画面通道上是否有数据到达。
