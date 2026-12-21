@@ -19,7 +19,9 @@
 //! 4. 画面在画面通道上逐帧到达。转接盒从中取出参数集，向上层报告一次（[`Content::VideoConfig`]），
 //!    此后逐帧报告不含参数集的画面（[`Content::Video`]）。保存参数集的手机只在第一个关键帧中给出参数集。
 //! 5. 媒体、播报、语音三条声音通道上，手机先声明格式再逐段发送 PCM，转接盒向上层报告各路的起播、
-//!    每一段与停止。手机要求使用车机的麦克风时向上层报告，录音期间把会话交来的声音在语音通道上发往手机。
+//!    每一段与停止。该协议中车机无从指定声音的格式：手机声明的格式与计划中该路的格式不同时，
+//!    报告的是手机声明的格式。手机要求使用车机的麦克风时向上层报告，录音期间把会话交来的声音
+//!    在语音通道上发往手机。
 //!
 //! 会话交来的回馈转给手机：触控、按键与旋钮在触控通道上发送；界面隐藏与显示时要求手机暂停与开始发送画面；
 //! 需要关键帧时要求画面从一个关键帧重新开始；媒体一路无法播放时要求手机暂停媒体的声音。
@@ -74,6 +76,9 @@ const CHANNELS: usize = Channel::ALL.len();
 /// 手机发来的一条消息的正文的字节数上限。手机发送的最长的消息是画面的一帧。
 const MOST_INBOUND: usize = MOST_PICTURE;
 
+/// 向手机要求的画面各边的像素数下限。
+pub const LEAST_SIDE: u16 = 16;
+
 /// 手机可提供声音的各种采样率，按优先顺序。
 const RATES: [u32; 6] = [48_000, 44_100, 32_000, 24_000, 16_000, 8_000];
 
@@ -126,8 +131,9 @@ fn starts(data: &[u8]) -> impl Iterator<Item = usize> + '_ {
 /// 转接盒扮演 CarLife 车机时所用的设定。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Settings {
-    /// 报告给手机的显示区域的大小：手机据此输出画面。
-    pub screen: Size,
+    /// 可向手机要求的画面的上限：宽与高各不超过它的宽与高。计划中画面的大小在此之内，
+    /// 作为显示区域的大小报告给手机，手机据此输出画面。
+    pub largest: Size,
     /// 向手机给出的协议版本。
     pub version: Version,
     /// 与手机之间的连接所经的介质。
@@ -145,9 +151,9 @@ pub struct Settings {
 
 impl Settings {
     /// 通常的设定。
-    pub fn new(screen: Size) -> Self {
+    pub fn new(largest: Size) -> Self {
         Settings {
-            screen,
+            largest,
             version: Version { major: 1, minor: 0 },
             medium: Medium::default(),
             max_frame_rate: 30,
@@ -162,13 +168,20 @@ impl Settings {
         }
     }
 
-    /// 可输出的内容：手机可输出 H.264 画面（大小不超过显示区域）、媒体与播报、语音三路 PCM 声音，
-    /// 使用车机的麦克风，并接受触控、按键与旋钮。
+    /// 可输出的内容：手机可输出 H.264 画面（各边为偶数，不小于 [`LEAST_SIDE`]、不超过设定的上限）、
+    /// 媒体与播报、语音三路 PCM 声音，使用车机的麦克风，并接受触控、按键与旋钮。
     fn offer(&self) -> SourceOffer {
         SourceOffer {
             video: Some(VideoOffered {
                 codecs: alloc::vec![Codec::H264],
-                sizes: Sizes::Within(Bounds::up_to(self.screen)),
+                sizes: Sizes::Within(Bounds {
+                    smallest: Size {
+                        width: LEAST_SIDE,
+                        height: LEAST_SIDE,
+                    },
+                    even: true,
+                    ..Bounds::up_to(self.largest)
+                }),
                 max_frame_rate: self.max_frame_rate,
             }),
             audio: PerLane {
@@ -185,6 +198,24 @@ impl Settings {
             },
         }
     }
+}
+
+/// 对当前接入的手机的了解：自手机答复版本相符起累积，下一次答复版本相符时重新开始。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Phone {
+    /// 手机的设备信息。
+    pub device: Option<Device>,
+    /// 内容加密已经生效。
+    pub sealed: bool,
+    /// 画面的大小。手机尚未答复它输出的画面时没有。
+    pub picture: Option<Picture>,
+}
+
+/// 画面的大小：转接盒按计划报告给手机的，与手机答复它实际输出的。二者不同时本次投屏无法进行。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Picture {
+    pub asked: Size,
+    pub answered: Size,
 }
 
 /// 一条连接的收发状态。
@@ -211,8 +242,6 @@ struct Link {
     dialing: usize,
     /// 版本已相符。
     matched: bool,
-    /// 手机的设备信息。
-    phone: Option<Device>,
     /// 已向上层报告过可输出的内容。
     offered: bool,
     /// 计划中画面的大小。尚未下达计划时没有。
@@ -251,6 +280,7 @@ pub struct Source {
     /// 由此辨认，不致当作本轮的。
     round: u32,
     link: Link,
+    known: Phone,
 }
 
 impl Source {
@@ -266,6 +296,7 @@ impl Source {
             listening: false,
             round: 0,
             link: Link::default(),
+            known: Phone::default(),
         };
         source.listen(true);
         source
@@ -281,9 +312,9 @@ impl Source {
         self.link.cipher.is_some()
     }
 
-    /// 手机在设备信息中报告的内容。尚未收到时没有。
-    pub fn phone(&self) -> Option<&Device> {
-        self.link.phone.as_ref()
+    /// 对当前接入的手机的了解。手机离开之后保留，至下一次手机答复版本相符为止。
+    pub fn phone(&self) -> &Phone {
+        &self.known
     }
 
     fn report(&mut self, notice: SourceNotice) {
@@ -408,6 +439,7 @@ impl Source {
 
     /// 手机答复版本相符：给出统计信息、设备信息与连接的方式，并向上层报告一次可输出的内容。
     fn matched(&mut self, now: Instant) {
+        self.known = Phone::default();
         self.link.matched = true;
         self.link.watch = Some(now + WATCH_AFTER);
         self.link.seen = true;
@@ -426,7 +458,7 @@ impl Source {
     /// 手机交来它的设备信息。
     fn introduced(&mut self, body: &[u8]) {
         match Device::parse(body) {
-            Ok(device) => self.link.phone = Some(device),
+            Ok(device) => self.known.device = Some(device),
             Err(_) => self.end(EndReason::Internal),
         }
     }
@@ -458,6 +490,7 @@ impl Source {
         {
             Some(key) => {
                 self.link.cipher = Some(Cipher::new(&key));
+                self.known.sealed = true;
                 self.command(car::KEY_RECEIVED, &[]);
             }
             None => self.end(EndReason::Internal),
@@ -510,6 +543,10 @@ impl Source {
             return self.end(EndReason::Internal);
         };
         let size = Size { width, height };
+        self.known.picture = self.link.planned.map(|asked| Picture {
+            asked,
+            answered: size,
+        });
         if self.link.planned != Some(size) {
             return self.end(EndReason::NegotiationFailed);
         }

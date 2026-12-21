@@ -2,7 +2,7 @@
 //!
 //! 所用的两把公钥为用例而生成。密文的对照值由另一份实现按同样的填充算出。
 
-use box_entropy::Random;
+use box_entropy::{Entropy, Random};
 use box_sim::Rng;
 use proto_carlife::cipher::KEY;
 use proto_carlife::key::{
@@ -668,4 +668,13 @@ fn arbitrary_bytes_and_damaged_keys_are_refused_or_used_without_harm() {
         }
     }
     assert!(accepted > 0, "只改动模数中间的一位时，公钥仍然可以使用");
+}
+
+#[test]
+fn a_key_from_a_seed_is_the_one_generated_from_the_bytes_that_seed_gives() {
+    let text = |key: Option<Private>| key.and_then(|key| key.public_text()).expect("密钥可用");
+    let seeded = text(Private::from_seed([9; 32]));
+    assert_eq!(seeded, text(Private::generate(&mut Entropy::new([9; 32]))));
+    // 另一粒种子给出另一把私钥。
+    assert_ne!(seeded, text(Private::from_seed([10; 32])));
 }

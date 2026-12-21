@@ -34,7 +34,7 @@ use proto_carlife::message::{
     Sound, Spot, Version,
 };
 use proto_carlife::sink::Medium;
-use proto_carlife::source::{Settings, Source};
+use proto_carlife::source::{Phone as Known, Picture, Settings, Source};
 use proto_carlife::wire::{self, Channel, Decoder};
 
 type Out = OutputOf<Source>;
@@ -98,7 +98,16 @@ fn offer() -> SourceOffer {
     SourceOffer {
         video: Some(VideoOffered {
             codecs: vec![Codec::H264],
-            sizes: Sizes::Within(Bounds::up_to(SCREEN)),
+            // 各边为偶数，不小于 16、不超过设定的上限。
+            sizes: Sizes::Within(Bounds {
+                smallest: Size {
+                    width: 16,
+                    height: 16,
+                },
+                largest: SCREEN,
+                most_pixels: u32::MAX,
+                even: true,
+            }),
             max_frame_rate: 30,
         }),
         audio: PerLane {
@@ -412,7 +421,44 @@ fn the_phone_information_it_sends_is_recorded() {
         ..proto_carlife::message::Device::default()
     };
     assert!(notices(&phone.say(Channel::Command, phone::DEVICE, &device.encode())).is_empty());
-    assert_eq!(phone.source.inner().phone(), Some(&device));
+    assert_eq!(phone.source.inner().phone().device, Some(device));
+}
+
+#[test]
+fn what_is_known_of_the_phone_builds_up_and_starts_anew_with_the_next_handshake() {
+    let mut phone = Phone::new();
+    assert_eq!(*phone.source.inner().phone(), Known::default());
+    phone.greeted();
+    let device = proto_carlife::message::Device {
+        model: String::from("Example Phone"),
+        ..proto_carlife::message::Device::default()
+    };
+    phone.say(Channel::Command, phone::DEVICE, &device.encode());
+    let size = Size {
+        width: 1280,
+        height: 720,
+    };
+    phone.projecting(size.width, size.height);
+    let known = Known {
+        device: Some(device),
+        sealed: false,
+        picture: Some(Picture {
+            asked: size,
+            answered: size,
+        }),
+    };
+    assert_eq!(*phone.source.inner().phone(), known);
+
+    // 手机离开之后保留，供查看。
+    let conn = phone.conns[place(Channel::Command)].expect("已建立");
+    phone.feed(Input::Below(Either::Left(Notice::Closed { conn })));
+    assert_eq!(*phone.source.inner().phone(), known);
+
+    // 下一次手机答复版本相符时重新开始：此前的各项不沿用。
+    phone.discover();
+    assert_eq!(*phone.source.inner().phone(), known);
+    phone.say(Channel::Command, phone::MATCH, &Matched(true).encode());
+    assert_eq!(*phone.source.inner().phone(), Known::default());
 }
 
 #[test]
@@ -537,9 +583,11 @@ fn content_encryption_is_negotiated_and_applied_both_ways() {
         proto_carlife::key::exchange(public, &mut Filler(&mut rng)).expect("公钥可用");
 
     assert!(!phone.source.inner().sealed());
+    assert!(!phone.source.inner().phone().sealed);
     let keyed = phone.say(Channel::Command, phone::KEY, &message::with_text(&sealed));
     assert!(notices(&keyed).is_empty());
     assert!(phone.source.inner().sealed(), "车机收到密钥后加密生效");
+    assert!(phone.source.inner().phone().sealed);
     assert_eq!(phone.said(Channel::Command), [(car::KEY_RECEIVED, vec![])]);
     phone.cipher = Some(Cipher::new(&secret));
 
@@ -936,6 +984,18 @@ fn a_size_the_phone_does_not_match_ends_the_projection() {
         [SourceNotice::Ended(EndReason::NegotiationFailed)],
         "手机输出的大小与计划不同时应当以协商失败结束"
     );
+    // 要求的与手机答复的大小均留待查看。
+    let differing = Picture {
+        asked: Size {
+            width: 1280,
+            height: 720,
+        },
+        answered: Size {
+            width: 800,
+            height: 480,
+        },
+    };
+    assert_eq!(phone.source.inner().phone().picture, Some(differing));
 }
 
 #[test]

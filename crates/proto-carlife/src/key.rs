@@ -15,7 +15,7 @@
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use box_entropy::Random;
+use box_entropy::{Entropy, Random};
 use crypto_bigint::modular::{BoxedMontyForm, BoxedMontyParams};
 use crypto_bigint::{BoxedUint, Odd};
 use rsa::pkcs8::EncodePublicKey;
@@ -357,8 +357,8 @@ impl TryCryptoRng for Rng<'_> {}
 
 /// 车机一侧内容加密的 RSA 私钥：向手机给出公钥，还原手机以该公钥加密之后交来的内容加密密钥。
 ///
-/// 转接盒对车机扮演手机，此处扮演的却是加密中车机的一方：密钥由手机生成，车机出示公钥、以私钥还原。
-/// 私钥每次现生成，不写出、不落盘。
+/// 供转接盒对手机扮演车机时使用：密钥由手机生成，车机出示公钥、以私钥还原。
+/// 私钥每次运行现生成，不写出、不落盘。
 #[derive(Clone)]
 pub struct Private(rsa::PrivateKey);
 
@@ -367,6 +367,12 @@ impl Private {
     pub fn generate(random: &mut dyn Random) -> Option<Private> {
         let key = rsa::PrivateKey::new(&mut Rng(random), MODULUS_BITS).ok()?;
         Some(Private(key))
+    }
+
+    /// 由一粒种子生成一把私钥（见 [`Private::generate`]）。`seed` 是取自操作系统的随机字节；
+    /// 同一粒种子生成同一把私钥。
+    pub fn from_seed(seed: [u8; 32]) -> Option<Private> {
+        Private::generate(&mut Entropy::new(seed))
     }
 
     /// 交给手机的公钥文本：X.509 的公钥结构，DER 编码之后按 base64 写出，不折行。
