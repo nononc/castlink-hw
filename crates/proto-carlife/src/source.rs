@@ -34,7 +34,7 @@ use core::net::{IpAddr, SocketAddr};
 
 use alloc::vec::Vec;
 
-use box_model::audio::PerLane;
+use box_model::audio::{AudioFrame, Format, Lane, PerLane};
 use box_model::capability::{Bounds, MicrophoneAccepted, Plan, Sizes, SourceOffer, VideoOffered};
 use box_model::display::Presence;
 use box_model::endpoint::{Content, Feedback, SourceEnd, SourceNotice, SourceRequest};
@@ -49,10 +49,10 @@ use box_types::{
 use bytes::BytesMut;
 
 use crate::beacon;
-use crate::head_unit::{MOST_PICTURE, WATCH_AFTER, WATCH_EVERY};
+use crate::head_unit::{MOST_FORMAT, MOST_PICTURE, MOST_SOUND, WATCH_AFTER, WATCH_EVERY};
 use crate::message::{
-    self, car, key, phone, Action, Contact, Contacts, Device, Encoder, Matched, Module, Pressed,
-    Spot, Version,
+    self, car, key, phone, Action, Contact, Contacts, Device, Encoder, Matched, Module, Pcm,
+    Pressed, Sound, Spot, Version,
 };
 use crate::sink::Medium;
 use crate::wire::{self, Channel, Decoder, Message};
@@ -64,9 +64,37 @@ const CHANNELS: usize = Channel::ALL.len();
 /// 手机发来的一条消息的正文的字节数上限。手机发送的最长的消息是画面的一帧。
 const MOST_INBOUND: usize = MOST_PICTURE;
 
+/// 手机可提供声音的各种采样率，按优先顺序。
+const RATES: [u32; 6] = [48_000, 44_100, 32_000, 24_000, 16_000, 8_000];
+
 /// 通道在各个数组中的位置。
 fn place(channel: Channel) -> usize {
     usize::from(channel.number()) - 1
+}
+
+/// 一路声音可采用的格式：各种采样率之下，先是 `first` 个声道，再是另一种声道数。
+fn formats(first: u8) -> Vec<Format> {
+    let other = if first == 1 { 2 } else { 1 };
+    RATES
+        .into_iter()
+        .flat_map(|sample_rate| {
+            [first, other].map(|channels| Format {
+                sample_rate,
+                channels,
+            })
+        })
+        .collect()
+}
+
+/// 包头中的长度为 `length` 的一条消息是否在为它准备的缓冲之内：画面至多一帧，一包声音须小于上限，
+/// 声明格式的消息至多一个上限。
+fn fits(channel: Channel, id: u32, length: usize) -> bool {
+    match (channel, Sound::on(channel)) {
+        (Channel::Video, _) => length <= MOST_PICTURE,
+        (_, Some(ids)) if id == ids.data => length < MOST_SOUND,
+        (_, Some(ids)) if id == ids.start => length <= MOST_FORMAT,
+        _ => true,
+    }
 }
 
 /// 数据中各个 4 字节起始码的位置。
@@ -112,8 +140,8 @@ impl Settings {
         }
     }
 
-    /// 可输出的内容：手机可输出 H.264 画面，大小不超过显示区域，并接受触控、按键与旋钮；
-    /// 声音与麦克风暂不接收。
+    /// 可输出的内容：手机可输出 H.264 画面（大小不超过显示区域）、媒体与播报、语音三路 PCM 声音，
+    /// 并接受触控、按键与旋钮；麦克风暂不接收。
     fn offer(&self) -> SourceOffer {
         SourceOffer {
             video: Some(VideoOffered {
@@ -121,7 +149,12 @@ impl Settings {
                 sizes: Sizes::Within(Bounds::up_to(self.screen)),
                 max_frame_rate: self.max_frame_rate,
             }),
-            audio: PerLane::default(),
+            audio: PerLane {
+                media: formats(2),
+                guidance: formats(1),
+                voice: formats(1),
+                call: Vec::new(),
+            },
             microphone: MicrophoneAccepted::default(),
             inputs: InputKinds {
                 touch: true,
@@ -569,6 +602,37 @@ impl Source {
         })));
     }
 
+    /// 声音通道上到达一条消息。开始声明格式，其后逐段是 PCM，停止时通知上层。
+    fn sounded(&mut self, channel: Channel, lane: Lane, id: u32, body: BytesMut) {
+        let Some(ids) = Sound::on(channel) else {
+            return;
+        };
+        if id == ids.start {
+            let Ok(pcm) = Pcm::parse(&body) else {
+                return self.end(EndReason::Internal);
+            };
+            let channels = u8::try_from(pcm.channels).unwrap_or(u8::MAX);
+            self.report(SourceNotice::Content(Content::AudioStart {
+                lane,
+                format: Format {
+                    sample_rate: pcm.sample_rate,
+                    channels,
+                },
+            }));
+        } else if id == ids.data {
+            self.report(SourceNotice::Content(Content::Audio(AudioFrame {
+                lane,
+                data: body.freeze(),
+                received: Instant::ORIGIN,
+            })));
+        } else if !body.is_empty() {
+            // 开始与数据之外的消息只读包头：带有正文时，其后的字节无从解读。
+            self.end(EndReason::Internal);
+        } else if id == ids.stop {
+            self.report(SourceNotice::Content(Content::AudioStop { lane }));
+        }
+    }
+
     /// 手机在某条连接上发来字节。
     fn data(&mut self, now: Instant, id: ConnId, bytes: BytesMut) {
         let Some(channel) = self.channel_of(id) else {
@@ -593,10 +657,17 @@ impl Source {
                 }
                 break;
             };
+            if !fits(channel, id, body.len()) {
+                self.end(EndReason::Internal);
+                break;
+            }
             match channel {
                 Channel::Command => self.commanded(now, id, &body),
                 Channel::Video => self.pictured(body),
-                Channel::Media | Channel::Guidance | Channel::Voice | Channel::Touch => {}
+                Channel::Media => self.sounded(channel, Lane::Media, id, body),
+                Channel::Guidance => self.sounded(channel, Lane::Guidance, id, body),
+                Channel::Voice => self.sounded(channel, Lane::Voice, id, body),
+                Channel::Touch => {}
             }
         }
     }

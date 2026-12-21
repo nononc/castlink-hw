@@ -7,7 +7,7 @@
 use std::net::{Ipv4Addr, SocketAddr};
 use std::time::Duration;
 
-use box_model::audio::PerLane;
+use box_model::audio::{Format, Lane, PerLane};
 use box_model::capability::{
     Bounds, MicrophoneAccepted, Plan, Sizes, SourceOffer, VideoOffered, VideoPlan,
 };
@@ -23,7 +23,10 @@ use box_types::{
 };
 use bytes::BytesMut;
 use proto_carlife::beacon;
-use proto_carlife::message::{car, key, phone, Action, Encoder, Matched, Pressed, Spot, Version};
+use proto_carlife::head_unit::MOST_SOUND;
+use proto_carlife::message::{
+    car, key, phone, Action, Encoder, Matched, Pcm, Pressed, Sound, Spot, Version,
+};
 use proto_carlife::source::{Settings, Source};
 use proto_carlife::wire::{self, Channel, Decoder};
 
@@ -68,7 +71,22 @@ fn plan(width: u16, height: u16) -> Plan {
     }
 }
 
-/// 转接盒可输出的内容：H.264 画面，大小不超过显示区域，每秒至多 30 帧；暂不接收声音、麦克风与输入。
+/// 一路声音可采用的格式，与转接盒报告的一致。
+fn audio_formats(first: u8) -> Vec<Format> {
+    let other = if first == 1 { 2 } else { 1 };
+    [48_000u32, 44_100, 32_000, 24_000, 16_000, 8_000]
+        .into_iter()
+        .flat_map(|sample_rate| {
+            [first, other].map(|channels| Format {
+                sample_rate,
+                channels,
+            })
+        })
+        .collect()
+}
+
+/// 转接盒可输出的内容：H.264 画面（大小不超过显示区域，每秒至多 30 帧）、三路 PCM 声音、触控 / 按键 / 旋钮；
+/// 暂不接收麦克风。
 fn offer() -> SourceOffer {
     SourceOffer {
         video: Some(VideoOffered {
@@ -76,7 +94,12 @@ fn offer() -> SourceOffer {
             sizes: Sizes::Within(Bounds::up_to(SCREEN)),
             max_frame_rate: 30,
         }),
-        audio: PerLane::default(),
+        audio: PerLane {
+            media: audio_formats(2),
+            guidance: audio_formats(1),
+            voice: audio_formats(1),
+            call: Vec::new(),
+        },
         microphone: MicrophoneAccepted::default(),
         inputs: InputKinds {
             touch: true,
@@ -376,6 +399,73 @@ fn a_picture_before_the_size_is_confirmed_is_ignored() {
     phone.greeted();
     // 尚未下达计划、手机尚未确认大小：画面通道上到达的帧不向上层报告。
     assert!(notices(&phone.say(Channel::Video, phone::PICTURE, &keyframe())).is_empty());
+}
+
+#[test]
+fn audio_on_each_channel_is_reported_with_its_declared_format() {
+    let mut phone = Phone::new();
+    phone.greeted();
+    phone.projecting(1280, 720);
+
+    let cases = [
+        (Channel::Media, Lane::Media, 48_000u32, 2u8),
+        (Channel::Guidance, Lane::Guidance, 16_000, 1),
+        (Channel::Voice, Lane::Voice, 16_000, 1),
+    ];
+    for (channel, lane, sample_rate, channels) in cases {
+        let ids = Sound::on(channel).expect("声音通道");
+        let pcm = Pcm {
+            sample_rate,
+            channels: u32::from(channels),
+            bits: 16,
+        };
+        match notices(&phone.say(channel, ids.start, &pcm.encode())).as_slice() {
+            [SourceNotice::Content(Content::AudioStart {
+                lane: reported,
+                format,
+            })] => {
+                assert_eq!(*reported, lane);
+                assert_eq!(
+                    *format,
+                    Format {
+                        sample_rate,
+                        channels
+                    }
+                );
+            }
+            other => panic!("{channel:?} 开始应报告起播：{other:?}"),
+        }
+
+        let data = [1u8, 2, 3, 4, 5, 6, 7, 8];
+        match notices(&phone.say(channel, ids.data, &data)).as_slice() {
+            [SourceNotice::Content(Content::Audio(frame))] => {
+                assert_eq!(frame.lane, lane);
+                assert_eq!(&frame.data[..], &data[..]);
+            }
+            other => panic!("{channel:?} 的声音应逐段报告：{other:?}"),
+        }
+
+        match notices(&phone.say(channel, ids.stop, &[])).as_slice() {
+            [SourceNotice::Content(Content::AudioStop { lane: reported })] => {
+                assert_eq!(*reported, lane);
+            }
+            other => panic!("{channel:?} 停止应报告：{other:?}"),
+        }
+    }
+}
+
+#[test]
+fn a_sound_packet_over_the_limit_ends_the_connection() {
+    let mut phone = Phone::new();
+    phone.greeted();
+    phone.projecting(1280, 720);
+    let ids = Sound::on(Channel::Media).expect("声音通道");
+    let over = vec![0u8; MOST_SOUND];
+    assert_eq!(
+        notices(&phone.say(Channel::Media, ids.data, &over)),
+        [SourceNotice::Ended(EndReason::Internal)],
+        "一包声音不得达到上限"
+    );
 }
 
 #[test]
