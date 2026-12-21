@@ -1,4 +1,6 @@
-//! CarLife：转接盒对车机扮演手机。
+//! CarLife：转接盒对车机扮演手机（[`sink`]），或对手机扮演车机（[`source`]）。
+//!
+//! 两侧各有一台按对端的行为实现的虚拟对端，供仿真与用例使用：虚拟车机（[`head_unit`]）与虚拟手机（[`phone`]）。
 //!
 //! 数据来自对端。解析不信任其中任何长度：格式不符时返回错误，不越界，不 panic。
 
@@ -24,6 +26,7 @@ pub mod cipher;
 pub mod head_unit;
 pub mod key;
 pub mod message;
+pub mod phone;
 pub mod sink;
 pub mod source;
 pub mod video;
