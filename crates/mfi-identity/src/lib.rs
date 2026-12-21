@@ -102,7 +102,7 @@ impl Signer {
         }
         let (point, scalar) = x963.split_at(1 + 32 + 32);
         let key = SigningKey::from_slice(scalar).map_err(|_| Invalid::Key)?;
-        let derived = VerifyingKey::from(&key).to_encoded_point(false);
+        let derived = VerifyingKey::from(&key).to_sec1_point(false);
         if derived.as_bytes() != point {
             return Err(Invalid::Mismatch);
         }
@@ -244,7 +244,7 @@ mod tests {
 
     /// 由固定的私钥标量构成的 X9.63 私钥：未压缩的公钥点其后是标量。
     fn x963() -> Vec<u8> {
-        let point = verifying_key().to_encoded_point(false);
+        let point = verifying_key().to_sec1_point(false);
         [point.as_bytes(), &SCALAR].concat()
     }
 
@@ -296,6 +296,11 @@ mod tests {
         verifying_key()
             .verify_prehash(&challenge, &parsed)
             .expect("签名由对应的公钥验证通过");
+        // 签名是确定的：同一把私钥对同一段挑战签出的始终是同一个签名。
+        let expected = "6a2a9933ad6a0b7132c40a30ca715fe6107b867eba88932d9ea501341672e03e\
+                        4bae5506003733cbfa869fdfba63a8abeb7b1474acf2913515fc308328811f21";
+        let written: String = signature.iter().map(|byte| format!("{byte:02x}")).collect();
+        assert_eq!(written, expected);
     }
 
     #[test]
@@ -338,7 +343,7 @@ mod tests {
             Some(Invalid::KeyLength)
         );
         // 标量为零不构成私钥。
-        let zero_scalar = [verifying_key().to_encoded_point(false).as_bytes(), &[0; 32]].concat();
+        let zero_scalar = [verifying_key().to_sec1_point(false).as_bytes(), &[0; 32]].concat();
         assert_eq!(
             Signer::from_x963(CERTIFICATE_BYTES, &zero_scalar).err(),
             Some(Invalid::Key)
