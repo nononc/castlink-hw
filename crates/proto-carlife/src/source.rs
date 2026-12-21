@@ -30,6 +30,12 @@
 //! [`crate::head_unit::WATCH_EVERY`] 查看一次，连续三次查看之间画面通道上均没有数据到达时，断开全部连接。
 //! 手机每隔一秒在画面通道上发送一个心跳。
 //!
+//! 版本相符之前没有向上层报告过能力：其间命令通道之外的各条通道上到达的内容不予理会，
+//! 会话下达的计划同样不予理会。
+//!
+//! 画面与声音的数据位于下层交来的缓冲区之中，向上层报告时不复制；发往手机的各条消息写在取自内存池的
+//! 一段之中。投屏稳定之后，收取画面与声音、送出麦克风的声音均不分配内存。
+//!
 //! 任何一条连接断开，或手机发来的字节不符合协议时，本次连接到此结束；已向上层报告过能力时，
 //! 向上层报告一次结束（[`SourceNotice::Ended`]）。每一次投屏各用一次连接：会话要求停止时断开各条连接，
 //! 不报告结束，手机重新接入之后再次得到能力。
@@ -54,7 +60,7 @@ use box_model::video::{Codec, Size, VideoConfig, VideoFrame};
 use box_types::datagram::{self, Datagrams};
 use box_types::stream::{ConnId, ConnectRequest, Notice, Request, Streams};
 use box_types::{
-    Both, Either, Input, InputOf, Instant, Machine, Output, OutputOf, Segments, Supply,
+    Both, Either, Input, InputOf, Instant, Machine, Output, OutputOf, Pool, Segments, Supply,
 };
 use bytes::BytesMut;
 
@@ -75,6 +81,9 @@ const STRIKES: u8 = 3;
 const CHANNELS: usize = Channel::ALL.len();
 /// 手机发来的一条消息的正文的字节数上限。手机发送的最长的消息是画面的一帧。
 const MOST_INBOUND: usize = MOST_PICTURE;
+
+/// 发往手机的各条消息所在的内存池中每个块的字节数。发往手机的最长的消息是麦克风的一段声音。
+const OUTGOING: usize = 64 * 1024;
 
 /// 向手机要求的画面各边的像素数下限。
 pub const LEAST_SIDE: u16 = 16;
@@ -281,6 +290,8 @@ pub struct Source {
     round: u32,
     link: Link,
     known: Phone,
+    /// 发往手机的各条消息取自其中。
+    outgoing: Pool,
 }
 
 impl Source {
@@ -297,6 +308,7 @@ impl Source {
             round: 0,
             link: Link::default(),
             known: Phone::default(),
+            outgoing: Pool::new(OUTGOING),
         };
         source.listen(true);
         source
@@ -351,23 +363,28 @@ impl Source {
     }
 
     /// 在 `channel` 上发送一条消息。该通道的连接尚未建立时不发送。内容加密生效之后，长度不为零的正文加密。
+    ///
+    /// 包头与正文写在取自内存池的一段之中，正文在其中原地加密：稳定之后发送不分配内存。
     fn send(&mut self, channel: Channel, id: u32, body: &[u8]) {
         let Link { conns, cipher, .. } = &mut self.link;
         let Some(conn) = conns.get_mut(place(channel)).and_then(Option::as_mut) else {
             return;
         };
-        let mut wire = BytesMut::new();
-        let written = match cipher.as_ref().filter(|_| !body.is_empty()) {
-            Some(cipher) => {
-                let mut sealed = BytesMut::new();
-                cipher.seal(body, &mut sealed);
-                wire::encode(channel, id, 0, &sealed, &mut wire)
-            }
-            None => wire::encode(channel, id, 0, body, &mut wire),
+        let cipher = cipher.as_ref().filter(|_| !body.is_empty());
+        let length = match cipher {
+            Some(_) => Cipher::sealed_len(body.len()),
+            None => body.len(),
         };
-        if written.is_ok() {
-            conn.outbox.push(wire.freeze());
+        let wire = self.outgoing.reserve(channel.header() + length);
+        if wire::header(channel, id, 0, length, wire).is_err() {
+            return;
         }
+        let from = wire.len();
+        wire.extend_from_slice(body);
+        if let Some(cipher) = cipher {
+            cipher.seal_tail(wire, from);
+        }
+        conn.outbox.push(wire.split().freeze());
     }
 
     fn command(&mut self, id: u32, body: &[u8]) {
@@ -498,14 +515,15 @@ impl Source {
     }
 
     /// 会话下达计划：记下计划中画面的大小，到可以发送时把它报告给手机。
+    /// 没有向上层报告过能力时，计划无从执行，不予理会。
     fn start(&mut self, plan: Plan) {
+        if !self.link.offered {
+            return;
+        }
         let Some(video) = plan.video else {
             // 手机须得知画面的大小才开始投屏：计划中没有画面时以协商失败结束。
             return self.end(EndReason::NegotiationFailed);
         };
-        if !self.connected() {
-            return;
-        }
         self.link.planned = Some(video.size);
         self.link.frame_rate = video.frame_rate;
         self.tell_size();
@@ -866,6 +884,8 @@ impl Source {
             }
             match channel {
                 Channel::Command => self.commanded(now, id, &body),
+                // 版本相符之前没有向上层报告过能力：其余各条通道上到达的内容不予理会。
+                _ if !self.link.matched => {}
                 Channel::Video => self.pictured(body),
                 Channel::Media => self.sounded(channel, Lane::Media, id, body),
                 Channel::Guidance => self.sounded(channel, Lane::Guidance, id, body),
