@@ -34,7 +34,7 @@ use core::net::{IpAddr, SocketAddr};
 
 use alloc::vec::Vec;
 
-use box_model::audio::{AudioFrame, Format, Lane, PerLane};
+use box_model::audio::{AudioFrame, Format, Lane, MicrophoneAudio, PerLane};
 use box_model::capability::{Bounds, MicrophoneAccepted, Plan, Sizes, SourceOffer, VideoOffered};
 use box_model::display::Presence;
 use box_model::endpoint::{Content, Feedback, SourceEnd, SourceNotice, SourceRequest};
@@ -155,7 +155,7 @@ impl Settings {
                 voice: formats(1),
                 call: Vec::new(),
             },
-            microphone: MicrophoneAccepted::default(),
+            microphone: MicrophoneAccepted::Listed(alloc::vec![crate::car::MICROPHONE]),
             inputs: InputKinds {
                 touch: true,
                 keys: true,
@@ -206,6 +206,8 @@ struct Link {
     strikes: u8,
     /// 处于按下状态的各个触点：编号与位置，依按下的先后。
     contacts: Vec<Contact>,
+    /// 手机已要求使用车机的麦克风，尚未要求停止。
+    recording: bool,
 }
 
 /// CarLife 扮演车机的会话状态机。
@@ -417,10 +419,45 @@ impl Source {
             Feedback::Input(InputEvent::Rotary(turn)) => self.turn(turn),
             Feedback::Presence(presence) => self.show(presence),
             Feedback::KeyframeNeeded => self.request_keyframe(),
-            Feedback::Input(InputEvent::Key { pressed: false, .. })
-            | Feedback::Appearance(_)
-            | Feedback::Microphone(_)
-            | Feedback::AudioOutput { .. } => {}
+            Feedback::Microphone(audio) => self.microphone(audio),
+            Feedback::AudioOutput { lane, available } => self.focus(lane, available),
+            Feedback::Input(InputEvent::Key { pressed: false, .. }) | Feedback::Appearance(_) => {}
+        }
+    }
+
+    /// 车机麦克风录到的一段声音：手机已要求录音时，在语音通道上发往手机。
+    fn microphone(&mut self, audio: MicrophoneAudio) {
+        if self.link.recording {
+            self.send(Channel::Voice, car::MICROPHONE, &audio.data);
+        }
+    }
+
+    /// 车机能否播放某一路声音：媒体一路无法播放时要求手机暂停媒体的声音，恢复时要求继续。其余各路不予处理。
+    fn focus(&mut self, lane: Lane, available: bool) {
+        if lane != Lane::Media {
+            return;
+        }
+        let music = Module {
+            module: Module::MUSIC,
+            status: if available {
+                Module::RUNNING
+            } else {
+                Module::IDLE
+            },
+        };
+        self.command(car::MODULE, &music.encode());
+    }
+
+    /// 手机要求或停止使用车机的麦克风：向上层报告开启或关闭。
+    fn want_microphone(&mut self, wanted: bool) {
+        if wanted && !self.link.recording {
+            self.link.recording = true;
+            self.report(SourceNotice::Content(Content::MicrophoneOpen {
+                format: crate::car::MICROPHONE,
+            }));
+        } else if !wanted && self.link.recording {
+            self.link.recording = false;
+            self.report(SourceNotice::Content(Content::MicrophoneClose));
         }
     }
 
@@ -565,6 +602,8 @@ impl Source {
             _ if !self.link.matched => {}
             phone::DEVICE => self.introduced(body),
             phone::ENCODER_READY => self.began(body),
+            phone::MICROPHONE_START | phone::MICROPHONE_WAKE => self.want_microphone(true),
+            phone::MICROPHONE_END => self.want_microphone(false),
             phone::EXIT => self.end(EndReason::PeerClosed),
             _ => {}
         }

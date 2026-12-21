@@ -7,7 +7,7 @@
 use std::net::{Ipv4Addr, SocketAddr};
 use std::time::Duration;
 
-use box_model::audio::{Format, Lane, PerLane};
+use box_model::audio::{Format, Lane, MicrophoneAudio, PerLane};
 use box_model::capability::{
     Bounds, MicrophoneAccepted, Plan, Sizes, SourceOffer, VideoOffered, VideoPlan,
 };
@@ -25,7 +25,7 @@ use bytes::BytesMut;
 use proto_carlife::beacon;
 use proto_carlife::head_unit::MOST_SOUND;
 use proto_carlife::message::{
-    car, key, phone, Action, Encoder, Matched, Pcm, Pressed, Sound, Spot, Version,
+    car, key, phone, Action, Encoder, Matched, Module, Pcm, Pressed, Sound, Spot, Version,
 };
 use proto_carlife::source::{Settings, Source};
 use proto_carlife::wire::{self, Channel, Decoder};
@@ -100,7 +100,10 @@ fn offer() -> SourceOffer {
             voice: audio_formats(1),
             call: Vec::new(),
         },
-        microphone: MicrophoneAccepted::default(),
+        microphone: MicrophoneAccepted::Listed(vec![Format {
+            sample_rate: 16_000,
+            channels: 1,
+        }]),
         inputs: InputKinds {
             touch: true,
             keys: true,
@@ -452,6 +455,82 @@ fn audio_on_each_channel_is_reported_with_its_declared_format() {
             other => panic!("{channel:?} 停止应报告：{other:?}"),
         }
     }
+}
+
+#[test]
+fn the_microphone_is_opened_fed_back_and_closed() {
+    let mut phone = Phone::new();
+    phone.greeted();
+    phone.projecting(1280, 720);
+
+    let voice = MicrophoneAudio {
+        data: bytes::Bytes::copy_from_slice(&[9, 8, 7, 6]),
+        received: Instant::ORIGIN,
+    };
+    // 手机尚未要求录音：车机麦克风的声音不发送。
+    assert!(phone
+        .above(feedback(Feedback::Microphone(voice.clone())))
+        .is_empty());
+    assert!(phone.said(Channel::Voice).is_empty());
+
+    // 手机要求录音：向上层报告开启，格式是车机麦克风的格式。
+    match notices(&phone.say(Channel::Command, phone::MICROPHONE_START, &[])).as_slice() {
+        [SourceNotice::Content(Content::MicrophoneOpen { format })] => assert_eq!(
+            *format,
+            Format {
+                sample_rate: 16_000,
+                channels: 1,
+            }
+        ),
+        other => panic!("应报告麦克风开启：{other:?}"),
+    }
+
+    // 录音期间车机麦克风的声音在语音通道上发往手机。
+    assert!(phone
+        .above(feedback(Feedback::Microphone(voice)))
+        .is_empty());
+    assert_eq!(
+        phone.said(Channel::Voice),
+        [(car::MICROPHONE, vec![9, 8, 7, 6])]
+    );
+
+    // 手机要求停止：向上层报告关闭。
+    match notices(&phone.say(Channel::Command, phone::MICROPHONE_END, &[])).as_slice() {
+        [SourceNotice::Content(Content::MicrophoneClose)] => {}
+        other => panic!("应报告麦克风关闭：{other:?}"),
+    }
+}
+
+#[test]
+fn media_losing_and_regaining_the_focus_pauses_and_resumes_the_phone_media() {
+    let mut phone = Phone::new();
+    phone.greeted();
+    phone.projecting(1280, 720);
+
+    let focus = |available| {
+        feedback(Feedback::AudioOutput {
+            lane: Lane::Media,
+            available,
+        })
+    };
+    let idle = Module {
+        module: Module::MUSIC,
+        status: Module::IDLE,
+    };
+    let running = Module {
+        module: Module::MUSIC,
+        status: Module::RUNNING,
+    };
+    assert!(phone.above(focus(false)).is_empty());
+    assert_eq!(
+        phone.said(Channel::Command),
+        [(car::MODULE, idle.encode().to_vec())]
+    );
+    assert!(phone.above(focus(true)).is_empty());
+    assert_eq!(
+        phone.said(Channel::Command),
+        [(car::MODULE, running.encode().to_vec())]
+    );
 }
 
 #[test]
