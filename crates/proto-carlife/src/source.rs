@@ -11,18 +11,26 @@
 //!
 //! 1. 手机答复版本是否相符。相符之后转接盒给出自身的统计信息、设备信息与连接的方式，并向上层报告一次
 //!    可输出的内容（[`SourceNotice::Offer`]）。此后手机询问各项功能时予以答复；手机交来它的设备信息时记下。
-//! 2. 会话下达计划（[`SourceRequest::Start`]）之后，转接盒把计划中画面的大小报告给手机，手机据此输出画面。
-//!    手机报告它实际输出的画面：与计划中的大小相同时要求开始发送画面，不同时以协商失败结束本次投屏——
-//!    手机是否按所报告的大小输出画面尚未以真实的手机核对。
-//! 3. 画面在画面通道上逐帧到达。转接盒从中取出参数集，向上层报告一次（[`Content::VideoConfig`]），
-//!    此后逐帧报告（[`Content::Video`]）。保存参数集的手机只在第一个关键帧中给出参数集。
+//! 2. 要求内容加密时，手机索取公钥、交来以公钥加密的密钥；还原之后内容加密随即生效，
+//!    收发长度不为零的正文均经过它（见 [`crate::key`]）。
+//! 3. 会话下达计划（[`SourceRequest::Start`]）之后，转接盒把计划中画面的大小报告给手机，手机据此输出画面；
+//!    要求内容加密时须待手机声明加密就绪。手机报告它实际输出的画面：与计划中的大小相同时要求开始发送画面，
+//!    不同时以协商失败结束本次投屏——手机是否按所报告的大小输出画面尚未以真实的手机核对。
+//! 4. 画面在画面通道上逐帧到达。转接盒从中取出参数集，向上层报告一次（[`Content::VideoConfig`]），
+//!    此后逐帧报告不含参数集的画面（[`Content::Video`]）。保存参数集的手机只在第一个关键帧中给出参数集。
+//! 5. 媒体、播报、语音三条声音通道上，手机先声明格式再逐段发送 PCM，转接盒向上层报告各路的起播、
+//!    每一段与停止。手机要求使用车机的麦克风时向上层报告，录音期间把会话交来的声音在语音通道上发往手机。
+//!
+//! 会话交来的回馈转给手机：触控、按键与旋钮在触控通道上发送；界面隐藏与显示时要求手机暂停与开始发送画面；
+//! 需要关键帧时要求画面从一个关键帧重新开始；媒体一路无法播放时要求手机暂停媒体的声音。
 //!
 //! 转接盒只凭画面通道判断手机是否仍在：版本相符 [`crate::head_unit::WATCH_AFTER`] 之后，每隔
 //! [`crate::head_unit::WATCH_EVERY`] 查看一次，连续三次查看之间画面通道上均没有数据到达时，断开全部连接。
 //! 手机每隔一秒在画面通道上发送一个心跳。
 //!
 //! 任何一条连接断开，或手机发来的字节不符合协议时，本次连接到此结束；已向上层报告过能力时，
-//! 向上层报告一次结束（[`SourceNotice::Ended`]）。
+//! 向上层报告一次结束（[`SourceNotice::Ended`]）。每一次投屏各用一次连接：会话要求停止时断开各条连接，
+//! 不报告结束，手机重新接入之后再次得到能力。
 //!
 //! 各步的先后与对各条消息的处理参照 Apollo-DuerOS 中车机一侧的实现写成，认证的一步参照 CastLink 的
 //! `Sources/Simulation/VirtualCarLifeCar.swift`。见仓库根目录的 `THIRD_PARTY_NOTICES.md`。
@@ -69,9 +77,17 @@ const MOST_INBOUND: usize = MOST_PICTURE;
 /// 手机可提供声音的各种采样率，按优先顺序。
 const RATES: [u32; 6] = [48_000, 44_100, 32_000, 24_000, 16_000, 8_000];
 
+/// 连接请求的编号中通道的编号所占的位数。
+const CHANNEL_BITS: u32 = 3;
+
 /// 通道在各个数组中的位置。
 fn place(channel: Channel) -> usize {
     usize::from(channel.number()) - 1
+}
+
+/// 第 `round` 轮连接中 `channel` 的连接请求的编号：低位是通道的编号，其上是轮数。
+fn request_of(round: u32, channel: Channel) -> ConnectRequest {
+    ConnectRequest(round << CHANNEL_BITS | u32::from(channel.number()))
 }
 
 /// 一路声音可采用的格式：各种采样率之下，先是 `first` 个声道，再是另一种声道数。
@@ -118,27 +134,25 @@ pub struct Settings {
     pub medium: Medium,
     /// 向手机声明的每秒帧数上限。
     pub max_frame_rate: u8,
-    /// 以全部触点的写法报告触控；否则以一个动作码加一至两个触点的写法报告。
+    /// 以全部触点的写法报告触控：每个触点带有编号。否则以一个动作码加一至两个触点的写法报告，
+    /// 其中不带触点的编号。
     pub contacts: bool,
     /// 要求内容加密：手机据此在功能表之后交换密钥，此后的正文加密。
     pub encrypts: bool,
-    /// 随机数的种子，取自操作系统：内容加密的私钥由它生成。
-    pub seed: [u8; 32],
     /// 报告给手机的设备信息。
     pub device: Device,
 }
 
 impl Settings {
-    /// 通常的设定。`seed` 是取自操作系统的随机字节。
-    pub fn new(screen: Size, seed: [u8; 32]) -> Self {
+    /// 通常的设定。
+    pub fn new(screen: Size) -> Self {
         Settings {
             screen,
             version: Version { major: 1, minor: 0 },
             medium: Medium::default(),
             max_frame_rate: 30,
-            contacts: false,
+            contacts: true,
             encrypts: true,
-            seed,
             device: Device {
                 os: String::from("Android"),
                 manufacturer: String::from("CastLink"),
@@ -149,7 +163,7 @@ impl Settings {
     }
 
     /// 可输出的内容：手机可输出 H.264 画面（大小不超过显示区域）、媒体与播报、语音三路 PCM 声音，
-    /// 并接受触控、按键与旋钮；麦克风暂不接收。
+    /// 使用车机的麦克风，并接受触控、按键与旋钮。
     fn offer(&self) -> SourceOffer {
         SourceOffer {
             video: Some(VideoOffered {
@@ -233,24 +247,28 @@ pub struct Source {
     outputs: VecDeque<OutputOf<Source>>,
     /// 正在数据报端口上等待。
     listening: bool,
+    /// 至今发起连接的轮数。连接请求的编号中带有它（见 [`request_of`]）：此前各轮的请求迟到的结果
+    /// 由此辨认，不致当作本轮的。
+    round: u32,
     link: Link,
 }
 
 impl Source {
     /// 构造一台扮演 CarLife 车机的状态机，随即在数据报端口上等待手机。
     ///
-    /// 内容加密的私钥由 `settings.seed` 生成。随机字节的来源失常、私钥无法生成时没有。
-    pub fn new(settings: Settings) -> Option<Source> {
-        let private = Private::generate(&mut box_entropy::Entropy::new(settings.seed))?;
+    /// `private` 是内容加密所用的私钥（见 [`Private::generate`]）：生成一把私钥耗时较长，
+    /// 由调用方在启动时生成一次，此后构造的各台状态机共用。
+    pub fn new(settings: Settings, private: Private) -> Source {
         let mut source = Source {
             settings,
             private,
             outputs: VecDeque::new(),
             listening: false,
+            round: 0,
             link: Link::default(),
         };
         source.listen(true);
-        Some(source)
+        source
     }
 
     /// 扮演 CarLife 车机时所用的设定。
@@ -325,15 +343,16 @@ impl Source {
         self.send(Channel::Command, id, body);
     }
 
-    /// 连接 `boxed` 所指的手机上的六个端口。已在连接或已连接时不重复连接。
+    /// 连接位于 `phone` 的手机上的六个端口：新的一轮连接。已在连接或已连接时不重复连接。
     fn arrive_at(&mut self, phone: IpAddr) {
         if self.link.dialing > 0 || self.link.conns.iter().any(Option::is_some) {
             return;
         }
         self.link.dialing = CHANNELS;
+        self.round = self.round.wrapping_add(1) & (u32::MAX >> CHANNEL_BITS);
         for channel in Channel::ALL {
             let to = SocketAddr::new(phone, self.settings.medium.port(channel));
-            let request = ConnectRequest(u32::from(channel.number()));
+            let request = request_of(self.round, channel);
             self.outputs
                 .push_back(Output::Below(Either::Left(Request::Connect {
                     request,
@@ -342,12 +361,19 @@ impl Source {
         }
     }
 
-    /// 一条连接已建立。六条均建立之后给出协议的版本。
-    fn dialed(&mut self, request: ConnectRequest, id: ConnId) {
+    /// 本轮连接中该请求所属的通道：本轮的连接尚未全部建立，且该通道的连接尚未建立时才有。
+    /// 此前各轮的请求、本轮已经结束之后到达的结果均不属于本轮。
+    fn dialing(&self, request: ConnectRequest) -> Option<Channel> {
         let channel = Channel::ALL
             .into_iter()
-            .find(|channel| u32::from(channel.number()) == request.0);
-        let (Some(channel), true) = (channel, self.link.dialing > 0) else {
+            .find(|channel| request_of(self.round, *channel) == request)?;
+        let vacant = self.link.conns.get(place(channel))?.is_none();
+        (self.link.dialing > 0 && vacant).then_some(channel)
+    }
+
+    /// 一条连接已建立。不属于本轮的随即关闭；本轮的六条均建立之后给出协议的版本。
+    fn dialed(&mut self, request: ConnectRequest, id: ConnId) {
+        let Some(channel) = self.dialing(request) else {
             return self.close(id);
         };
         self.link.dialing -= 1;
@@ -441,7 +467,7 @@ impl Source {
     /// 会话下达计划：记下计划中画面的大小，到可以发送时把它报告给手机。
     fn start(&mut self, plan: Plan) {
         let Some(video) = plan.video else {
-            // 本片只接收画面：计划中没有画面时以协商失败结束。
+            // 手机须得知画面的大小才开始投屏：计划中没有画面时以协商失败结束。
             return self.end(EndReason::NegotiationFailed);
         };
         if !self.connected() {
@@ -492,7 +518,7 @@ impl Source {
     }
 
     /// 会话交来车机一侧的回馈：触控、按键与旋钮发往手机；界面的显示与隐藏要求手机开始或暂停发送画面；
-    /// 需要关键帧时要求手机暂停再开始，使它重新发送一个关键帧。声音的焦点与麦克风尚未接入。
+    /// 需要关键帧时要求手机的画面从一个关键帧重新开始；车机麦克风的声音与声音的焦点转告手机。
     fn feedback(&mut self, feedback: Feedback) {
         match feedback {
             Feedback::Input(InputEvent::Touch(touch)) => self.tap(touch),
@@ -664,18 +690,18 @@ impl Source {
         }
     }
 
-    /// 需要一个关键帧：要求手机暂停再开始，使它重新自一个关键帧发送。界面正隐藏时不必请求。
+    /// 需要一个关键帧：要求手机的画面从一个关键帧重新开始。界面正隐藏、或画面的大小尚未确认时不必请求。
     fn request_keyframe(&mut self) {
         if self.link.decoding.pausing || self.link.view.is_none() {
             return;
         }
-        self.command(car::PAUSE, &[]);
-        self.command(car::START, &[]);
+        self.command(car::RESET, &[]);
     }
 
-    /// 命令通道上手机发来一条消息。
+    /// 命令通道上手机发来一条消息。六条连接尚未全部建立时，转接盒尚未给出版本：此时到达的消息不予理会。
     fn commanded(&mut self, now: Instant, id: u32, body: &[u8]) {
         match id {
+            _ if !self.connected() => {}
             phone::MATCH => match Matched::parse(body) {
                 Ok(Matched(true)) if !self.link.matched => self.matched(now),
                 _ => self.end(EndReason::Internal),
@@ -704,26 +730,33 @@ impl Source {
             return;
         }
         let body = body.freeze();
-        let kind = |at: usize| body.get(at + 4).map(|header| header & 0x1F);
-        // 第一个单元是序列参数集（类型 7）时，其后第三个起始码之前是参数集。
-        let sets = (kind(0) == Some(7))
-            .then(|| starts(&body).nth(2))
-            .flatten()
-            .map(|end| body.slice(..end));
-        if let Some(sets) = sets.filter(|_| !self.link.decoding.configured) {
-            self.link.decoding.configured = true;
-            self.report(SourceNotice::Content(Content::VideoConfig(VideoConfig {
-                codec: Codec::H264,
-                parameter_sets: sets,
-            })));
-        }
+        let kind = |data: &[u8]| data.get(4).map(|header| header & 0x1F);
+        // 第一个单元是序列参数集（类型 7）时，其后第三个起始码之前是参数集，之后是画面；
+        // 其后没有第三个起始码时，整段都是参数集，没有画面。
+        let picture = if kind(&body) == Some(7) {
+            let end = starts(&body).nth(2);
+            let sets = end.map_or_else(|| body.clone(), |end| body.slice(..end));
+            if !core::mem::replace(&mut self.link.decoding.configured, true) {
+                self.report(SourceNotice::Content(Content::VideoConfig(VideoConfig {
+                    codec: Codec::H264,
+                    parameter_sets: sets,
+                })));
+            }
+            match end {
+                Some(end) => body.slice(end..),
+                None => return,
+            }
+        } else {
+            body
+        };
         if !self.link.decoding.configured {
             // 参数集尚未到达：不以参数集开头的帧无从解码，丢弃。
             return;
         }
-        let keyframe = matches!(kind(0), Some(5 | 7));
+        // 向上层报告的画面不含参数集：以不依赖此前各帧的片（类型 5）开头的是关键帧。
+        let keyframe = kind(&picture) == Some(5);
         self.report(SourceNotice::Content(Content::Video(VideoFrame {
-            data: body,
+            data: picture,
             keyframe,
             received: Instant::ORIGIN,
         })));
@@ -828,9 +861,13 @@ impl Source {
         }
     }
 
-    /// 会话要求停止：结束本次连接。车机一侧不另行通知手机，手机据连接断开得知。
+    /// 会话要求停止：断开各条连接，回到等待手机接入的状态。CarLife 每一次投屏各用一次连接：
+    /// 手机据连接断开得知本次投屏结束，随后重新接入、再次得到能力。这不是对端离开，不向上层报告结束。
     fn stop(&mut self) {
-        self.end(EndReason::Requested);
+        let ended = core::mem::take(&mut self.link);
+        for conn in ended.conns.into_iter().flatten() {
+            self.close(conn.id);
+        }
     }
 }
 
@@ -844,9 +881,11 @@ impl Machine for Source {
             Input::Below(Either::Left(Notice::Connected { request, conn })) => {
                 self.dialed(request, conn);
             }
-            Input::Below(Either::Left(Notice::ConnectFailed { .. })) => {
-                self.link.dialing = self.link.dialing.saturating_sub(1);
-                self.end(EndReason::PeerClosed);
+            Input::Below(Either::Left(Notice::ConnectFailed { request })) => {
+                // 本轮的一条连接未能建立：本轮到此结束，已建立的各条随之关闭。
+                if self.dialing(request).is_some() {
+                    self.end(EndReason::PeerClosed);
+                }
             }
             Input::Below(Either::Left(Notice::Data { conn, bytes })) => self.data(now, conn, bytes),
             Input::Below(Either::Left(Notice::Closed { conn })) => self.closed(conn),
@@ -907,6 +946,168 @@ impl Machine for Source {
         if link.watch.is_some() != link.matched {
             return Err(String::from("查看画面通道的时刻与协议的版本是否相符不一致"));
         }
+        let vacant = link.conns.iter().filter(|conn| conn.is_none()).count();
+        if link.dialing != 0 && link.dialing != vacant {
+            return Err(String::from("正在建立的连接数与尚未建立连接的通道数不一致"));
+        }
+        if link.dialing == 0 && vacant != 0 && vacant != CHANNELS {
+            return Err(String::from(
+                "没有正在建立的连接，却只有一部分通道建立了连接",
+            ));
+        }
+        if link.matched && vacant != 0 {
+            return Err(String::from("六条连接尚未全部建立，版本却已相符"));
+        }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    //! 内部条件的核对：投屏经过的各个状态满足这些条件，条件被破坏时能够发现。
+
+    use super::*;
+
+    const VIEW: Size = Size {
+        width: 1280,
+        height: 720,
+    };
+
+    fn source() -> Source {
+        let mut random = box_entropy::Entropy::new([0; 32]);
+        let private = Private::generate(&mut random).expect("私钥可以生成");
+        Source::new(Settings::new(VIEW), private)
+    }
+
+    fn conn(channel: Channel) -> Option<Conn> {
+        Some(Conn {
+            id: ConnId(u32::from(channel.number())),
+            decoder: Decoder::new(channel, MOST_INBOUND),
+            outbox: Segments::new(),
+        })
+    }
+
+    /// 六条连接均已建立。
+    fn connected(source: &mut Source) {
+        source.link.conns = Channel::ALL.map(conn);
+    }
+
+    /// 版本已相符，能力已向上层报告。
+    fn offered(source: &mut Source) {
+        connected(source);
+        source.link.matched = true;
+        source.link.watch = Some(Instant::ORIGIN + WATCH_AFTER);
+        source.link.offered = true;
+    }
+
+    /// 计划已下达，手机已确认画面的大小。
+    fn showing(source: &mut Source) {
+        offered(source);
+        source.link.planned = Some(VIEW);
+        source.link.view = Some(VIEW);
+    }
+
+    fn broken(reach: fn(&mut Source), change: impl FnOnce(&mut Source)) -> Result<(), String> {
+        let mut source = source();
+        reach(&mut source);
+        assert_eq!(source.check(), Ok(()));
+        change(&mut source);
+        source.check()
+    }
+
+    fn unfit(text: &str) -> Result<(), String> {
+        Err(String::from(text))
+    }
+
+    #[test]
+    fn the_states_a_projection_passes_through_satisfy_the_check() {
+        let waiting = source();
+        let mut dialing = source();
+        dialing.link.dialing = CHANNELS;
+        let mut halfway = source();
+        halfway.link.dialing = CHANNELS - 2;
+        halfway.link.conns[place(Channel::Command)] = conn(Channel::Command);
+        halfway.link.conns[place(Channel::Touch)] = conn(Channel::Touch);
+        let mut linked = source();
+        connected(&mut linked);
+        let mut known = source();
+        offered(&mut known);
+        let mut planned = source();
+        offered(&mut planned);
+        planned.link.planned = Some(VIEW);
+        let mut touched = source();
+        showing(&mut touched);
+        touched.link.decoding.configured = true;
+        touched.link.contacts.push(Contact { id: 3, x: 7, y: 9 });
+
+        for sound in [waiting, dialing, halfway, linked, known, planned, touched] {
+            assert_eq!(sound.check(), Ok(()));
+        }
+    }
+
+    #[test]
+    fn a_plan_or_a_confirmed_size_without_what_precedes_it_does_not_pass() {
+        assert_eq!(
+            broken(showing, |source| source.link.offered = false),
+            unfit("没有向上层报告过能力，却记录有计划")
+        );
+        assert_eq!(
+            broken(showing, |source| source.link.planned = None),
+            unfit("没有计划，却已确认画面的大小")
+        );
+    }
+
+    #[test]
+    fn parameter_sets_or_contacts_without_a_confirmed_size_do_not_pass() {
+        let configured = |source: &mut Source| source.link.decoding.configured = true;
+        assert_eq!(
+            broken(offered, configured),
+            unfit("画面的大小尚未确认，却已向上层报告参数集")
+        );
+        let held = |source: &mut Source| source.link.contacts.push(Contact { id: 0, x: 1, y: 1 });
+        assert_eq!(
+            broken(offered, held),
+            unfit("画面的大小尚未确认，却记录有处于按下状态的触点")
+        );
+    }
+
+    #[test]
+    fn a_watch_that_does_not_fit_whether_the_version_matched_does_not_pass() {
+        let text = "查看画面通道的时刻与协议的版本是否相符不一致";
+        assert_eq!(
+            broken(offered, |source| source.link.watch = None),
+            unfit(text)
+        );
+        let early = |source: &mut Source| source.link.watch = Some(Instant::ORIGIN);
+        assert_eq!(broken(connected, early), unfit(text));
+    }
+
+    #[test]
+    fn connections_that_do_not_fit_the_round_in_progress_do_not_pass() {
+        // 正在建立的连接数多于或少于尚未建立连接的通道数。
+        let text = "正在建立的连接数与尚未建立连接的通道数不一致";
+        let dialing = |source: &mut Source| source.link.dialing = 1;
+        assert_eq!(broken(connected, dialing), unfit(text));
+        let short = |source: &mut Source| {
+            source.link.dialing = CHANNELS - 1;
+        };
+        assert_eq!(broken(|_| {}, short), unfit(text));
+
+        // 没有正在建立的连接，却只有一部分通道建立了连接。
+        let partial = |source: &mut Source| source.link.conns[place(Channel::Voice)] = None;
+        assert_eq!(
+            broken(connected, partial),
+            unfit("没有正在建立的连接，却只有一部分通道建立了连接")
+        );
+
+        // 版本相符须在六条连接均建立之后。
+        let early = |source: &mut Source| {
+            source.link.conns[place(Channel::Voice)] = None;
+            source.link.dialing = 1;
+        };
+        assert_eq!(
+            broken(offered, early),
+            unfit("六条连接尚未全部建立，版本却已相符")
+        );
     }
 }

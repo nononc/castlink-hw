@@ -5,9 +5,10 @@
 //! 用例在画面通道上发来一帧，它向上层报告参数集与画面。
 
 use std::net::{Ipv4Addr, SocketAddr};
+use std::sync::OnceLock;
 use std::time::Duration;
 
-use box_entropy::Random;
+use box_entropy::{Entropy, Random};
 use box_model::audio::{Format, Lane, MicrophoneAudio, PerLane};
 use box_model::capability::{
     Bounds, MicrophoneAccepted, Plan, Sizes, SourceOffer, VideoOffered, VideoPlan,
@@ -18,7 +19,7 @@ use box_model::input::{Input as InputEvent, InputKinds, Key, Phase, Point, Ratio
 use box_model::status::EndReason;
 use box_model::video::{Codec, Size, VideoConfig};
 use box_types::datagram;
-use box_types::stream::{ConnId, Notice, Request};
+use box_types::stream::{ConnId, ConnectRequest, Notice, Request};
 use box_types::{
     Either, Input, InputOf, Instant, Machine, Output, OutputOf, Segments, Strict, Top,
 };
@@ -26,9 +27,12 @@ use bytes::BytesMut;
 use proto_carlife::beacon;
 use proto_carlife::cipher::Cipher;
 use proto_carlife::head_unit::MOST_SOUND;
+use proto_carlife::key::Private;
 use proto_carlife::message::{
-    self, car, key, phone, Action, Encoder, Matched, Module, Pcm, Pressed, Sound, Spot, Version,
+    self, car, key, phone, Action, Contact, Contacts, Encoder, Matched, Module, Pcm, Pressed,
+    Sound, Spot, Version,
 };
+use proto_carlife::sink::Medium;
 use proto_carlife::source::{Settings, Source};
 use proto_carlife::wire::{self, Channel, Decoder};
 
@@ -130,15 +134,53 @@ fn notices(outputs: &[Out]) -> Vec<SourceNotice> {
         .collect()
 }
 
-/// 构造私钥所用的种子。
-const SEED: [u8; 32] = [7; 32];
+/// 内容加密所用的私钥：生成一次，各个用例共用。
+fn private() -> Private {
+    static PRIVATE: OnceLock<Private> = OnceLock::new();
+    let generate = || Private::generate(&mut Entropy::new([7; 32])).expect("私钥可以生成");
+    PRIVATE.get_or_init(generate).clone()
+}
 
 /// 不要求内容加密的设定：大多数用例采用它。
 fn clear() -> Settings {
     Settings {
         encrypts: false,
-        ..Settings::new(SCREEN, SEED)
+        ..Settings::new(SCREEN)
     }
+}
+
+/// 转接盒发起的六个连接请求及其各自的通道：每个请求连接 `from` 所在地址上该通道的端口。
+fn dials(outputs: &[Out], from: SocketAddr) -> Vec<(ConnectRequest, Channel)> {
+    let requests: Vec<(ConnectRequest, Channel)> = outputs
+        .iter()
+        .map(|output| match output {
+            Output::Below(Either::Left(Request::Connect { request, to })) => {
+                assert_eq!(to.ip(), from.ip(), "应当连接发来数据报的地址");
+                let channel = Channel::ALL
+                    .into_iter()
+                    .find(|channel| Medium::default().port(*channel) == to.port())
+                    .expect("连接的端口对应一条通道");
+                (*request, channel)
+            }
+            other => panic!("只应发起连接：{other:?}"),
+        })
+        .collect();
+    let mut channels: Vec<usize> = requests
+        .iter()
+        .map(|(_, channel)| place(*channel))
+        .collect();
+    channels.sort_unstable();
+    assert_eq!(channels, [0, 1, 2, 3, 4, 5], "六条通道应当各连接一次");
+    requests
+}
+
+/// 手机发来的一个数据报。
+fn datagram_from(from: SocketAddr) -> In {
+    Input::Below(Either::Right(datagram::Notice::Received {
+        port: beacon::PORT,
+        from,
+        payload: BytesMut::new(),
+    }))
 }
 
 /// 由用例扮演手机、逐步驱动的状态机。
@@ -160,7 +202,7 @@ impl Phone {
 
     fn with(settings: Settings) -> Self {
         let mut phone = Phone {
-            source: Strict::new(Source::new(settings).expect("私钥可以生成")),
+            source: Strict::new(Source::new(settings, private())),
             now: Instant::ORIGIN,
             conns: [None; 6],
             decoders: Channel::ALL
@@ -206,30 +248,17 @@ impl Phone {
         outputs
     }
 
-    /// 发来一个数据报，接受转接盒发起的六条连接，并确认它给出了版本。
+    /// 发来一个数据报，接受转接盒发起的六条连接，并确认它给出了版本。此前的连接已不复存在。
     fn discover(&mut self) {
+        self.conns = [None; 6];
+        self.decoders = Channel::ALL
+            .map(|channel| Decoder::new(channel, 8 * 1024 * 1024))
+            .into();
+        self.cipher = None;
         let from = SocketAddr::new(Ipv4Addr::LOCALHOST.into(), 40_000);
-        let outputs = self.feed(Input::Below(Either::Right(datagram::Notice::Received {
-            port: beacon::PORT,
-            from,
-            payload: BytesMut::new(),
-        })));
-        let mut requests = Vec::new();
-        for output in outputs {
-            match output {
-                Output::Below(Either::Left(Request::Connect { request, to })) => {
-                    assert_eq!(to.ip(), from.ip(), "应当连接发来数据报的地址");
-                    requests.push(request);
-                }
-                other => panic!("只应发起连接：{other:?}"),
-            }
-        }
-        assert_eq!(requests.len(), 6, "应当连接六个端口");
-        for request in requests {
-            let channel = Channel::ALL
-                .into_iter()
-                .find(|channel| u32::from(channel.number()) == request.0)
-                .expect("连接的编号对应一条通道");
+        let outputs = self.feed(datagram_from(from));
+        let requests = dials(&outputs, from);
+        for (request, channel) in requests {
             self.next += 1;
             let conn = ConnId(self.next);
             self.conns[place(channel)] = Some(conn);
@@ -383,7 +412,11 @@ fn a_frame_is_reported_as_its_parameter_sets_and_then_each_picture() {
                 }
             );
             assert!(frame.keyframe);
-            assert_eq!(&frame.data[..], &keyframe()[..]);
+            assert_eq!(
+                &frame.data[..],
+                &keyframe()[SETS.len()..],
+                "报告的画面不含参数集"
+            );
         }
         other => panic!("应当先报告参数集，再报告画面：{other:?}"),
     }
@@ -406,14 +439,52 @@ fn a_frame_is_reported_as_its_parameter_sets_and_then_each_picture() {
         other => panic!("应当报告一帧画面：{other:?}"),
     }
 
-    // 其后再次带有参数集的关键帧也只报告画面：参数集不再报告。
+    // 其后再次带有参数集的关键帧也只报告画面：参数集不再报告，画面中不含参数集。
     match notices(&phone.say(Channel::Video, phone::PICTURE, &keyframe())).as_slice() {
-        [SourceNotice::Content(Content::Video(frame))] => assert!(frame.keyframe),
+        [SourceNotice::Content(Content::Video(frame))] => {
+            assert!(frame.keyframe);
+            assert_eq!(&frame.data[..], &keyframe()[SETS.len()..]);
+        }
         other => panic!("参数集只应报告一次：{other:?}"),
     }
 
+    // 参数集之后是依赖此前各帧的片时，该帧不是关键帧。
+    let led = [&SETS[..], &unit(0x41, 48)].concat();
+    match notices(&phone.say(Channel::Video, phone::PICTURE, &led)).as_slice() {
+        [SourceNotice::Content(Content::Video(frame))] => {
+            assert!(!frame.keyframe, "参数集之后不是 IDR 片的帧不是关键帧");
+            assert_eq!(&frame.data[..], &led[SETS.len()..]);
+        }
+        other => panic!("应当报告一帧画面：{other:?}"),
+    }
+
+    // 只有参数集的一帧没有画面可报告。
+    assert!(notices(&phone.say(Channel::Video, phone::PICTURE, &SETS)).is_empty());
+
     // 画面通道上的心跳（空正文）不产生报告。
     assert!(notices(&phone.say(Channel::Video, phone::HEARTBEAT, &[])).is_empty());
+}
+
+#[test]
+fn parameter_sets_that_arrive_alone_are_reported_before_the_pictures_that_follow() {
+    let mut phone = Phone::new();
+    phone.greeted();
+    phone.projecting(1280, 720);
+
+    match notices(&phone.say(Channel::Video, phone::PICTURE, &SETS)).as_slice() {
+        [SourceNotice::Content(Content::VideoConfig(config))] => {
+            assert_eq!(&config.parameter_sets[..], &SETS[..]);
+        }
+        other => panic!("只有参数集的一帧应当只报告参数集：{other:?}"),
+    }
+    let idr = unit(0x65, 48);
+    match notices(&phone.say(Channel::Video, phone::PICTURE, &idr)).as_slice() {
+        [SourceNotice::Content(Content::Video(frame))] => {
+            assert!(frame.keyframe);
+            assert_eq!(&frame.data[..], &idr[..]);
+        }
+        other => panic!("参数集已报告，其后的画面应当逐帧报告：{other:?}"),
+    }
 }
 
 #[test]
@@ -425,7 +496,7 @@ fn content_encryption_is_negotiated_and_applied_both_ways() {
         }
     }
 
-    let mut phone = Phone::with(Settings::new(SCREEN, SEED));
+    let mut phone = Phone::with(Settings::new(SCREEN));
     phone.greeted();
 
     // 手机询问各项功能：车机声明要求内容加密。
@@ -646,23 +717,97 @@ fn a_sound_packet_over_the_limit_ends_the_connection() {
     );
 }
 
+/// 画面为 1280×720 时位于像素 (`x`, `y`) 的一次触控。
+fn touch_at(pointer: u8, phase: Phase, x: u32, y: u32) -> SourceRequest {
+    feedback(Feedback::Input(InputEvent::Touch(Touch {
+        pointer,
+        phase,
+        point: Point {
+            x: Ratio::of(x, 1280),
+            y: Ratio::of(y, 720),
+        },
+    })))
+}
+
 #[test]
-fn touch_keys_and_the_knob_are_sent_to_the_phone() {
+fn touches_are_sent_with_every_contact_and_its_number() {
     let mut phone = Phone::new();
     phone.greeted();
     phone.projecting(1280, 720);
+    let told = |phone: &mut Phone, request: SourceRequest| {
+        assert!(notices(&phone.above(request)).is_empty());
+        let said = phone.said(Channel::Touch);
+        assert_eq!(said.len(), 1, "{said:?}");
+        assert_eq!(said[0].0, car::CONTACTS);
+        let all = Contacts::parse(&said[0].1).expect("可解析");
+        let action = all.action();
+        (action.kind(), action.index(), all.contacts().to_vec())
+    };
+    let (first, second) = (
+        Contact {
+            id: 1,
+            x: 640,
+            y: 360,
+        },
+        Contact {
+            id: 4,
+            x: 100,
+            y: 50,
+        },
+    );
 
-    let at = |x, y| Point {
-        x: Ratio::of(x, 1280),
-        y: Ratio::of(y, 720),
-    };
-    // 触控：比例按已确认的大小换算为像素。
-    let down = Touch {
-        pointer: 0,
-        phase: Phase::Began,
-        point: at(640, 360),
-    };
-    assert!(notices(&phone.above(feedback(Feedback::Input(InputEvent::Touch(down))))).is_empty());
+    // 触控：比例按已确认的大小换算为像素，触点的编号原样给出。
+    assert_eq!(
+        told(&mut phone, touch_at(1, Phase::Began, 640, 360)),
+        (Action::DOWN, 0, vec![first])
+    );
+    // 另一个触点按下：动作码中是它的序号，正文中是全部触点。
+    assert_eq!(
+        told(&mut phone, touch_at(4, Phase::Began, 100, 50)),
+        (Action::ANOTHER_DOWN, 1, vec![first, second])
+    );
+    let moved = Contact { x: 110, ..second };
+    assert_eq!(
+        told(&mut phone, touch_at(4, Phase::Moved, 110, 50)),
+        (Action::MOVE, 0, vec![first, moved])
+    );
+    // 一个触点抬起而另一个仍按下：动作码中是抬起的触点的序号，此后它不再出现。
+    assert_eq!(
+        told(&mut phone, touch_at(1, Phase::Ended, 640, 360)),
+        (Action::ANOTHER_UP, 0, vec![first, moved])
+    );
+    assert_eq!(
+        told(&mut phone, touch_at(4, Phase::Ended, 110, 50)),
+        (Action::UP, 0, vec![moved])
+    );
+    // 全部抬起之后再次按下是一次新的按下，而非又一个触点按下。
+    assert_eq!(
+        told(&mut phone, touch_at(1, Phase::Began, 640, 360)),
+        (Action::DOWN, 0, vec![first])
+    );
+    assert_eq!(
+        told(&mut phone, touch_at(1, Phase::Cancelled, 640, 360)),
+        (Action::CANCEL, 0, vec![first])
+    );
+
+    // 未经按下的移动与抬起不发送。
+    for phase in [Phase::Moved, Phase::Ended, Phase::Cancelled] {
+        assert!(phone.above(touch_at(2, phase, 5, 5)).is_empty());
+        assert!(phone.said(Channel::Touch).is_empty());
+    }
+}
+
+#[test]
+fn touch_keys_and_the_knob_are_sent_to_the_phone() {
+    let mut phone = Phone::with(Settings {
+        contacts: false,
+        ..clear()
+    });
+    phone.greeted();
+    phone.projecting(1280, 720);
+
+    // 触控：比例按已确认的大小换算为像素。不以全部触点的写法报告时，采用一个动作码加触点的写法。
+    assert!(notices(&phone.above(touch_at(0, Phase::Began, 640, 360))).is_empty());
     let said = phone.said(Channel::Touch);
     assert_eq!(said.len(), 1, "{said:?}");
     assert_eq!(said[0].0, car::ACTION);
@@ -670,12 +815,7 @@ fn touch_keys_and_the_knob_are_sent_to_the_phone() {
     assert_eq!(action.kind(), Action::DOWN);
     assert_eq!(action.first, Some(Spot { x: 640, y: 360 }));
 
-    let up = Touch {
-        pointer: 0,
-        phase: Phase::Ended,
-        point: at(640, 360),
-    };
-    phone.above(feedback(Feedback::Input(InputEvent::Touch(up))));
+    phone.above(touch_at(0, Phase::Ended, 640, 360));
     let said = phone.said(Channel::Touch);
     assert_eq!(
         Action::parse(&said[0].1).expect("可解析").kind(),
@@ -683,24 +823,14 @@ fn touch_keys_and_the_knob_are_sent_to_the_phone() {
     );
 
     // 抬起之后再次按下是一次新的按下，而非又一个触点按下。
-    let again = Touch {
-        pointer: 0,
-        phase: Phase::Began,
-        point: at(640, 360),
-    };
-    phone.above(feedback(Feedback::Input(InputEvent::Touch(again))));
+    phone.above(touch_at(0, Phase::Began, 640, 360));
     let said = phone.said(Channel::Touch);
     assert_eq!(
         Action::parse(&said[0].1).expect("可解析").kind(),
         Action::DOWN
     );
     // 清理此后的按下状态。
-    let lift = Touch {
-        pointer: 0,
-        phase: Phase::Ended,
-        point: at(640, 360),
-    };
-    phone.above(feedback(Feedback::Input(InputEvent::Touch(lift))));
+    phone.above(touch_at(0, Phase::Ended, 640, 360));
     let _ = phone.said(Channel::Touch);
 
     // 按键：按下发送，抬起不发送。
@@ -748,15 +878,22 @@ fn hiding_and_showing_pause_and_resume_the_picture() {
 }
 
 #[test]
-fn a_keyframe_request_asks_the_phone_to_pause_and_start() {
+fn a_keyframe_request_asks_the_phone_to_restart_from_a_keyframe() {
     let mut phone = Phone::new();
     phone.greeted();
+    // 画面的大小尚未确认时，手机尚未发送画面：不必请求。
+    phone.above(feedback(Feedback::KeyframeNeeded));
+    assert!(phone.said(Channel::Command).is_empty());
+
     phone.projecting(1280, 720);
     phone.above(feedback(Feedback::KeyframeNeeded));
-    assert_eq!(
-        phone.said(Channel::Command),
-        [(car::PAUSE, vec![]), (car::START, vec![])]
-    );
+    assert_eq!(phone.said(Channel::Command), [(car::RESET, vec![])]);
+
+    // 界面隐藏期间手机不发送画面：不必请求；重新显示时要求开始，手机自一个关键帧发送。
+    phone.above(feedback(Feedback::Presence(Presence::Hidden)));
+    let _ = phone.said(Channel::Command);
+    phone.above(feedback(Feedback::KeyframeNeeded));
+    assert!(phone.said(Channel::Command).is_empty());
 }
 
 #[test]
@@ -819,14 +956,175 @@ fn a_phone_that_stops_sending_pictures_is_given_up() {
 }
 
 #[test]
-fn stopping_ends_the_projection() {
+fn stopping_drops_the_connections_without_reporting_an_end_and_the_phone_is_offered_again() {
     let mut phone = Phone::new();
     phone.greeted();
     phone.projecting(1280, 720);
+
+    // 停止不是对端离开：六条连接被关闭，不向上层报告结束。
     let outputs = phone.above(SourceRequest::Stop(EndReason::Requested));
-    assert_eq!(
-        notices(&outputs),
-        [SourceNotice::Ended(EndReason::Requested)]
-    );
+    let mut closed: Vec<ConnId> = outputs
+        .iter()
+        .map(|output| match output {
+            Output::Below(Either::Left(Request::Close { conn })) => *conn,
+            other => panic!("停止时只应关闭连接：{other:?}"),
+        })
+        .collect();
+    closed.sort();
+    let mut held: Vec<ConnId> = phone.conns.iter().flatten().copied().collect();
+    held.sort();
+    assert_eq!(closed, held, "停止时应当关闭全部六条连接");
+
+    // 已关闭的连接上此后到达的通知不再有任何作用。
+    let conn = phone.conns[place(Channel::Video)].expect("已建立");
+    assert!(phone
+        .feed(Input::Below(Either::Left(Notice::Closed { conn })))
+        .is_empty());
+
+    // 手机重新接入：再次握手、再次得到能力，计划再次告知手机。
+    assert_eq!(phone.greeted(), offer());
+    phone.projecting(1280, 720);
     let _ = phone.stashed();
+}
+
+#[test]
+fn a_connection_left_over_from_an_earlier_round_is_closed_and_not_taken_for_the_current_one() {
+    let mut phone = Phone::new();
+    let from = SocketAddr::new(Ipv4Addr::LOCALHOST.into(), 40_000);
+
+    // 第一轮：一条连接未能建立，本轮到此结束；其余各条的结果尚未到达。
+    let first = dials(&phone.feed(datagram_from(from)), from);
+    let failed = Notice::ConnectFailed {
+        request: first[0].0,
+    };
+    assert!(phone.feed(Input::Below(Either::Left(failed))).is_empty());
+
+    // 第二轮：连接请求的编号与第一轮的各不相同。
+    let second = dials(&phone.feed(datagram_from(from)), from);
+    for (request, _) in &first {
+        assert!(
+            second.iter().all(|(again, _)| again != request),
+            "两轮的连接请求应当可以区分"
+        );
+    }
+
+    // 第一轮迟到的结果：建立的连接随即关闭，未能建立的不影响本轮。
+    let late = Notice::Connected {
+        request: first[1].0,
+        conn: ConnId(900),
+    };
+    assert_eq!(
+        phone.feed(Input::Below(Either::Left(late))),
+        [Output::Below(Either::Left(Request::Close {
+            conn: ConnId(900)
+        }))]
+    );
+    let failed = Notice::ConnectFailed {
+        request: first[2].0,
+    };
+    assert!(phone.feed(Input::Below(Either::Left(failed))).is_empty());
+
+    // 第二轮的六条连接均建立之后给出版本。
+    for (request, channel) in second {
+        phone.next += 1;
+        let conn = ConnId(phone.next);
+        phone.conns[place(channel)] = Some(conn);
+        let connected = Notice::Connected { request, conn };
+        assert!(phone.feed(Input::Below(Either::Left(connected))).is_empty());
+    }
+    let said: Vec<u32> = phone
+        .said(Channel::Command)
+        .into_iter()
+        .map(|(id, _)| id)
+        .collect();
+    assert_eq!(said, [car::VERSION]);
+}
+
+#[test]
+fn a_connection_established_after_its_round_has_ended_is_closed() {
+    let mut phone = Phone::new();
+    let from = SocketAddr::new(Ipv4Addr::LOCALHOST.into(), 40_000);
+    let round = dials(&phone.feed(datagram_from(from)), from);
+
+    // 两条已建立。同一个请求的结果再次到达时，其中的连接随即关闭，不取代已建立的一条。
+    let mut closed = Vec::new();
+    for (index, (request, _)) in round.iter().take(2).enumerate() {
+        let conn = ConnId(10 + index as u32);
+        let connected = Notice::Connected {
+            request: *request,
+            conn,
+        };
+        assert!(phone.feed(Input::Below(Either::Left(connected))).is_empty());
+        closed.push(Output::Below(Either::Left(Request::Close { conn })));
+    }
+    let twice = Notice::Connected {
+        request: round[0].0,
+        conn: ConnId(30),
+    };
+    assert_eq!(
+        phone.feed(Input::Below(Either::Left(twice))),
+        [Output::Below(Either::Left(Request::Close {
+            conn: ConnId(30)
+        }))]
+    );
+
+    // 第三条未能建立：本轮到此结束，已建立的两条被关闭。
+    let failed = Notice::ConnectFailed {
+        request: round[2].0,
+    };
+    assert_eq!(phone.feed(Input::Below(Either::Left(failed))), closed);
+
+    // 本轮其余的连接此后才建立：随即关闭。
+    let late = Notice::Connected {
+        request: round[3].0,
+        conn: ConnId(20),
+    };
+    assert_eq!(
+        phone.feed(Input::Below(Either::Left(late))),
+        [Output::Below(Either::Left(Request::Close {
+            conn: ConnId(20)
+        }))]
+    );
+}
+
+#[test]
+fn what_the_phone_sends_before_the_six_connections_are_established_is_ignored() {
+    let mut phone = Phone::new();
+    let from = SocketAddr::new(Ipv4Addr::LOCALHOST.into(), 40_000);
+    let round = dials(&phone.feed(datagram_from(from)), from);
+
+    // 命令通道与画面通道已建立，其余各条尚未建立：转接盒尚未给出版本，手机的答复不予理会。
+    for (request, channel) in &round {
+        if matches!(channel, Channel::Command | Channel::Video) {
+            phone.next += 1;
+            let conn = ConnId(phone.next);
+            phone.conns[place(*channel)] = Some(conn);
+            let connected = Notice::Connected {
+                request: *request,
+                conn,
+            };
+            assert!(phone.feed(Input::Below(Either::Left(connected))).is_empty());
+        }
+    }
+    assert!(phone
+        .say(Channel::Command, phone::MATCH, &Matched(true).encode())
+        .is_empty());
+    assert!(phone.say(Channel::Video, phone::HEARTBEAT, &[]).is_empty());
+
+    // 其余各条建立之后给出版本，此后的答复才被接受。
+    for (request, channel) in &round {
+        if !matches!(channel, Channel::Command | Channel::Video) {
+            phone.next += 1;
+            let conn = ConnId(phone.next);
+            phone.conns[place(*channel)] = Some(conn);
+            let connected = Notice::Connected {
+                request: *request,
+                conn,
+            };
+            assert!(phone.feed(Input::Below(Either::Left(connected))).is_empty());
+        }
+    }
+    assert_eq!(phone.said(Channel::Command).len(), 1);
+    let outputs = phone.say(Channel::Command, phone::MATCH, &Matched(true).encode());
+    assert_eq!(notices(&outputs), [SourceNotice::Offer(offer())]);
 }
