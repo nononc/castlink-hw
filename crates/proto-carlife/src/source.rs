@@ -49,10 +49,12 @@ use box_types::{
 use bytes::BytesMut;
 
 use crate::beacon;
+use crate::cipher::Cipher;
 use crate::head_unit::{MOST_FORMAT, MOST_PICTURE, MOST_SOUND, WATCH_AFTER, WATCH_EVERY};
+use crate::key::Private;
 use crate::message::{
-    self, car, key, phone, Action, Contact, Contacts, Device, Encoder, Matched, Module, Pcm,
-    Pressed, Sound, Spot, Version,
+    self, car, key, phone, Action, Contact, Contacts, Device, Encoder, Feature, Matched, Module,
+    Pcm, Pressed, Sound, Spot, Version,
 };
 use crate::sink::Medium;
 use crate::wire::{self, Channel, Decoder, Message};
@@ -118,19 +120,25 @@ pub struct Settings {
     pub max_frame_rate: u8,
     /// 以全部触点的写法报告触控；否则以一个动作码加一至两个触点的写法报告。
     pub contacts: bool,
+    /// 要求内容加密：手机据此在功能表之后交换密钥，此后的正文加密。
+    pub encrypts: bool,
+    /// 随机数的种子，取自操作系统：内容加密的私钥由它生成。
+    pub seed: [u8; 32],
     /// 报告给手机的设备信息。
     pub device: Device,
 }
 
 impl Settings {
-    /// 通常的设定。
-    pub fn new(screen: Size) -> Self {
+    /// 通常的设定。`seed` 是取自操作系统的随机字节。
+    pub fn new(screen: Size, seed: [u8; 32]) -> Self {
         Settings {
             screen,
             version: Version { major: 1, minor: 0 },
             medium: Medium::default(),
             max_frame_rate: 30,
             contacts: false,
+            encrypts: true,
+            seed,
             device: Device {
                 os: String::from("Android"),
                 manufacturer: String::from("CastLink"),
@@ -208,11 +216,20 @@ struct Link {
     contacts: Vec<Contact>,
     /// 手机已要求使用车机的麦克风，尚未要求停止。
     recording: bool,
+    /// 内容加密的密钥。手机交来并还原之后，收发长度不为零的正文均经过它。
+    cipher: Option<Cipher>,
+    /// 手机已声明加密就绪：此后可以发送显示区域的大小。
+    cipher_ready: bool,
+    /// 显示区域的大小已发送。
+    encoder_sent: bool,
+    /// 计划中每秒的帧数。
+    frame_rate: u8,
 }
 
 /// CarLife 扮演车机的会话状态机。
 pub struct Source {
     settings: Settings,
+    private: Private,
     outputs: VecDeque<OutputOf<Source>>,
     /// 正在数据报端口上等待。
     listening: bool,
@@ -221,20 +238,29 @@ pub struct Source {
 
 impl Source {
     /// 构造一台扮演 CarLife 车机的状态机，随即在数据报端口上等待手机。
-    pub fn new(settings: Settings) -> Source {
+    ///
+    /// 内容加密的私钥由 `settings.seed` 生成。随机字节的来源失常、私钥无法生成时没有。
+    pub fn new(settings: Settings) -> Option<Source> {
+        let private = Private::generate(&mut box_entropy::Entropy::new(settings.seed))?;
         let mut source = Source {
             settings,
+            private,
             outputs: VecDeque::new(),
             listening: false,
             link: Link::default(),
         };
         source.listen(true);
-        source
+        Some(source)
     }
 
     /// 扮演 CarLife 车机时所用的设定。
     pub fn settings(&self) -> &Settings {
         &self.settings
+    }
+
+    /// 内容加密是否已经生效。
+    pub fn sealed(&self) -> bool {
+        self.link.cipher.is_some()
     }
 
     /// 手机在设备信息中报告的内容。尚未收到时没有。
@@ -275,18 +301,22 @@ impl Source {
         })
     }
 
-    /// 在 `channel` 上发送一条消息。该通道的连接尚未建立时不发送。
+    /// 在 `channel` 上发送一条消息。该通道的连接尚未建立时不发送。内容加密生效之后，长度不为零的正文加密。
     fn send(&mut self, channel: Channel, id: u32, body: &[u8]) {
-        let Some(conn) = self
-            .link
-            .conns
-            .get_mut(place(channel))
-            .and_then(Option::as_mut)
-        else {
+        let Link { conns, cipher, .. } = &mut self.link;
+        let Some(conn) = conns.get_mut(place(channel)).and_then(Option::as_mut) else {
             return;
         };
         let mut wire = BytesMut::new();
-        if wire::encode(channel, id, 0, body, &mut wire).is_ok() {
+        let written = match cipher.as_ref().filter(|_| !body.is_empty()) {
+            Some(cipher) => {
+                let mut sealed = BytesMut::new();
+                cipher.seal(body, &mut sealed);
+                wire::encode(channel, id, 0, &sealed, &mut wire)
+            }
+            None => wire::encode(channel, id, 0, body, &mut wire),
+        };
+        if written.is_ok() {
             conn.outbox.push(wire.freeze());
         }
     }
@@ -375,7 +405,40 @@ impl Source {
         }
     }
 
-    /// 会话下达计划：把计划中画面的大小报告给手机，要求它据此输出画面。
+    /// 手机询问各项功能：给出麦克风可用、声音经本协议的通道，以及是否要求内容加密。
+    fn features(&mut self) {
+        let listed = [
+            (Feature::MICROPHONE, 0),
+            (Feature::SOUND_PATH, 0),
+            (Feature::ENCRYPTION, i32::from(self.settings.encrypts)),
+        ];
+        let listed = listed.map(|(name, value)| Feature { name, value });
+        self.command(car::FEATURES, &Feature::encode_list(&listed));
+    }
+
+    /// 手机索取公钥：给出内容加密所用的公钥文本。
+    fn give_public_key(&mut self) {
+        if let Some(text) = self.private.public_text() {
+            self.command(car::PUBLIC_KEY, &message::with_text(&text));
+        }
+    }
+
+    /// 手机交来以公钥加密的内容加密密钥：还原之后内容加密随即生效，确认收到。
+    /// 还原所得不是一把密钥时，双方所持的不是同一把，本次连接结束。
+    fn keyed(&mut self, body: &[u8]) {
+        match message::text(body)
+            .ok()
+            .and_then(|text| self.private.unseal(text))
+        {
+            Some(key) => {
+                self.link.cipher = Some(Cipher::new(&key));
+                self.command(car::KEY_RECEIVED, &[]);
+            }
+            None => self.end(EndReason::Internal),
+        }
+    }
+
+    /// 会话下达计划：记下计划中画面的大小，到可以发送时把它报告给手机。
     fn start(&mut self, plan: Plan) {
         let Some(video) = plan.video else {
             // 本片只接收画面：计划中没有画面时以协商失败结束。
@@ -385,10 +448,28 @@ impl Source {
             return;
         }
         self.link.planned = Some(video.size);
+        self.link.frame_rate = video.frame_rate;
+        self.tell_size();
+    }
+
+    /// 要求内容加密时，须待加密就绪才可以发送。
+    fn encryption_ready(&self) -> bool {
+        !self.settings.encrypts || self.link.cipher_ready
+    }
+
+    /// 计划已下达且加密已就绪时，把显示区域的大小报告给手机，只报告一次。
+    fn tell_size(&mut self) {
+        let (Some(size), false) = (self.link.planned, self.link.encoder_sent) else {
+            return;
+        };
+        if !self.encryption_ready() {
+            return;
+        }
+        self.link.encoder_sent = true;
         let screen = Encoder {
-            width: u32::from(video.size.width),
-            height: u32::from(video.size.height),
-            frame_rate: u32::from(video.frame_rate),
+            width: u32::from(size.width),
+            height: u32::from(size.height),
+            frame_rate: u32::from(self.link.frame_rate),
         };
         self.command(car::ENCODER, &screen.encode());
     }
@@ -601,6 +682,13 @@ impl Source {
             },
             _ if !self.link.matched => {}
             phone::DEVICE => self.introduced(body),
+            phone::FEATURES_WANTED => self.features(),
+            phone::PUBLIC_KEY_WANTED => self.give_public_key(),
+            phone::KEY => self.keyed(body),
+            phone::CIPHER_READY => {
+                self.link.cipher_ready = true;
+                self.tell_size();
+            }
             phone::ENCODER_READY => self.began(body),
             phone::MICROPHONE_START | phone::MICROPHONE_WAKE => self.want_microphone(true),
             phone::MICROPHONE_END => self.want_microphone(false),
@@ -690,12 +778,18 @@ impl Source {
             let polled = conn
                 .and_then(Option::as_mut)
                 .map(|conn| conn.decoder.poll());
-            let Some(Ok(Some(Message { id, body, .. }))) = polled else {
+            let Some(Ok(Some(Message { id, mut body, .. }))) = polled else {
                 if matches!(polled, Some(Err(_))) {
                     self.end(EndReason::Internal);
                 }
                 break;
             };
+            if let Some(cipher) = self.link.cipher.as_ref().filter(|_| !body.is_empty()) {
+                if cipher.open(&mut body).is_err() {
+                    self.end(EndReason::Internal);
+                    break;
+                }
+            }
             if !fits(channel, id, body.len()) {
                 self.end(EndReason::Internal);
                 break;

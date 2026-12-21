@@ -7,6 +7,7 @@
 use std::net::{Ipv4Addr, SocketAddr};
 use std::time::Duration;
 
+use box_entropy::Random;
 use box_model::audio::{Format, Lane, MicrophoneAudio, PerLane};
 use box_model::capability::{
     Bounds, MicrophoneAccepted, Plan, Sizes, SourceOffer, VideoOffered, VideoPlan,
@@ -23,9 +24,10 @@ use box_types::{
 };
 use bytes::BytesMut;
 use proto_carlife::beacon;
+use proto_carlife::cipher::Cipher;
 use proto_carlife::head_unit::MOST_SOUND;
 use proto_carlife::message::{
-    car, key, phone, Action, Encoder, Matched, Module, Pcm, Pressed, Sound, Spot, Version,
+    self, car, key, phone, Action, Encoder, Matched, Module, Pcm, Pressed, Sound, Spot, Version,
 };
 use proto_carlife::source::{Settings, Source};
 use proto_carlife::wire::{self, Channel, Decoder};
@@ -128,6 +130,17 @@ fn notices(outputs: &[Out]) -> Vec<SourceNotice> {
         .collect()
 }
 
+/// 构造私钥所用的种子。
+const SEED: [u8; 32] = [7; 32];
+
+/// 不要求内容加密的设定：大多数用例采用它。
+fn clear() -> Settings {
+    Settings {
+        encrypts: false,
+        ..Settings::new(SCREEN, SEED)
+    }
+}
+
 /// 由用例扮演手机、逐步驱动的状态机。
 struct Phone {
     source: Strict<Source>,
@@ -136,12 +149,18 @@ struct Phone {
     decoders: Vec<Decoder>,
     next: u32,
     stash: Vec<Out>,
+    /// 内容加密生效之后，手机发出与收到的长度不为零的正文均经过它。
+    cipher: Option<Cipher>,
 }
 
 impl Phone {
     fn new() -> Self {
+        Phone::with(clear())
+    }
+
+    fn with(settings: Settings) -> Self {
         let mut phone = Phone {
-            source: Strict::new(Source::new(Settings::new(SCREEN))),
+            source: Strict::new(Source::new(settings).expect("私钥可以生成")),
             now: Instant::ORIGIN,
             conns: [None; 6],
             decoders: Channel::ALL
@@ -149,6 +168,7 @@ impl Phone {
                 .into(),
             next: 0,
             stash: Vec::new(),
+            cipher: None,
         };
         let bound = phone.drain();
         assert_eq!(
@@ -232,9 +252,17 @@ impl Phone {
         );
     }
 
-    /// 手机在 `channel` 上发送一条消息。
+    /// 手机在 `channel` 上发送一条消息。内容加密生效之后，长度不为零的正文加密。
     fn say(&mut self, channel: Channel, id: u32, body: &[u8]) -> Vec<Out> {
         let conn = self.conns[place(channel)].expect("该通道的连接已建立");
+        let mut sealed = BytesMut::new();
+        let body = match self.cipher.as_ref().filter(|_| !body.is_empty()) {
+            Some(cipher) => {
+                cipher.seal(body, &mut sealed);
+                &sealed[..]
+            }
+            None => body,
+        };
         let mut bytes = BytesMut::new();
         wire::encode(channel, id, 0, body, &mut bytes).expect("可以容纳");
         self.feed(Input::Below(Either::Left(Notice::Data { conn, bytes })))
@@ -260,7 +288,11 @@ impl Phone {
             .poll()
             .expect("长度在上限之内")
         {
-            messages.push((message.id, message.body.to_vec()));
+            let mut body = message.body;
+            if let Some(cipher) = self.cipher.as_ref().filter(|_| !body.is_empty()) {
+                cipher.open(&mut body).expect("正文以商定的密钥加密");
+            }
+            messages.push((message.id, body.to_vec()));
         }
         messages
     }
@@ -382,6 +414,73 @@ fn a_frame_is_reported_as_its_parameter_sets_and_then_each_picture() {
 
     // 画面通道上的心跳（空正文）不产生报告。
     assert!(notices(&phone.say(Channel::Video, phone::HEARTBEAT, &[])).is_empty());
+}
+
+#[test]
+fn content_encryption_is_negotiated_and_applied_both_ways() {
+    struct Filler<'a>(&'a mut box_sim::Rng);
+    impl Random for Filler<'_> {
+        fn fill(&mut self, out: &mut [u8]) {
+            out.copy_from_slice(&self.0.bytes(out.len()));
+        }
+    }
+
+    let mut phone = Phone::with(Settings::new(SCREEN, SEED));
+    phone.greeted();
+
+    // 手机询问各项功能：车机声明要求内容加密。
+    assert!(notices(&phone.say(Channel::Command, phone::FEATURES_WANTED, &[])).is_empty());
+    assert_eq!(
+        phone.said(Channel::Command).first().map(|(id, _)| *id),
+        Some(car::FEATURES)
+    );
+
+    // 密钥交换：取公钥、生成密钥、封好交回。
+    assert!(notices(&phone.say(Channel::Command, phone::PUBLIC_KEY_WANTED, &[])).is_empty());
+    let said = phone.said(Channel::Command);
+    assert_eq!(said[0].0, car::PUBLIC_KEY);
+    let public = message::text(&said[0].1).expect("公钥文本");
+    let mut rng = box_sim::Rng::new(91);
+    let (secret, sealed) =
+        proto_carlife::key::exchange(public, &mut Filler(&mut rng)).expect("公钥可用");
+
+    assert!(!phone.source.inner().sealed());
+    let keyed = phone.say(Channel::Command, phone::KEY, &message::with_text(&sealed));
+    assert!(notices(&keyed).is_empty());
+    assert!(phone.source.inner().sealed(), "车机收到密钥后加密生效");
+    assert_eq!(phone.said(Channel::Command), [(car::KEY_RECEIVED, vec![])]);
+    phone.cipher = Some(Cipher::new(&secret));
+
+    // 加密尚未就绪：即使下达计划也不发送显示区域的大小。
+    assert!(notices(&phone.above(SourceRequest::Start(plan(1280, 720)))).is_empty());
+    assert!(
+        phone.said(Channel::Command).is_empty(),
+        "加密就绪之前不发送大小"
+    );
+
+    // 手机声明加密就绪：这才发送大小，并且已加密（用例解密后核对）。
+    assert!(notices(&phone.say(Channel::Command, phone::CIPHER_READY, &[])).is_empty());
+    let said = phone.said(Channel::Command);
+    assert_eq!(said.len(), 1);
+    assert_eq!(said[0].0, car::ENCODER);
+    let encoder = Encoder::parse(&said[0].1).expect("可解析");
+    assert_eq!((encoder.width, encoder.height), (1280, 720));
+
+    let ready = Encoder {
+        width: 1280,
+        height: 720,
+        frame_rate: 30,
+    }
+    .encode();
+    assert!(notices(&phone.say(Channel::Command, phone::ENCODER_READY, &ready)).is_empty());
+    assert_eq!(phone.said(Channel::Command), [(car::START, vec![])]);
+
+    // 加密之后画面仍然报告。
+    match notices(&phone.say(Channel::Video, phone::PICTURE, &keyframe())).as_slice() {
+        [SourceNotice::Content(Content::VideoConfig(_)), SourceNotice::Content(Content::Video(_))] =>
+            {}
+        other => panic!("加密之后画面应仍然报告：{other:?}"),
+    }
 }
 
 #[test]
