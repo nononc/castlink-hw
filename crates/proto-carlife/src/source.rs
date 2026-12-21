@@ -32,10 +32,13 @@ use alloc::string::String;
 use core::convert::Infallible;
 use core::net::{IpAddr, SocketAddr};
 
+use alloc::vec::Vec;
+
 use box_model::audio::PerLane;
 use box_model::capability::{Bounds, MicrophoneAccepted, Plan, Sizes, SourceOffer, VideoOffered};
-use box_model::endpoint::{Content, SourceEnd, SourceNotice, SourceRequest};
-use box_model::input::InputKinds;
+use box_model::display::Presence;
+use box_model::endpoint::{Content, Feedback, SourceEnd, SourceNotice, SourceRequest};
+use box_model::input::{Input as InputEvent, InputKinds, Key, Phase, Ratio, Touch, Turn};
 use box_model::status::EndReason;
 use box_model::video::{Codec, Size, VideoConfig, VideoFrame};
 use box_types::datagram::{self, Datagrams};
@@ -47,7 +50,10 @@ use bytes::BytesMut;
 
 use crate::beacon;
 use crate::head_unit::{MOST_PICTURE, WATCH_AFTER, WATCH_EVERY};
-use crate::message::{self, car, phone, Device, Encoder, Matched, Module, Version};
+use crate::message::{
+    self, car, key, phone, Action, Contact, Contacts, Device, Encoder, Matched, Module, Pressed,
+    Spot, Version,
+};
 use crate::sink::Medium;
 use crate::wire::{self, Channel, Decoder, Message};
 
@@ -82,6 +88,8 @@ pub struct Settings {
     pub medium: Medium,
     /// 向手机声明的每秒帧数上限。
     pub max_frame_rate: u8,
+    /// 以全部触点的写法报告触控；否则以一个动作码加一至两个触点的写法报告。
+    pub contacts: bool,
     /// 报告给手机的设备信息。
     pub device: Device,
 }
@@ -94,6 +102,7 @@ impl Settings {
             version: Version { major: 1, minor: 0 },
             medium: Medium::default(),
             max_frame_rate: 30,
+            contacts: false,
             device: Device {
                 os: String::from("Android"),
                 manufacturer: String::from("CastLink"),
@@ -103,7 +112,8 @@ impl Settings {
         }
     }
 
-    /// 可输出的内容：手机可输出 H.264 画面，大小不超过显示区域；声音、麦克风与输入暂不接收。
+    /// 可输出的内容：手机可输出 H.264 画面，大小不超过显示区域，并接受触控、按键与旋钮；
+    /// 声音与麦克风暂不接收。
     fn offer(&self) -> SourceOffer {
         SourceOffer {
             video: Some(VideoOffered {
@@ -113,7 +123,11 @@ impl Settings {
             }),
             audio: PerLane::default(),
             microphone: MicrophoneAccepted::default(),
-            inputs: InputKinds::default(),
+            inputs: InputKinds {
+                touch: true,
+                keys: true,
+                rotary: true,
+            },
         }
     }
 }
@@ -157,6 +171,8 @@ struct Link {
     seen: bool,
     /// 连续没有数据到达的查看次数。
     strikes: u8,
+    /// 处于按下状态的各个触点：编号与位置，依按下的先后。
+    contacts: Vec<Contact>,
 }
 
 /// CarLife 扮演车机的会话状态机。
@@ -359,6 +375,153 @@ impl Source {
         self.command(car::START, &[]);
     }
 
+    /// 会话交来车机一侧的回馈：触控、按键与旋钮发往手机；界面的显示与隐藏要求手机开始或暂停发送画面；
+    /// 需要关键帧时要求手机暂停再开始，使它重新发送一个关键帧。声音的焦点与麦克风尚未接入。
+    fn feedback(&mut self, feedback: Feedback) {
+        match feedback {
+            Feedback::Input(InputEvent::Touch(touch)) => self.tap(touch),
+            Feedback::Input(InputEvent::Key { key, pressed: true }) => self.press(key),
+            Feedback::Input(InputEvent::Rotary(turn)) => self.turn(turn),
+            Feedback::Presence(presence) => self.show(presence),
+            Feedback::KeyframeNeeded => self.request_keyframe(),
+            Feedback::Input(InputEvent::Key { pressed: false, .. })
+            | Feedback::Appearance(_)
+            | Feedback::Microphone(_)
+            | Feedback::AudioOutput { .. } => {}
+        }
+    }
+
+    /// 一次触控。坐标以画面内的比例给出，此处按已确认的画面的大小换算为像素。
+    /// 画面的大小尚未确认时无从换算，不予发送。
+    fn tap(&mut self, touch: Touch) {
+        let Some(view) = self.link.view else {
+            return;
+        };
+        let pixel = |ratio: Ratio, extent: u16| {
+            u16::try_from(ratio.on(u32::from(extent))).unwrap_or(extent)
+        };
+        let (x, y) = (
+            pixel(touch.point.x, view.width),
+            pixel(touch.point.y, view.height),
+        );
+        let contacts = &mut self.link.contacts;
+        let index = contacts
+            .iter()
+            .position(|contact| contact.id == touch.pointer);
+        let contact = Contact {
+            id: touch.pointer,
+            x,
+            y,
+        };
+        let (kind, index) = match (touch.phase, index) {
+            (Phase::Began, None) => {
+                contacts.push(contact);
+                match contacts.len() {
+                    1 => (Action::DOWN, 0),
+                    others => (Action::ANOTHER_DOWN, others - 1),
+                }
+            }
+            (Phase::Began | Phase::Moved, Some(index)) => {
+                if let Some(slot) = contacts.get_mut(index) {
+                    *slot = contact;
+                }
+                (Action::MOVE, 0)
+            }
+            (Phase::Ended, Some(index)) => {
+                if let Some(slot) = contacts.get_mut(index) {
+                    *slot = contact;
+                }
+                match contacts.len() {
+                    1 => (Action::UP, 0),
+                    _ => (Action::ANOTHER_UP, index),
+                }
+            }
+            (Phase::Cancelled, Some(_)) => (Action::CANCEL, 0),
+            (Phase::Moved | Phase::Ended | Phase::Cancelled, None) => return,
+        };
+        let code = kind | i32::try_from(index).unwrap_or_default() << 8;
+        let (id, body) = if self.settings.contacts {
+            (car::CONTACTS, Contacts::new(code, contacts).encode())
+        } else {
+            let spot = |contact: &Contact| Spot {
+                x: i32::from(contact.x),
+                y: i32::from(contact.y),
+            };
+            let action = Action {
+                code,
+                first: contacts.first().map(spot),
+                second: contacts.get(1).map(spot),
+            };
+            (car::ACTION, action.encode())
+        };
+        match kind {
+            Action::UP | Action::CANCEL => contacts.clear(),
+            Action::ANOTHER_UP => {
+                contacts.remove(index);
+            }
+            _ => {}
+        }
+        self.send(Channel::Touch, id, &body);
+    }
+
+    /// 一次按键。未知的键不予发送。
+    fn press(&mut self, pressed: Key) {
+        let code = match pressed {
+            Key::Home => key::HOME,
+            Key::Back => key::BACK,
+            Key::Select => key::SELECT,
+            Key::Left => key::LEFT,
+            Key::Right => key::RIGHT,
+            Key::Up => key::UP,
+            Key::Down => key::DOWN,
+            Key::VolumeUp => key::VOLUME_UP,
+            Key::VolumeDown => key::VOLUME_DOWN,
+            Key::Mute => key::MUTE,
+            Key::Play => key::PLAY,
+            Key::Stop => key::STOP,
+            Key::Next => key::NEXT_TRACK,
+            Key::Previous => key::PREVIOUS_TRACK,
+            Key::Voice => key::VOICE,
+            Key::Call => key::CALL,
+            Key::HangUp => key::HANG_UP,
+            _ => return,
+        };
+        self.send(Channel::Touch, car::KEY, &Pressed(code).encode());
+    }
+
+    /// 旋钮转过一格：切换焦点。
+    fn turn(&mut self, turn: Turn) {
+        let code = match turn {
+            Turn::Clockwise => key::NEXT_ITEM,
+            Turn::CounterClockwise => key::PREVIOUS_ITEM,
+        };
+        self.send(Channel::Touch, car::KEY, &Pressed(code).encode());
+    }
+
+    /// 界面显示或隐藏投屏：隐藏时要求手机暂停发送画面，到达的帧不再报告；显示时要求开始。
+    fn show(&mut self, presence: Presence) {
+        match presence {
+            Presence::Hidden => {
+                self.link.decoding.pausing = true;
+                self.link.contacts.clear();
+                self.command(car::PAUSE, &[]);
+            }
+            Presence::Shown => {
+                self.link.decoding.pausing = false;
+                self.command(car::START, &[]);
+            }
+        }
+    }
+
+    /// 需要一个关键帧：要求手机暂停再开始，使它重新自一个关键帧发送。界面正隐藏时不必请求。
+    fn request_keyframe(&mut self) {
+        if self.link.decoding.pausing || self.link.view.is_none() {
+            return;
+        }
+        self.command(car::PAUSE, &[]);
+        self.command(car::START, &[]);
+    }
+
     /// 命令通道上手机发来一条消息。
     fn commanded(&mut self, now: Instant, id: u32, body: &[u8]) {
         match id {
@@ -491,7 +654,7 @@ impl Machine for Source {
             }
             Input::Above(SourceRequest::Start(plan)) => self.start(plan),
             Input::Above(SourceRequest::Stop(_)) => self.stop(),
-            Input::Above(SourceRequest::Feedback(_)) => {}
+            Input::Above(SourceRequest::Feedback(feedback)) => self.feedback(feedback),
             Input::Tick => {}
         }
         self.watch(now);
@@ -531,6 +694,11 @@ impl Machine for Source {
         }
         if link.decoding.configured && link.view.is_none() {
             return Err(String::from("画面的大小尚未确认，却已向上层报告参数集"));
+        }
+        if link.view.is_none() && !link.contacts.is_empty() {
+            return Err(String::from(
+                "画面的大小尚未确认，却记录有处于按下状态的触点",
+            ));
         }
         if link.watch.is_some() != link.matched {
             return Err(String::from("查看画面通道的时刻与协议的版本是否相符不一致"));

@@ -11,8 +11,9 @@ use box_model::audio::PerLane;
 use box_model::capability::{
     Bounds, MicrophoneAccepted, Plan, Sizes, SourceOffer, VideoOffered, VideoPlan,
 };
-use box_model::endpoint::{Content, SourceNotice, SourceRequest};
-use box_model::input::InputKinds;
+use box_model::display::Presence;
+use box_model::endpoint::{Content, Feedback, SourceNotice, SourceRequest};
+use box_model::input::{Input as InputEvent, InputKinds, Key, Phase, Point, Ratio, Touch, Turn};
 use box_model::status::EndReason;
 use box_model::video::{Codec, Size, VideoConfig};
 use box_types::datagram;
@@ -22,7 +23,7 @@ use box_types::{
 };
 use bytes::BytesMut;
 use proto_carlife::beacon;
-use proto_carlife::message::{car, phone, Encoder, Matched, Version};
+use proto_carlife::message::{car, key, phone, Action, Encoder, Matched, Pressed, Spot, Version};
 use proto_carlife::source::{Settings, Source};
 use proto_carlife::wire::{self, Channel, Decoder};
 
@@ -77,8 +78,17 @@ fn offer() -> SourceOffer {
         }),
         audio: PerLane::default(),
         microphone: MicrophoneAccepted::default(),
-        inputs: InputKinds::default(),
+        inputs: InputKinds {
+            touch: true,
+            keys: true,
+            rotary: true,
+        },
     }
+}
+
+/// 一次回馈。
+fn feedback(feedback: Feedback) -> SourceRequest {
+    SourceRequest::Feedback(feedback)
 }
 
 /// 各项动作中向上层报告的事。
@@ -366,6 +376,119 @@ fn a_picture_before_the_size_is_confirmed_is_ignored() {
     phone.greeted();
     // 尚未下达计划、手机尚未确认大小：画面通道上到达的帧不向上层报告。
     assert!(notices(&phone.say(Channel::Video, phone::PICTURE, &keyframe())).is_empty());
+}
+
+#[test]
+fn touch_keys_and_the_knob_are_sent_to_the_phone() {
+    let mut phone = Phone::new();
+    phone.greeted();
+    phone.projecting(1280, 720);
+
+    let at = |x, y| Point {
+        x: Ratio::of(x, 1280),
+        y: Ratio::of(y, 720),
+    };
+    // 触控：比例按已确认的大小换算为像素。
+    let down = Touch {
+        pointer: 0,
+        phase: Phase::Began,
+        point: at(640, 360),
+    };
+    assert!(notices(&phone.above(feedback(Feedback::Input(InputEvent::Touch(down))))).is_empty());
+    let said = phone.said(Channel::Touch);
+    assert_eq!(said.len(), 1, "{said:?}");
+    assert_eq!(said[0].0, car::ACTION);
+    let action = Action::parse(&said[0].1).expect("可解析");
+    assert_eq!(action.kind(), Action::DOWN);
+    assert_eq!(action.first, Some(Spot { x: 640, y: 360 }));
+
+    let up = Touch {
+        pointer: 0,
+        phase: Phase::Ended,
+        point: at(640, 360),
+    };
+    phone.above(feedback(Feedback::Input(InputEvent::Touch(up))));
+    let said = phone.said(Channel::Touch);
+    assert_eq!(
+        Action::parse(&said[0].1).expect("可解析").kind(),
+        Action::UP
+    );
+
+    // 抬起之后再次按下是一次新的按下，而非又一个触点按下。
+    let again = Touch {
+        pointer: 0,
+        phase: Phase::Began,
+        point: at(640, 360),
+    };
+    phone.above(feedback(Feedback::Input(InputEvent::Touch(again))));
+    let said = phone.said(Channel::Touch);
+    assert_eq!(
+        Action::parse(&said[0].1).expect("可解析").kind(),
+        Action::DOWN
+    );
+    // 清理此后的按下状态。
+    let lift = Touch {
+        pointer: 0,
+        phase: Phase::Ended,
+        point: at(640, 360),
+    };
+    phone.above(feedback(Feedback::Input(InputEvent::Touch(lift))));
+    let _ = phone.said(Channel::Touch);
+
+    // 按键：按下发送，抬起不发送。
+    phone.above(feedback(Feedback::Input(InputEvent::Key {
+        key: Key::Home,
+        pressed: true,
+    })));
+    assert_eq!(
+        phone.said(Channel::Touch),
+        [(car::KEY, Pressed(key::HOME).encode().to_vec())]
+    );
+    let released = feedback(Feedback::Input(InputEvent::Key {
+        key: Key::Home,
+        pressed: false,
+    }));
+    assert!(phone.above(released).is_empty());
+    assert!(phone.said(Channel::Touch).is_empty());
+
+    // 旋钮：转过一格切换焦点。
+    phone.above(feedback(Feedback::Input(InputEvent::Rotary(
+        Turn::Clockwise,
+    ))));
+    assert_eq!(
+        phone.said(Channel::Touch),
+        [(car::KEY, Pressed(key::NEXT_ITEM).encode().to_vec())]
+    );
+}
+
+#[test]
+fn hiding_and_showing_pause_and_resume_the_picture() {
+    let mut phone = Phone::new();
+    phone.greeted();
+    phone.projecting(1280, 720);
+    assert!(!notices(&phone.say(Channel::Video, phone::PICTURE, &keyframe())).is_empty());
+
+    // 隐藏：要求暂停，此后到达的帧不向上层报告。
+    phone.above(feedback(Feedback::Presence(Presence::Hidden)));
+    assert_eq!(phone.said(Channel::Command), [(car::PAUSE, vec![])]);
+    assert!(notices(&phone.say(Channel::Video, phone::PICTURE, &keyframe())).is_empty());
+
+    // 显示：要求开始，帧重新报告。
+    phone.above(feedback(Feedback::Presence(Presence::Shown)));
+    assert_eq!(phone.said(Channel::Command), [(car::START, vec![])]);
+    assert!(!notices(&phone.say(Channel::Video, phone::PICTURE, &keyframe())).is_empty());
+}
+
+#[test]
+fn a_keyframe_request_asks_the_phone_to_pause_and_start() {
+    let mut phone = Phone::new();
+    phone.greeted();
+    phone.projecting(1280, 720);
+    phone.above(feedback(Feedback::KeyframeNeeded));
+    assert_eq!(
+        phone.said(Channel::Command),
+        [(car::PAUSE, vec![]), (car::START, vec![])]
+    );
 }
 
 #[test]
