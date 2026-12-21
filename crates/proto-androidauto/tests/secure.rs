@@ -120,6 +120,9 @@ fn the_same_seeds_and_input_give_the_same_bytes() {
     assert!(first.iter().all(|bytes| !bytes.is_empty()));
     let (_, _, other) = shake(&[], &[], 50);
     assert_ne!(first[0], other[0], "种子不同时，第一段字节应当不同");
+    // 车机发起握手的第一段字节中不写明对端的名称：手机不凭名称出示证书。
+    let named = |bytes: &[u8]| bytes.windows(12).any(|window| window == b"android.auto");
+    assert!(!first.iter().any(|bytes| named(bytes)));
 
     // 密钥同样相同：一次握手中车机加密的记录，另一次握手中的手机可以解开。
     let (mut car, _) = (car.keys(), phone.keys());

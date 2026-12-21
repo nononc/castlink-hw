@@ -243,6 +243,45 @@ mod tests {
     }
 
     #[test]
+    fn each_sample_of_the_tone_is_the_sine_rounded_to_the_nearest() {
+        // 正弦另由周数的小数部分以单精度算出：采样与之相差不到半个最低位，另计单精度运算的误差。
+        for rate in [8_000u32, 16_000, 48_000] {
+            let samples = channel(&tone(rate, 1, 0, rate as usize), 1, 0);
+            for (frame, sample) in samples.into_iter().enumerate() {
+                let turns = frame as f64 * f64::from(FREQUENCY) / f64::from(rate);
+                let sine = AMPLITUDE * f64::from((TAU * turns.fract() as f32).sin());
+                let off = (f64::from(sample) - sine).abs();
+                assert!(off < 0.53, "第 {frame} 个采样：{sample} 与 {sine}");
+            }
+        }
+    }
+
+    #[test]
+    #[should_panic]
+    fn a_sound_that_is_not_whole_samples_cannot_be_split_into_channels() {
+        channel(&[1, 2, 3], 1, 0);
+    }
+
+    #[test]
+    #[should_panic]
+    fn a_sound_that_is_not_whole_frames_cannot_be_split_into_channels() {
+        channel(&[0; 6], 2, 0);
+    }
+
+    #[test]
+    fn exactly_the_first_two_fifths_are_left_out_of_the_whole_check() {
+        let rate = 16_000;
+        // 开头是另一种响亮的声音，其后是正弦波，共 3200 个采样：略去的是前 1280 个。
+        let sound = |other: usize| -> Vec<u8> {
+            let loud = (0..other).map(|at| if at / 8 % 2 == 0 { 30_000i16 } else { -30_000 });
+            let loud: Vec<u8> = loud.flat_map(i16::to_le_bytes).collect();
+            [loud, tone(rate, 1, other, 3_200 - other)].concat()
+        };
+        assert!(is_tone(&sound(1_280), rate, 1));
+        assert!(!is_tone(&sound(1_300), rate, 1));
+    }
+
+    #[test]
     fn a_fit_does_not_need_whole_periods() {
         let rate = 16_000;
         // 任意一处起、不足一个周期到若干周期的各段，拟合所得均是该正弦波。
@@ -339,11 +378,20 @@ mod tests {
         assert!(mostly_tone(&enough, rate, 1));
         let short = piece(0, rate as usize / 2 - 1);
         assert!(!mostly_tone(&short, rate, 1));
-        // 不足十毫秒的各段不计：每段 9 毫秒的正弦波，其间是静音。
-        let slivers: Vec<u8> = (0..1_000)
-            .flat_map(|index| [piece(index * 144, 144), silence(16)].concat())
-            .collect();
-        assert!(!mostly_tone(&slivers, rate, 1));
+        // 不足十毫秒的各段不计：每段恰为十毫秒的正弦波计入，少一个采样即不计。其间是静音。
+        let slivers = |frames: usize| -> Vec<u8> {
+            let pieces = (0..1_000).map(|index| [piece(index * frames, frames), silence(16)]);
+            pieces.flatten().flatten().collect()
+        };
+        assert!(mostly_tone(&slivers(160), rate, 1));
+        assert!(!mostly_tone(&slivers(159), rate, 1));
+        // 相连的零不足一毫秒时不是垫入的静音：其前后相位错开的声音仍是相连的一段，其中的各小段不是正弦波。
+        let holes = |zeros: usize| -> Vec<u8> {
+            let pieces = (0..400).map(|index| [piece(index * 320, 320), silence(zeros)]);
+            pieces.flatten().flatten().collect()
+        };
+        assert!(mostly_tone(&holes(16), rate, 1));
+        assert!(!mostly_tone(&holes(15), rate, 1));
         // 静音、振幅不符、频率不符的声音均不是。
         assert!(!mostly_tone(&silence(80_000), rate, 1));
         let quiet: Vec<u8> = channel(&whole, 1, 0)

@@ -909,6 +909,24 @@ fn a_phone_that_does_not_come_back_in_time_ends_the_projection() {
 }
 
 #[test]
+fn a_phone_that_neither_answers_nor_leaves_is_let_go_before_the_wait_for_its_return_ends() {
+    let mut driven = Driven::under_way();
+    driven.above(SourceRequest::Start(other()));
+    driven.hear();
+    // 手机既不答复告别，也不断开：等待它断开的时限先到，连接由转接盒关闭，不报告结束。
+    driven.pass(LEAVE_LIMIT - Duration::from_millis(1));
+    assert!(!driven.closed());
+    driven.pass(Duration::from_millis(1));
+    assert!(driven.closed());
+    assert!(driven.reported().is_empty());
+    // 等待它重新接入的时限自计划变更时起算。
+    driven.pass(RETURN_LIMIT - LEAVE_LIMIT - Duration::from_millis(1));
+    assert!(driven.reported().is_empty());
+    driven.pass(Duration::from_millis(1));
+    assert_eq!(driven.reported(), [SourceNotice::Ended(EndReason::Timeout)]);
+}
+
+#[test]
 fn while_waiting_for_the_phone_the_latest_plan_counts_and_a_stop_ends_the_wait() {
     let mut driven = Driven::under_way();
     driven.above(SourceRequest::Start(other()));

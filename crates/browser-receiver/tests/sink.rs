@@ -671,10 +671,14 @@ fn common_sizes_follow_the_size_of_the_window_in_the_order_of_preference() {
         listed(Some((1000, 2000)), most),
         [sized(540, 1080), small, middle, large]
     );
-    // 一边恰好相等时视为不小于。
+    // 一边恰好相等时视为不小于：宽相等，或高相等。
     assert_eq!(
         listed(Some((800, 600)), most),
         [sized(800, 600), small, middle, large]
+    );
+    assert_eq!(
+        listed(Some((1000, 480)), most),
+        [sized(1000, 480), small, middle, large]
     );
     // 按窗口得出的大小恰是其中一种时不重复列出；没有给出窗口时即是上限。
     assert_eq!(listed(Some((1280, 720)), most), [middle, large, small]);
