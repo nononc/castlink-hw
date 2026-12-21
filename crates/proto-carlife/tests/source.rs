@@ -1,0 +1,441 @@
+//! 扮演车机的会话状态机：用例扮演手机，逐条消息往来。
+//!
+//! 转接盒在数据报端口上等待；用例发来一个数据报，它连接用例给出的六个端口并给出版本；用例答复版本相符，
+//! 它报告可输出的内容；用例下达计划之后，它把画面的大小告知用例，用例答复输出的大小，它要求开始发送画面；
+//! 用例在画面通道上发来一帧，它向上层报告参数集与画面。
+
+use std::net::{Ipv4Addr, SocketAddr};
+use std::time::Duration;
+
+use box_model::audio::PerLane;
+use box_model::capability::{
+    Bounds, MicrophoneAccepted, Plan, Sizes, SourceOffer, VideoOffered, VideoPlan,
+};
+use box_model::endpoint::{Content, SourceNotice, SourceRequest};
+use box_model::input::InputKinds;
+use box_model::status::EndReason;
+use box_model::video::{Codec, Size, VideoConfig};
+use box_types::datagram;
+use box_types::stream::{ConnId, Notice, Request};
+use box_types::{
+    Either, Input, InputOf, Instant, Machine, Output, OutputOf, Segments, Strict, Top,
+};
+use bytes::BytesMut;
+use proto_carlife::beacon;
+use proto_carlife::message::{car, phone, Encoder, Matched, Version};
+use proto_carlife::source::{Settings, Source};
+use proto_carlife::wire::{self, Channel, Decoder};
+
+type Out = OutputOf<Source>;
+type In = InputOf<Source>;
+
+/// 用例中转接盒报告的显示区域的大小。
+const SCREEN: Size = Size {
+    width: 1280,
+    height: 720,
+};
+
+/// 序列参数集与图像参数集各一个。
+const SETS: [u8; 14] = [0, 0, 0, 1, 0x67, 0x64, 0x00, 0x1F, 0, 0, 0, 1, 0x68, 0xEE];
+
+fn place(channel: Channel) -> usize {
+    usize::from(channel.number()) - 1
+}
+
+/// 一个 NAL 单元：首字节为 `kind`，其后 `len` 个非零的字节。
+fn unit(kind: u8, len: usize) -> Vec<u8> {
+    let mut data = vec![0, 0, 0, 1, kind];
+    data.extend((0..len).map(|offset| (offset % 250) as u8 + 1));
+    data
+}
+
+/// 一个以参数集开头、其后是不依赖此前各帧的片的关键帧。
+fn keyframe() -> Vec<u8> {
+    [&SETS[..], &unit(0x65, 32)].concat()
+}
+
+fn plan(width: u16, height: u16) -> Plan {
+    Plan {
+        video: Some(VideoPlan {
+            codec: Codec::H264,
+            size: Size { width, height },
+            frame_rate: 30,
+        }),
+        audio: PerLane::default(),
+        microphone: Vec::new(),
+        inputs: InputKinds::default(),
+    }
+}
+
+/// 转接盒可输出的内容：H.264 画面，大小不超过显示区域，每秒至多 30 帧；暂不接收声音、麦克风与输入。
+fn offer() -> SourceOffer {
+    SourceOffer {
+        video: Some(VideoOffered {
+            codecs: vec![Codec::H264],
+            sizes: Sizes::Within(Bounds::up_to(SCREEN)),
+            max_frame_rate: 30,
+        }),
+        audio: PerLane::default(),
+        microphone: MicrophoneAccepted::default(),
+        inputs: InputKinds::default(),
+    }
+}
+
+/// 各项动作中向上层报告的事。
+fn notices(outputs: &[Out]) -> Vec<SourceNotice> {
+    outputs
+        .iter()
+        .filter_map(|output| match output {
+            Output::Above(notice) => Some(notice.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// 由用例扮演手机、逐步驱动的状态机。
+struct Phone {
+    source: Strict<Source>,
+    now: Instant,
+    conns: [Option<ConnId>; 6],
+    decoders: Vec<Decoder>,
+    next: u32,
+    stash: Vec<Out>,
+}
+
+impl Phone {
+    fn new() -> Self {
+        let mut phone = Phone {
+            source: Strict::new(Source::new(Settings::new(SCREEN))),
+            now: Instant::ORIGIN,
+            conns: [None; 6],
+            decoders: Channel::ALL
+                .map(|channel| Decoder::new(channel, 8 * 1024 * 1024))
+                .into(),
+            next: 0,
+            stash: Vec::new(),
+        };
+        let bound = phone.drain();
+        assert_eq!(
+            bound,
+            [Output::Below(Either::Right(datagram::Request::Bind {
+                port: beacon::PORT,
+            }))],
+            "开始时应当在数据报端口上等待"
+        );
+        phone
+    }
+
+    fn drain(&mut self) -> Vec<Out> {
+        std::iter::from_fn(|| self.source.poll_output(self.now)).collect()
+    }
+
+    fn feed(&mut self, input: In) -> Vec<Out> {
+        self.source.handle(self.now, input);
+        self.drain()
+    }
+
+    fn above(&mut self, request: SourceRequest) -> Vec<Out> {
+        self.feed(Input::Above(request))
+    }
+
+    /// 时间流逝 `by`：其间到期的唤醒逐一交付。
+    fn advance(&mut self, by: Duration) -> Vec<Out> {
+        let until = self.now + by;
+        let mut outputs = Vec::new();
+        while let Some(wake) = self.source.next_wake().filter(|wake| *wake <= until) {
+            self.now = self.now.max(wake);
+            outputs.extend(self.feed(Input::Tick));
+        }
+        self.now = until;
+        outputs
+    }
+
+    /// 发来一个数据报，接受转接盒发起的六条连接，并确认它给出了版本。
+    fn discover(&mut self) {
+        let from = SocketAddr::new(Ipv4Addr::LOCALHOST.into(), 40_000);
+        let outputs = self.feed(Input::Below(Either::Right(datagram::Notice::Received {
+            port: beacon::PORT,
+            from,
+            payload: BytesMut::new(),
+        })));
+        let mut requests = Vec::new();
+        for output in outputs {
+            match output {
+                Output::Below(Either::Left(Request::Connect { request, to })) => {
+                    assert_eq!(to.ip(), from.ip(), "应当连接发来数据报的地址");
+                    requests.push(request);
+                }
+                other => panic!("只应发起连接：{other:?}"),
+            }
+        }
+        assert_eq!(requests.len(), 6, "应当连接六个端口");
+        for request in requests {
+            let channel = Channel::ALL
+                .into_iter()
+                .find(|channel| u32::from(channel.number()) == request.0)
+                .expect("连接的编号对应一条通道");
+            self.next += 1;
+            let conn = ConnId(self.next);
+            self.conns[place(channel)] = Some(conn);
+            let outputs = self.feed(Input::Below(Either::Left(Notice::Connected {
+                request,
+                conn,
+            })));
+            assert!(
+                notices(&outputs).is_empty(),
+                "握手之前不应向上层报告：{outputs:?}"
+            );
+        }
+        assert_eq!(
+            self.said(Channel::Command),
+            [(
+                car::VERSION,
+                Version { major: 1, minor: 0 }.encode().to_vec()
+            )],
+            "六条连接建立之后应当给出版本"
+        );
+    }
+
+    /// 手机在 `channel` 上发送一条消息。
+    fn say(&mut self, channel: Channel, id: u32, body: &[u8]) -> Vec<Out> {
+        let conn = self.conns[place(channel)].expect("该通道的连接已建立");
+        let mut bytes = BytesMut::new();
+        wire::encode(channel, id, 0, body, &mut bytes).expect("可以容纳");
+        self.feed(Input::Below(Either::Left(Notice::Data { conn, bytes })))
+    }
+
+    /// 下层在 `channel` 的连接上取走全部待发送的字节。
+    fn pull(&mut self, channel: Channel) -> Vec<u8> {
+        let conn = self.conns[place(channel)].expect("该通道的连接已建立");
+        let mut out = Segments::new();
+        self.source
+            .poll_transmit(self.now, Either::Left(conn), usize::MAX, &mut out, &mut Top);
+        let outputs = self.drain();
+        self.stash.extend(outputs);
+        out.parts().concat()
+    }
+
+    /// 转接盒在 `channel` 上待发送的各条消息：消息号与正文。
+    fn said(&mut self, channel: Channel) -> Vec<(u32, Vec<u8>)> {
+        let bytes = self.pull(channel);
+        self.decoders[place(channel)].push(BytesMut::from(&bytes[..]));
+        let mut messages = Vec::new();
+        while let Some(message) = self.decoders[place(channel)]
+            .poll()
+            .expect("长度在上限之内")
+        {
+            messages.push((message.id, message.body.to_vec()));
+        }
+        messages
+    }
+
+    /// 下层取走字节时状态机给出的各项动作：自上一次查看以来的。
+    fn stashed(&mut self) -> Vec<Out> {
+        std::mem::take(&mut self.stash)
+    }
+
+    /// 发现、握手、报告能力：返回报告的能力。
+    fn greeted(&mut self) -> SourceOffer {
+        self.discover();
+        let outputs = self.say(Channel::Command, phone::MATCH, &Matched(true).encode());
+        let offer = match notices(&outputs).as_slice() {
+            [SourceNotice::Offer(offer)] => offer.clone(),
+            other => panic!("版本相符之后应当恰好报告一次能力：{other:?}"),
+        };
+        let said: Vec<u32> = self
+            .said(Channel::Command)
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect();
+        assert_eq!(
+            said,
+            [car::STATISTICS, car::DEVICE, car::MODULE],
+            "相符之后应当给出统计、设备信息与连接方式"
+        );
+        offer
+    }
+
+    /// 握手已完成：下达 `width`×`height` 的计划，告知手机，手机答复同样的大小，要求开始。
+    fn projecting(&mut self, width: u16, height: u16) -> Plan {
+        let plan = plan(width, height);
+        let outputs = self.above(SourceRequest::Start(plan.clone()));
+        assert!(notices(&outputs).is_empty());
+        let said = self.said(Channel::Command);
+        assert_eq!(said.len(), 1, "应当把画面的大小告知手机：{said:?}");
+        assert_eq!(said[0].0, car::ENCODER);
+        let ready = Encoder {
+            width: u32::from(width),
+            height: u32::from(height),
+            frame_rate: 30,
+        };
+        let outputs = self.say(Channel::Command, phone::ENCODER_READY, &ready.encode());
+        assert!(notices(&outputs).is_empty());
+        assert_eq!(
+            self.said(Channel::Command),
+            [(car::START, vec![])],
+            "大小相符之后应当要求开始发送画面"
+        );
+        plan
+    }
+}
+
+#[test]
+fn a_phone_is_discovered_handshakes_and_is_offered_what_it_can_send() {
+    let mut phone = Phone::new();
+    assert_eq!(phone.greeted(), offer());
+}
+
+#[test]
+fn the_phone_information_it_sends_is_recorded() {
+    let mut phone = Phone::new();
+    phone.greeted();
+    let device = proto_carlife::message::Device {
+        model: String::from("Example Phone"),
+        ..proto_carlife::message::Device::default()
+    };
+    assert!(notices(&phone.say(Channel::Command, phone::DEVICE, &device.encode())).is_empty());
+    assert_eq!(phone.source.inner().phone(), Some(&device));
+}
+
+#[test]
+fn a_frame_is_reported_as_its_parameter_sets_and_then_each_picture() {
+    let mut phone = Phone::new();
+    phone.greeted();
+    phone.projecting(1280, 720);
+
+    let outputs = phone.say(Channel::Video, phone::PICTURE, &keyframe());
+    match notices(&outputs).as_slice() {
+        [SourceNotice::Content(Content::VideoConfig(config)), SourceNotice::Content(Content::Video(frame))] =>
+        {
+            assert_eq!(
+                *config,
+                VideoConfig {
+                    codec: Codec::H264,
+                    parameter_sets: bytes::Bytes::copy_from_slice(&SETS),
+                }
+            );
+            assert!(frame.keyframe);
+            assert_eq!(&frame.data[..], &keyframe()[..]);
+        }
+        other => panic!("应当先报告参数集，再报告画面：{other:?}"),
+    }
+
+    // 参数集只报告一次；其后以不依赖此前各帧的片开头的帧是关键帧，只报告画面。
+    let idr = unit(0x65, 48);
+    let outputs = phone.say(Channel::Video, phone::PICTURE, &idr);
+    match notices(&outputs).as_slice() {
+        [SourceNotice::Content(Content::Video(frame))] => {
+            assert!(frame.keyframe, "以 IDR 片开头的帧是关键帧");
+            assert_eq!(&frame.data[..], &idr[..]);
+        }
+        other => panic!("参数集不应再次报告：{other:?}"),
+    }
+
+    // 依赖此前各帧的帧不是关键帧。
+    let delta = unit(0x41, 48);
+    match notices(&phone.say(Channel::Video, phone::PICTURE, &delta)).as_slice() {
+        [SourceNotice::Content(Content::Video(frame))] => assert!(!frame.keyframe),
+        other => panic!("应当报告一帧画面：{other:?}"),
+    }
+
+    // 其后再次带有参数集的关键帧也只报告画面：参数集不再报告。
+    match notices(&phone.say(Channel::Video, phone::PICTURE, &keyframe())).as_slice() {
+        [SourceNotice::Content(Content::Video(frame))] => assert!(frame.keyframe),
+        other => panic!("参数集只应报告一次：{other:?}"),
+    }
+
+    // 画面通道上的心跳（空正文）不产生报告。
+    assert!(notices(&phone.say(Channel::Video, phone::HEARTBEAT, &[])).is_empty());
+}
+
+#[test]
+fn a_second_version_answer_ends_the_connection() {
+    let mut phone = Phone::new();
+    phone.greeted();
+    // 版本只答复一次：再次答复是违反协议，本次连接结束。
+    let outputs = phone.say(Channel::Command, phone::MATCH, &Matched(true).encode());
+    assert_eq!(
+        notices(&outputs),
+        [SourceNotice::Ended(EndReason::Internal)]
+    );
+}
+
+#[test]
+fn a_picture_before_the_size_is_confirmed_is_ignored() {
+    let mut phone = Phone::new();
+    phone.greeted();
+    // 尚未下达计划、手机尚未确认大小：画面通道上到达的帧不向上层报告。
+    assert!(notices(&phone.say(Channel::Video, phone::PICTURE, &keyframe())).is_empty());
+}
+
+#[test]
+fn a_size_the_phone_does_not_match_ends_the_projection() {
+    let mut phone = Phone::new();
+    phone.greeted();
+    let outputs = phone.above(SourceRequest::Start(plan(1280, 720)));
+    assert!(notices(&outputs).is_empty());
+    assert_eq!(phone.said(Channel::Command)[0].0, car::ENCODER);
+
+    let other = Encoder {
+        width: 800,
+        height: 480,
+        frame_rate: 30,
+    };
+    let outputs = phone.say(Channel::Command, phone::ENCODER_READY, &other.encode());
+    assert_eq!(
+        notices(&outputs),
+        [SourceNotice::Ended(EndReason::NegotiationFailed)],
+        "手机输出的大小与计划不同时应当以协商失败结束"
+    );
+}
+
+#[test]
+fn the_phone_exiting_or_a_connection_closing_ends_the_projection() {
+    for ending in ["exit", "close"] {
+        let mut phone = Phone::new();
+        phone.greeted();
+        phone.projecting(1280, 720);
+        let outputs = match ending {
+            "exit" => phone.say(Channel::Command, phone::EXIT, &[]),
+            _ => {
+                let conn = phone.conns[place(Channel::Video)].expect("已建立");
+                phone.feed(Input::Below(Either::Left(Notice::Closed { conn })))
+            }
+        };
+        assert_eq!(
+            notices(&outputs),
+            [SourceNotice::Ended(EndReason::PeerClosed)],
+            "{ending}"
+        );
+    }
+}
+
+#[test]
+fn a_phone_that_stops_sending_pictures_is_given_up() {
+    let mut phone = Phone::new();
+    phone.greeted();
+    phone.projecting(1280, 720);
+    // 版本相符之后五秒起每秒查看一次；连续三次没有画面到达即放弃：第八秒放弃，第七秒尚未。
+    assert!(
+        notices(&phone.advance(Duration::from_secs(7))).is_empty(),
+        "连续两次之内不应放弃"
+    );
+    assert_eq!(
+        notices(&phone.advance(Duration::from_secs(1))),
+        [SourceNotice::Ended(EndReason::Timeout)],
+        "连续三次没有画面到达时应当放弃"
+    );
+}
+
+#[test]
+fn stopping_ends_the_projection() {
+    let mut phone = Phone::new();
+    phone.greeted();
+    phone.projecting(1280, 720);
+    let outputs = phone.above(SourceRequest::Stop(EndReason::Requested));
+    assert_eq!(
+        notices(&outputs),
+        [SourceNotice::Ended(EndReason::Requested)]
+    );
+    let _ = phone.stashed();
+}

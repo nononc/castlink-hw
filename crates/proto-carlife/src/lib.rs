@@ -25,5 +25,6 @@ pub mod head_unit;
 pub mod key;
 pub mod message;
 pub mod sink;
+pub mod source;
 pub mod video;
 pub mod wire;
