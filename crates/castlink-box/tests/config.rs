@@ -8,7 +8,7 @@ use box_runtime::carplay::Preferences;
 use box_runtime::carplay::{epoch, Identity};
 use box_runtime::hotspot::Hotspot;
 use castlink_box::config::{
-    AndroidAuto, Bluetooth, CarPlay, CarProtocol, Common, Phone, BUS, HOST, PACKAGE,
+    AndroidAuto, Bluetooth, CarLife, CarPlay, CarProtocol, Common, Phone, BUS, HOST, PACKAGE,
 };
 use castlink_box::{settings, Config};
 
@@ -34,15 +34,15 @@ fn with(more: &str) -> Result<Config, String> {
 fn carplay(config: Config) -> CarPlay {
     match config.phone {
         Phone::CarPlay(carplay) => carplay,
-        Phone::AndroidAuto(_) => panic!("手机一侧的协议应当是 CarPlay"),
+        Phone::AndroidAuto(_) | Phone::CarLife(_) => panic!("手机一侧的协议应当是 CarPlay"),
     }
 }
 
-/// 配置中只为 Android Auto 所用的各项；手机一侧的协议是 CarPlay 时没有。
+/// 配置中只为 Android Auto 所用的各项；手机一侧是其他协议时没有。
 fn android_auto(config: Config) -> Option<AndroidAuto> {
     match config.phone {
         Phone::AndroidAuto(android) => Some(android),
-        Phone::CarPlay(_) => None,
+        Phone::CarPlay(_) | Phone::CarLife(_) => None,
     }
 }
 
@@ -404,13 +404,13 @@ car = 192.168.43.1
 ";
 
 #[test]
-fn the_protocol_toward_the_phone_is_one_of_two_and_each_takes_its_own_items() {
-    // 没有给出时是 CarPlay；两种协议各有名称，其他取值不被采用。
+fn the_protocol_toward_the_phone_is_one_of_three_and_each_takes_its_own_items() {
+    // 没有给出时是 CarPlay；三种协议各有名称，其他取值不被采用。
     let android = |more: &str| with(more).map(android_auto);
     assert_eq!(android(""), Ok(None));
     assert_eq!(android("phone-protocol = carplay"), Ok(None));
     for unknown in ["phone-protocol = AndroidAuto", "phone-protocol ="] {
-        let expected = "phone-protocol 应当是 carplay 或 androidauto".to_string();
+        let expected = "phone-protocol 应当是 carplay、androidauto 或 carlife".to_string();
         assert_eq!(android(unknown), Err(expected), "{unknown}");
     }
 
@@ -472,7 +472,7 @@ fn the_protocol_toward_the_phone_is_one_of_two_and_each_takes_its_own_items() {
         let expected = format!("{name} 只在 phone-protocol 为 androidauto 时使用");
         assert_eq!(android(line), Err(expected));
     }
-    // 其余各项两种协议通用。
+    // 其余各项各种协议通用。
     let common = "car-protocol = carlife\nright-hand-drive = yes\npage = 80\nbrowser = 8080\n\
                   screen-width-mm = 310\n";
     let config = Config::parse(&format!("{ANDROID}{common}")).expect("可以采用");
@@ -481,6 +481,63 @@ fn the_protocol_toward_the_phone_is_one_of_two_and_each_takes_its_own_items() {
     assert!(common.right_hand_drive);
     assert_eq!((common.page, common.browser), (Some(80), Some(8080)));
     assert_eq!(common.width_mm, 310);
+}
+
+/// 手机一侧的协议是 CarLife 时必须给出的各项，以及车机的地址。
+const CARLIFE: &str = "\
+name = 前排的屏
+phone-protocol = carlife
+data = /var/lib/castlink
+car = 192.168.43.1
+";
+
+#[test]
+fn a_phone_on_carlife_needs_no_items_of_its_own_and_may_be_spared_the_encryption() {
+    // 没有只为它所用的必须给出的项；默认要求手机加密内容。
+    let config = Config::parse(CARLIFE).expect("可以采用");
+    assert_eq!(config.phone, Phone::CarLife(CarLife { encrypts: true }));
+    assert_eq!(config.common.name, "前排的屏");
+    assert_eq!(config.common.car_protocol, CarProtocol::EasyConn);
+    let with = |more: &str| Config::parse(&format!("{CARLIFE}{more}")).map(|config| config.phone);
+    let encrypting = |encrypts| Ok(Phone::CarLife(CarLife { encrypts }));
+    assert_eq!(with("carlife-encryption = yes"), encrypting(true));
+    assert_eq!(with("carlife-encryption = no"), encrypting(false));
+    assert_eq!(
+        with("carlife-encryption = maybe"),
+        Err("carlife-encryption 应当是 yes 或 no".to_string())
+    );
+
+    // 只为其他协议所用的各项此时不得给出。
+    let others = [
+        ("device-id = 02:00:5E:10:00:01", "carplay"),
+        ("pin = 3939", "carplay"),
+        ("announce = 192.168.43.9", "carplay"),
+        ("identity = /etc/castlink/mfi", "carplay"),
+        ("bluetooth = no", "carplay"),
+        (
+            "androidauto-identity = /etc/castlink/androidauto",
+            "androidauto",
+        ),
+        ("androidauto-phone = 127.0.0.1:5277", "androidauto"),
+        ("androidauto-parked = yes", "androidauto"),
+    ];
+    for (line, protocol) in others {
+        let name = line.split(' ').next().expect("有名称");
+        let expected = format!("{name} 只在 phone-protocol 为 {protocol} 时使用");
+        assert_eq!(with(line), Err(expected));
+    }
+    // 只为它所用的一项在其他协议之下不得给出。
+    let expected = "carlife-encryption 只在 phone-protocol 为 carlife 时使用".to_string();
+    let line = "carlife-encryption = no";
+    assert_eq!(
+        Config::parse(&format!("{NEEDED}{line}")),
+        Err(expected.clone())
+    );
+    assert_eq!(Config::parse(&format!("{ANDROID}{line}")), Err(expected));
+
+    // 车机一侧的两种协议均可搭配。
+    let config = Config::parse(&format!("{CARLIFE}car-protocol = carlife\n")).expect("可以采用");
+    assert_eq!(config.common.car_protocol, CarProtocol::CarLife);
 }
 
 #[test]

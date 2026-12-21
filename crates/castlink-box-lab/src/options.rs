@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use box_model::video::Size;
 use box_runtime::replay::Clip;
-use castlink_box::config::{AndroidAuto, CarProtocol};
+use castlink_box::config::{AndroidAuto, CarLife, CarProtocol};
 
 /// 命令行的用法。
 pub const USAGE: &str = "用法：
@@ -20,9 +20,13 @@ pub const USAGE: &str = "用法：
   castlink-box-lab convert --phone androidauto --identity <目录> [--dial <地址>:<端口>] [--parked yes|no] \
                      [--protocol carlife] --car <地址> --data <目录> --seconds <秒数> [--package <包名>] \
                      [--browser <端口>|off]
+  castlink-box-lab convert --phone carlife [--encryption yes|no] [--protocol carlife] --car <地址> \
+                     --data <目录> --seconds <秒数> [--package <包名>] [--browser <端口>|off]
   castlink-box-lab phone   --box <地址> --clip <文件> --size <宽>x<高> --fps <帧率> --seconds <秒数> \
                      [--pin <口令>] [--sound media|call]
   castlink-box-lab phone   --protocol androidauto --box <地址> --clip <文件> --size <宽>x<高> --fps <帧率> \
+                     --seconds <秒数>
+  castlink-box-lab phone   --protocol carlife --box <地址> --clip <文件> --size <宽>x<高> --fps <帧率> \
                      --seconds <秒数>
   castlink-box-lab car     --box <地址> --seconds <秒数> [--announce <本机的地址>]
   castlink-box-lab car     --protocol carlife --seconds <秒数>
@@ -56,9 +60,11 @@ pub enum Toward {
         announce: Option<Ipv4Addr>,
     },
     AndroidAuto(AndroidAuto),
+    CarLife(CarLife),
 }
 
-/// CarPlay 或 Android Auto 接入、亿连或 CarLife 接出：等待手机接入，使车机接入，把手机的内容转给车机。
+/// CarPlay、Android Auto 或 CarLife 接入，亿连或 CarLife 接出：等待手机接入，使车机接入，
+/// 把手机的内容转给车机。
 pub struct Convert {
     /// 手机一侧的协议及其参数。
     pub phone: Toward,
@@ -100,6 +106,16 @@ pub struct AndroidPhone {
     pub duration: Duration,
 }
 
+/// 虚拟 CarLife 手机：以 CarLife 接入转接盒，放映一段码流与一段音调。
+pub struct CarLifePhone {
+    /// 转接盒的地址。
+    pub boxed: IpAddr,
+    /// 放映的码流。
+    pub clip: Clip,
+    /// 运行的时长。
+    pub duration: Duration,
+}
+
 /// 虚拟亿连车机：等待邀请，反向连接转接盒，接收画面与声音。
 pub struct Car {
     /// 转接盒的地址。
@@ -129,6 +145,7 @@ pub enum Role {
     Convert(Convert),
     Phone(Phone),
     AndroidPhone(AndroidPhone),
+    CarLifePhone(CarLifePhone),
     Car(Car),
     CarLifeCar(CarLifeCar),
     Forge(Forge),
@@ -199,7 +216,7 @@ impl Given {
     ///
     /// CarPlay：`--pin` 给出配对口令，`--announce` 给出地址时在网络上公布服务。Android Auto：握手所出示的证书与
     /// 私钥所在的目录由 `--identity` 给出；`--dial` 给出手机的地址与端口时由转接盒主动连接；`--parked yes` 时
-    /// 向手机报告车辆停驻。各项只在所属的协议之下接受。
+    /// 向手机报告车辆停驻。CarLife：`--encryption no` 时不要求手机加密内容。各项只在所属的协议之下接受。
     fn toward(&mut self) -> Result<Toward, String> {
         match self.optional("phone").as_deref() {
             None | Some("carplay") => {
@@ -209,7 +226,17 @@ impl Given {
                 });
             }
             Some("androidauto") => {}
-            Some(_) => return Err("手机一侧的协议应当是 carplay 或 androidauto".to_string()),
+            Some("carlife") => {
+                let encrypts = match self.optional("encryption").as_deref() {
+                    None | Some("yes") => true,
+                    Some("no") => false,
+                    Some(_) => return Err("--encryption 应当是 yes 或 no".to_string()),
+                };
+                return Ok(Toward::CarLife(CarLife { encrypts }));
+            }
+            Some(_) => {
+                return Err("手机一侧的协议应当是 carplay、androidauto 或 carlife".to_string());
+            }
         }
         let phone = match self.optional("dial") {
             Some(phone) => Some(
@@ -304,7 +331,7 @@ fn convert(given: &mut Given) -> Result<Role, String> {
 }
 
 fn phone(given: &mut Given) -> Result<Role, String> {
-    // Android Auto 的虚拟手机没有配对口令，声音只以媒体的用途送出：不接受这两项。
+    // Android Auto 与 CarLife 的虚拟手机没有配对口令，声音只以媒体的用途送出：不接受这两项。
     match given.optional("protocol").as_deref() {
         None | Some("carplay") => {}
         Some("androidauto") => {
@@ -314,7 +341,14 @@ fn phone(given: &mut Given) -> Result<Role, String> {
                 duration: given.duration()?,
             }));
         }
-        Some(_) => return Err("手机的协议应当是 carplay 或 androidauto".to_string()),
+        Some("carlife") => {
+            return Ok(Role::CarLifePhone(CarLifePhone {
+                clip: given.clip()?,
+                boxed: given.address("box", "转接盒")?,
+                duration: given.duration()?,
+            }));
+        }
+        Some(_) => return Err("手机的协议应当是 carplay、androidauto 或 carlife".to_string()),
     }
     Ok(Role::Phone(Phone {
         clip: given.clip()?,

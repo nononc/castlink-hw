@@ -1,4 +1,4 @@
-//! CarPlay 或 Android Auto 接入、亿连或 CarLife 接出，经真实的套接字运行：所运行的即装到设备上的转接盒
+//! CarPlay、Android Auto 或 CarLife 接入，亿连或 CarLife 接出，经真实的套接字运行：所运行的即装到设备上的转接盒
 //! （见 `castlink_box`），各项设定取联调所用的固定值与命令行给出的参数。
 
 use std::io;
@@ -21,7 +21,7 @@ const WIDTH_MM: u16 = 300;
 /// `options.browser` 给出了端口时，在该端口上提供浏览器接收端。
 ///
 /// 手机一侧的协议是 CarPlay 时，给出了公布所用的地址即以该地址在网络上公布服务；是 Android Auto 时，
-/// 握手所出示的证书与私钥取自给出的目录。
+/// 握手所出示的证书与私钥取自给出的目录；是 CarLife 时，转接盒等待手机发来数据报。
 ///
 /// 监听的端口无法绑定时 panic；反应器或端口无法创建、配件的身份无法读回或保存时返回错误。
 pub fn convert(options: Convert, report: impl FnMut(Seen)) -> io::Result<()> {
@@ -34,6 +34,7 @@ pub fn convert(options: Convert, report: impl FnMut(Seen)) -> io::Result<()> {
             bluetooth: None,
         }),
         Toward::AndroidAuto(android) => Phone::AndroidAuto(android),
+        Toward::CarLife(carlife) => Phone::CarLife(carlife),
     };
     let common = Common {
         name: NAME.to_string(),

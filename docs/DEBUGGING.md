@@ -33,6 +33,7 @@
 | `手机一侧的协议是 Android Auto：握手所用的证书与私钥取自 目录` | 配置中 `phone-protocol` 为 `androidauto`：该目录中的证书与私钥已读入 |
 | `在该端口上等待手机连接：5288` | 手机一侧的协议是 Android Auto：转接盒等待手机连接 |
 | `主动连接手机：A:P` | 同上，配置给出了 `androidauto-phone`：转接盒连接该地址，连接未能建立或断开之后每隔两秒再次发起 |
+| `手机一侧的协议是 CarLife：等待手机发来数据报，端口 7999；要求手机加密内容` | 配置中 `phone-protocol` 为 `carlife`：转接盒在该端口上等待，手机发来数据报之后连接该手机上的六个端口。配置中 `carlife-encryption` 为 `no` 时结尾是 `不要求手机加密内容` |
 
 运行期间：
 
@@ -52,6 +53,10 @@
 | `与手机的握手完成：此后的内容以 X 加密` | 与 Android Auto 的手机的握手已完成，手机接受了转接盒出示的证书；X 是商定的加密方式 |
 | `与手机的握手失败：原因` | 与 Android Auto 的手机的握手没有完成：原因是握手一方给出的错误，其中 `AlertReceived(…)` 是手机发来的告警。转接盒随后等待手机断开 |
 | `手机的名称：…` | Android Auto 的手机在询问各项服务时报告的名称 |
+| `手机的设备信息：系统 …，品牌 …，制造商 …，型号 …，投屏应用的版本 …` | CarLife 的手机在握手中报告的设备信息；没有报告的项写明 `未报告` |
+| `与手机之间的内容加密已生效` | CarLife 的手机交来了内容加密的密钥，此后双方的内容均加密 |
+| `手机输出的画面：W×H` | CarLife 的手机答复它输出的画面，与转接盒按计划要求的大小相同：转接盒随即要求它开始发送画面 |
+| `手机输出的画面 A×B 与要求的 C×D 不同：本次投屏无法进行` | CarLife 的手机没有按转接盒报告的显示区域输出画面。本次投屏随即以 `投屏结束：手机与车机可用的内容没有交集` 结束 |
 | `投屏开始：画面 …；声音：…；麦克风：…；输入：…` | 两侧就内容达成一致，计划已下达。尚不说明画面已在送达 |
 | `投屏的内容有变化：…` | 投屏期间一侧的能力变化，计划随之改变 |
 | `第一帧画面已交给车机` | 本次投屏的第一帧画面已交给发往车机的连接。车机是否已经显示无从得知 |
@@ -107,6 +112,9 @@
 | 手机一侧是 Android Auto，出现 `手机：协议的版本 …` 之后是 `与手机的握手失败：…` | 手机不接受转接盒出示的证书，或双方没有共同的加密方式 | 查看原因中的告警；核对 `androidauto-identity` 给出的目录中的证书与私钥是否是一套、是否是手机接受的证书 |
 | 手机一侧是 Android Auto，握手完成之后没有 `手机的名称：…` | 手机没有询问转接盒的各项服务 | 以联调工具的 `phone --protocol androidauto` 替换手机（第 3 节），确认转接盒一侧正常 |
 | 手机一侧是 Android Auto，两侧到齐之后随即 `投屏结束：手机与车机可用的内容没有交集` | 车机要求的画面不是 800×480、1280×720 与 1920×1080 之一 | 查看车机的 `结论` 一行中的码流尺寸或可选的画面大小。亿连的车机只接收它要求的码流尺寸 |
+| 手机一侧是 CarLife，一直是 `等待手机`，运行日志中没有 `手机的设备信息：…` | 手机的数据报没有到达转接盒的 7999 端口：手机与转接盒不在同一个网络中，或手机上的投屏应用没有处于等待车机连接的界面。或者：转接盒无法连接手机上的六个端口。或者：手机不接受转接盒给出的协议版本 | 确认手机已连接转接盒的热点。以联调工具的 `phone --protocol carlife` 替换手机（第 3 节），确认转接盒一侧正常 |
+| 手机一侧是 CarLife，两侧到齐之后出现 `手机输出的画面 A×B 与要求的 C×D 不同` | 手机没有按转接盒报告的显示区域输出画面 | 车机要求的大小取自它的报告：查看车机的 `结论` 一行。手机输出何种大小由手机决定 |
+| 手机一侧是 CarLife，出现 `手机的设备信息：…` 之后没有 `与手机之间的内容加密已生效`，也没有 `手机输出的画面：…` | 手机没有交来内容加密的密钥 | 在配置中以 `carlife-encryption = no` 关闭内容加密之后再试 |
 | 设备具备蓝牙，一直是 `等待手机` | 手机没有以蓝牙与转接盒配对；`bluetoothd` 没有运行，适配器不存在或没有上电；配置中的热点与操作系统开设的不一致，手机无法连接；手机要求的配件认证没有通过 | 查看配置页首页的蓝牙配对一栏：显示无法配对时，蓝牙此刻不可用，查看 `bluetoothd` 与适配器；可用时在页面上开始配对，并在手机上选择转接盒的名称。核对 `hotspot-name`、`hotspot-password`、`hotspot-channel` 与 `announce`。核对 `identity` 给出的目录中的证书与私钥 |
 | 启动时说明 `配件身份无法读取（目录）：…` 并以 2 退出 | `identity` 给出的目录中缺少 `certificate.p7b` 或 `private.x963`，文件过大，或证书与私钥不是一套 | 按说明的原因核对该目录 |
 | 出现 `车机尚未给出视频配置` 之后没有 `车机请求的屏区` | 车机完成了握手，没有在控制端口上请求画面 | 查看车机上的投屏应用是否位于前台；查看此前各行中车机报告的内容 |
@@ -139,8 +147,11 @@ castlink-box-lab convert --car <车机的地址> --data <目录> --seconds 20 [-
 castlink-box-lab convert --protocol carlife --car <车机的地址> --data <目录> --seconds 20
 castlink-box-lab convert --phone androidauto --identity <目录> [--dial <手机的地址>:<端口>] [--parked yes|no] \
                          [--protocol carlife] --car <车机的地址> --data <目录> --seconds 20
+castlink-box-lab convert --phone carlife [--encryption yes|no] [--protocol carlife] --car <车机的地址> \
+                         --data <目录> --seconds 20
 castlink-box-lab phone   --box <转接盒的地址> --clip <码流文件> --size 1904x672 --fps 30 --seconds 20 [--sound media|call]
 castlink-box-lab phone   --protocol androidauto --box <转接盒的地址> --clip <码流文件> --size 1280x720 --fps 30 --seconds 20
+castlink-box-lab phone   --protocol carlife --box <转接盒的地址> --clip <码流文件> --size 1904x672 --fps 30 --seconds 20
 castlink-box-lab car     --box <转接盒的地址> --seconds 20 [--announce <本机的地址>]
 castlink-box-lab car     --protocol carlife --seconds 20
 castlink-box-lab identity --out <目录>
@@ -149,8 +160,8 @@ castlink-box-lab identity --out <目录>
 | 用途 | 作用 |
 | --- | --- |
 | `play` | 回放接入、亿连接出：邀请该地址上的亿连车机，循环投出一段码流。车机可以是真实的车机应用，也可以是 `car` |
-| `convert` | 以联调所用的设定运行装到设备上的转接盒：等待手机接入，邀请亿连车机。配件的身份与已配对的手机保存在给定的目录中。给出 `--announce` 时在网络上公布 CarPlay 的服务。联调时默认在 8080 端口上提供浏览器接收端：以浏览器打开 `http://<本机的地址>:8080/` 即可观看；`--browser` 给出另一个端口，取值为 `off` 时不提供。`--protocol carlife` 时以 CarLife 接出：不邀请，改为每隔两秒向车机的地址发出一个数据报，车机由此找到转接盒。`--phone androidauto` 时手机以 Android Auto 接入：握手所出示的证书与私钥取自 `--identity` 给出的目录；转接盒在 5288 端口上等待手机，给出 `--dial` 时改为主动连接该地址；`--parked yes` 时向手机报告车辆停驻。此时没有配对口令，也不公布服务 |
-| `phone` | 一部虚拟 iPhone：接入转接盒（`convert`，或装到设备上的可执行文件），放映一段码流与一段声音，逐行写出它观察到的事件。声音默认是以媒体的用途送出的一段音调；`--sound call` 时是一次通话：它以通话的用途送出对方的声音（440 赫兹的正弦波），并请求车机麦克风的声音，收到的麦克风声音每满一秒写出一行 `麦克风的声音：N 字节，峰值 P`。它的身份每次运行重新生成，因此每次都先按口令配对。`--protocol androidauto` 时是一部虚拟的 Android 手机：它以 Android Auto 接入转接盒的 5288 端口，放映一段码流与一段以媒体的用途送出的音调；握手时出示的身份每次运行重新生成 |
+| `convert` | 以联调所用的设定运行装到设备上的转接盒：等待手机接入，邀请亿连车机。配件的身份与已配对的手机保存在给定的目录中。给出 `--announce` 时在网络上公布 CarPlay 的服务。联调时默认在 8080 端口上提供浏览器接收端：以浏览器打开 `http://<本机的地址>:8080/` 即可观看；`--browser` 给出另一个端口，取值为 `off` 时不提供。`--protocol carlife` 时以 CarLife 接出：不邀请，改为每隔两秒向车机的地址发出一个数据报，车机由此找到转接盒。`--phone androidauto` 时手机以 Android Auto 接入：握手所出示的证书与私钥取自 `--identity` 给出的目录；转接盒在 5288 端口上等待手机，给出 `--dial` 时改为主动连接该地址；`--parked yes` 时向手机报告车辆停驻。此时没有配对口令，也不公布服务。`--phone carlife` 时手机以 CarLife 接入：转接盒在 7999 端口上等待手机发来数据报，然后连接该手机上的六个端口；`--encryption no` 时不要求手机加密内容。此时同样没有配对口令，也不公布服务 |
+| `phone` | 一部虚拟 iPhone：接入转接盒（`convert`，或装到设备上的可执行文件），放映一段码流与一段声音，逐行写出它观察到的事件。声音默认是以媒体的用途送出的一段音调；`--sound call` 时是一次通话：它以通话的用途送出对方的声音（440 赫兹的正弦波），并请求车机麦克风的声音，收到的麦克风声音每满一秒写出一行 `麦克风的声音：N 字节，峰值 P`。它的身份每次运行重新生成，因此每次都先按口令配对。`--protocol androidauto` 时是一部虚拟的 Android 手机：它以 Android Auto 接入转接盒的 5288 端口，放映一段码流与一段以媒体的用途送出的音调；握手时出示的身份每次运行重新生成。`--protocol carlife` 时是一部虚拟 CarLife 手机：它在 7240、8240、9240、9241、9242、9340 六个端口上等待转接盒连接，并每隔两秒向转接盒的 7999 端口发出一个数据报，直到转接盒连接；放映一段码流与一段在媒体的通道上送出的音调。它按转接盒报告的显示区域输出画面，码流的大小须与之相同 |
 | `identity` | 现生成一把私钥与一张自签的证书，写入给定的目录（`certificate.pem` 与 `key.pem`），供 `convert --phone androidauto` 出示。它只供与虚拟手机联调：虚拟手机不核对证书的签发链 |
 | `car` | 一台虚拟亿连车机：等待邀请，反向连接转接盒，接收画面与声音，逐行写出它观察到的事件。转接盒请求麦克风的声音期间，它送出一段 440 赫兹的正弦波。给出 `--announce` 时在网络上公布车机的服务，没有给出车机地址的转接盒据此找到它。`--protocol carlife` 时是一台虚拟 CarLife 车机：它在 7999 端口上等待转接盒发出的数据报，收到之后连接发出它的地址，因此不需要给出转接盒的地址；它的显示区域是 1280×720 |
 
@@ -163,7 +174,8 @@ castlink-box-lab identity --out <目录>
 三者分别运行在同一网络上的三台主机时，即是车机自行连接转接盒的热点的情形：转接盒的配置不给出车机的地址，
 `multicast` 给出它在该网络上的地址；`car` 以 `--announce` 公布服务；转接盒找到并邀请车机，手机接入之后投屏开始。
 各个端口由协议规定，同一台主机上只能运行其中一方的一份；三方在同一台主机的回环地址上同时运行的情形
-由 `crates/castlink-box-lab/tests/converted.rs`、`call.rs`、`converted_carlife.rs` 与 `converted_androidauto.rs` 覆盖。
+由 `crates/castlink-box-lab/tests/converted.rs`、`call.rs`、`converted_carlife.rs`、`converted_androidauto.rs` 与
+`converted_carlife_phone.rs` 覆盖。
 
 车机一侧是 CarLife 时，转接盒的配置中 `car-protocol` 为 `carlife`，并给出车机的地址或邻居表；
 车机一侧是 `car --protocol carlife`，或真实的车机处于等待手机连接的界面。
@@ -179,6 +191,8 @@ castlink-box-lab identity --out <目录>
 | 无（`play`） | 真实的车机 | 不经 CarPlay 一侧，只核对亿连一侧 |
 | `phone` | `car --protocol carlife` | 确认以 CarLife 接出的转接盒在该设备、该网络上可以运行：数据报可以送达车机，车机可以连接转接盒 |
 | `phone --protocol androidauto` | `car --protocol carlife` | 确认以 Android Auto 接入的转接盒可以运行：握手可以完成，画面与声音送达车机。转接盒出示的身份以 `identity` 生成 |
+| `phone --protocol carlife` | `car` | 确认以 CarLife 接入的转接盒可以运行：手机的数据报可以送达转接盒，转接盒可以连接手机，画面与声音送达车机 |
+| 真实的手机（CarLife） | `car` | 查看一部手机的报告：它的设备信息、是否交来密钥、它输出的画面的大小 |
 
 手机一侧是 Android Auto 时，以真实的手机调试的一种做法：在手机上 Android Auto 的开发者设置中启动车机服务器，
 手机随即在 5277 端口上等待车机连接；以 USB 线缆把手机接到运行转接盒的主机，执行 `adb forward tcp:5277 tcp:5277`，

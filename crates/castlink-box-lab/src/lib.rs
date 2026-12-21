@@ -9,10 +9,13 @@
 //!   `--protocol carlife` 时以 CarLife 接出：向车机发出数据报，车机由此找到转接盒。
 //!   `--phone androidauto` 时手机以 Android Auto 接入：握手所出示的证书与私钥取自 `--identity` 给出的目录；
 //!   转接盒等待手机连接，给出 `--dial` 时改为主动连接手机。
+//!   `--phone carlife` 时手机以 CarLife 接入：转接盒等待手机发来数据报，然后连接该手机；
+//!   `--encryption no` 时不要求手机加密内容。
 //! - `phone`：一部虚拟 iPhone。接入转接盒，放映一段码流与一段声音。声音默认是以媒体的用途送出的音调；
 //!   `--sound call` 时是一次通话：以通话的用途送出对方的声音，并使用车机的麦克风，收到的麦克风声音
 //!   每满一秒写出一行。`--protocol androidauto` 时是一部虚拟的 Android 手机：以 Android Auto 接入转接盒，
-//!   放映一段码流与一段音调。
+//!   放映一段码流与一段音调。`--protocol carlife` 时是一部虚拟 CarLife 手机：在协议规定的端口上等待转接盒
+//!   连接，并向转接盒发出数据报，放映一段码流与一段音调。
 //! - `car`：一台虚拟亿连车机。等待邀请，反向连接转接盒，接收画面与声音；转接盒请求麦克风的声音期间
 //!   送出一段正弦波；给出 `--announce` 时在网络上公布车机的服务，转接盒据此找到它。
 //!   `--protocol carlife` 时是一台虚拟 CarLife 车机：等待转接盒发出的数据报，连接发出它的地址。
@@ -39,10 +42,10 @@ pub use car::{car, carlife_car, service, HOST, INSTANCE};
 pub use convert::convert;
 pub use forge::forge;
 pub use options::{
-    role, AndroidPhone, Car, CarLifeCar, Convert, Forge, Phone, Play, Role, Toward, BROWSER,
-    PACKAGE, PIN, USAGE,
+    role, AndroidPhone, Car, CarLifeCar, CarLifePhone, Convert, Forge, Phone, Play, Role, Toward,
+    BROWSER, PACKAGE, PIN, USAGE,
 };
-pub use phone::{android_phone, phone};
+pub use phone::{android_phone, carlife_phone, phone};
 pub use play::play;
 
 /// 把转接盒运行期间得知的一件事逐行写入 `out`。该事是第一帧画面已交给发往车机的通道时返回 `true`：
@@ -132,6 +135,10 @@ pub fn run(
         Role::AndroidPhone(options) => {
             let mut voice = Voice::default();
             android_phone(options, |event| reached |= observe(out, &mut voice, event))
+        }
+        Role::CarLifePhone(options) => {
+            let mut voice = Voice::default();
+            carlife_phone(options, |event| reached |= observe(out, &mut voice, event))
         }
         Role::Forge(options) => forge(options, |line| {
             let _ = writeln!(out, "{line}");

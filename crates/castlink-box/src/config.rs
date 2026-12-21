@@ -5,13 +5,14 @@
 //! | 名称 | 含义 | 未给出时 |
 //! | --- | --- | --- |
 //! | `name` | 在手机上显示的名称；使用者在配置页上更改之后以更改的为准 | 必须给出 |
-//! | `phone-protocol` | 手机一侧的协议：`carplay` 或 `androidauto` | `carplay` |
+//! | `phone-protocol` | 手机一侧的协议：`carplay`、`androidauto` 或 `carlife` | `carplay` |
 //! | `device-id` | 设备标识：六个字节的十六进制，以冒号分隔 | CarPlay：必须给出 |
 //! | `pin` | 配对口令；使用者在配置页上更改之后以更改的为准 | CarPlay：必须给出 |
 //! | `data` | 保存配件的身份、已配对的手机与使用者更改过的设定的目录，须已存在 | 必须给出 |
 //! | `androidauto-identity` | Android Auto 握手时出示的证书与私钥所在的目录，其中是证书 `certificate.pem` 与私钥 `key.pem` | Android Auto：必须给出 |
 //! | `androidauto-phone` | 手机的地址与端口，形如 `192.0.2.7:5277`：给出时由转接盒主动连接手机，用于调试 | 在端口 5288 上等待手机连接 |
 //! | `androidauto-parked` | 是否向手机报告车辆停驻、没有任何限制：`yes` 或 `no`。转接盒无从得知车辆是否在行驶 | `no`：报告行驶期间的各项限制 |
+//! | `carlife-encryption` | 手机以 CarLife 接入时是否要求它加密内容：`yes` 或 `no` | `yes` |
 //! | `car-protocol` | 车机一侧的协议：`easyconn` 或 `carlife` | `easyconn` |
 //! | `car` | 车机的地址 | 亿连：在所处的网络上查找车机；CarLife：在邻居中寻找车机 |
 //! | `neighbours` | 邻居表所在的文件，格式同 Linux 的 `/proc/net/arp`。亿连：查找车机时另行试探其中各台主机的邀请端口；CarLife：没有给出 `car` 时向其中各台主机发出数据报，车机由此找到转接盒 | 亿连：不试探；CarLife：须给出 `car` |
@@ -34,7 +35,9 @@
 //! 否则不得给出；协议是 CarLife 时须给出 `car` 与 `neighbours` 之一。
 //!
 //! `device-id`、`pin`、`announce`、`identity` 与 `bluetooth` 只在手机一侧的协议是 CarPlay 时使用，
-//! 以 `androidauto-` 开头的三项只在协议是 Android Auto 时使用，否则均不得给出。
+//! 以 `androidauto-` 开头的三项只在协议是 Android Auto 时使用，`carlife-encryption` 只在协议是 CarLife 时使用，
+//! 否则均不得给出。手机一侧的协议是 CarLife 时，`screen-width-mm` 与 `right-hand-drive` 没有作用：
+//! 该协议不向手机报告这两项。
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
@@ -63,6 +66,7 @@ pub struct Bluetooth {
 pub enum Phone {
     CarPlay(CarPlay),
     AndroidAuto(AndroidAuto),
+    CarLife(CarLife),
 }
 
 /// 手机一侧的协议是 CarPlay 时的各项设定。
@@ -89,6 +93,13 @@ pub struct AndroidAuto {
     pub phone: Option<SocketAddr>,
     /// 向手机报告车辆停驻、没有任何限制。
     pub parked: bool,
+}
+
+/// 手机一侧的协议是 CarLife 时的各项设定。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CarLife {
+    /// 要求手机加密内容。
+    pub encrypts: bool,
 }
 
 /// 车机一侧的协议。
@@ -162,7 +173,7 @@ impl CarPlay {
 }
 
 /// 各项的名称，按说明中的次序。
-const NAMES: [&str; 25] = [
+const NAMES: [&str; 26] = [
     "name",
     "phone-protocol",
     "device-id",
@@ -171,6 +182,7 @@ const NAMES: [&str; 25] = [
     "androidauto-identity",
     "androidauto-phone",
     "androidauto-parked",
+    "carlife-encryption",
     "car-protocol",
     "car",
     "neighbours",
@@ -200,6 +212,9 @@ const WITH_ANDROID_AUTO: [&str; 3] = [
     "androidauto-phone",
     "androidauto-parked",
 ];
+
+/// 只在手机一侧的协议是 CarLife 时使用的各项。
+const WITH_CARLIFE: [&str; 1] = ["carlife-encryption"];
 
 /// 文件中给出的各项取值，次序同 [`NAMES`]。
 struct Given([Option<String>; NAMES.len()]);
@@ -280,14 +295,27 @@ impl AndroidAuto {
     }
 }
 
+impl CarLife {
+    /// 手机一侧的协议是 CarLife 时的各项。
+    fn parse(given: &mut Given) -> Result<CarLife, String> {
+        let encrypts = match given.take("carlife-encryption").as_deref() {
+            None | Some("yes") => true,
+            Some("no") => false,
+            Some(_) => return Err("carlife-encryption 应当是 yes 或 no".to_string()),
+        };
+        Ok(CarLife { encrypts })
+    }
+}
+
 impl Config {
     /// 由配置文件的内容得出各项设定。无法得出时返回原因。
     pub fn parse(text: &str) -> Result<Config, String> {
         let mut given = Given::read(text)?;
-        // 只为一种协议所用的各项在另一种协议之下不得给出；CarPlay 的其余各项随后读出。
+        // 只为一种协议所用的各项在其他协议之下不得给出；CarPlay 的其余各项随后读出。
         let mut phone = match given.take("phone-protocol").as_deref() {
             None | Some("carplay") => {
                 given.unused(&WITH_ANDROID_AUTO, "phone-protocol 为 androidauto")?;
+                given.unused(&WITH_CARLIFE, "phone-protocol 为 carlife")?;
                 let (device_id, pin) = (given.needed("device-id")?, given.needed("pin")?);
                 if hardware(&device_id).is_none() {
                     let example = "device-id 应当是以冒号分隔的六个字节，例如 02:00:5E:10:00:01";
@@ -303,9 +331,17 @@ impl Config {
             }
             Some("androidauto") => {
                 given.unused(&WITH_CARPLAY, "phone-protocol 为 carplay")?;
+                given.unused(&WITH_CARLIFE, "phone-protocol 为 carlife")?;
                 Phone::AndroidAuto(AndroidAuto::parse(&mut given)?)
             }
-            Some(_) => return Err("phone-protocol 应当是 carplay 或 androidauto".to_string()),
+            Some("carlife") => {
+                given.unused(&WITH_CARPLAY, "phone-protocol 为 carplay")?;
+                given.unused(&WITH_ANDROID_AUTO, "phone-protocol 为 androidauto")?;
+                Phone::CarLife(CarLife::parse(&mut given)?)
+            }
+            Some(_) => {
+                return Err("phone-protocol 应当是 carplay、androidauto 或 carlife".to_string());
+            }
         };
         let car_protocol = match given.take("car-protocol").as_deref() {
             None | Some("easyconn") => CarProtocol::EasyConn,

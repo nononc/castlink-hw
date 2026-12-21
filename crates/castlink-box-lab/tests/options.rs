@@ -4,7 +4,7 @@ use std::net::{IpAddr, Ipv4Addr};
 use std::path::PathBuf;
 use std::time::Duration;
 
-use castlink_box::config::{AndroidAuto, CarProtocol};
+use castlink_box::config::{AndroidAuto, CarLife, CarProtocol};
 use castlink_box_lab::{
     role, run, Convert, Phone, Play, Role, Toward, BROWSER, PACKAGE, PIN, USAGE,
 };
@@ -443,11 +443,20 @@ fn the_protocol_toward_the_car_is_easyconn_unless_carlife_is_asked_for() {
         reason(parsed(&words))
     };
     assert_eq!(given("play"), "无法识别的参数 --protocol");
-    assert_eq!(given("phone"), "手机的协议应当是 carplay 或 androidauto");
+    let mut words = vec!["phone", "--protocol", "hicar"];
+    words.extend(
+        needed("phone", &clip)
+            .into_iter()
+            .flat_map(<[&str; 2]>::from),
+    );
+    assert_eq!(
+        reason(parsed(&words)),
+        "手机的协议应当是 carplay、androidauto 或 carlife"
+    );
 }
 
 #[test]
-fn the_protocol_toward_the_phone_is_carplay_unless_android_auto_is_asked_for() {
+fn the_protocol_toward_the_phone_is_carplay_unless_another_is_asked_for() {
     let converting = |more: &[&'static str]| {
         let words = [
             "convert",
@@ -469,7 +478,7 @@ fn the_protocol_toward_the_phone_is_carplay_unless_android_auto_is_asked_for() {
     for unknown in ["AndroidAuto", "hicar", ""] {
         assert_eq!(
             reason(converting(&["--phone", unknown])),
-            "手机一侧的协议应当是 carplay 或 androidauto",
+            "手机一侧的协议应当是 carplay、androidauto 或 carlife",
             "{unknown}"
         );
     }
@@ -527,6 +536,74 @@ fn the_protocol_toward_the_phone_is_carplay_unless_android_auto_is_asked_for() {
     for (name, value) in options {
         let refused = reason(converting(&[name, value]));
         assert_eq!(refused, format!("无法识别的参数 {name}"));
+    }
+}
+
+#[test]
+fn a_phone_on_carlife_is_asked_to_encrypt_unless_told_otherwise() {
+    let converting = |more: &[&'static str]| {
+        let words = ["convert", "--phone", "carlife", "--car", "192.0.2.7"];
+        let rest = ["--data", "kept", "--seconds", "5"];
+        parsed(&[&words[..], &rest, more].concat())
+    };
+    // 默认要求手机加密内容；车机一侧默认是亿连。
+    let given = convert(converting(&[]));
+    assert_eq!(given.phone, Toward::CarLife(CarLife { encrypts: true }));
+    assert_eq!(given.protocol, CarProtocol::EasyConn);
+    let encrypting = |value: &'static str| convert(converting(&["--encryption", value])).phone;
+    assert_eq!(
+        encrypting("yes"),
+        Toward::CarLife(CarLife { encrypts: true })
+    );
+    assert_eq!(
+        encrypting("no"),
+        Toward::CarLife(CarLife { encrypts: false })
+    );
+    assert_eq!(
+        reason(converting(&["--encryption", "maybe"])),
+        "--encryption 应当是 yes 或 no"
+    );
+    // 车机一侧的协议仍然可选。
+    let carlife = convert(converting(&["--protocol", "carlife"]));
+    assert_eq!(carlife.protocol, CarProtocol::CarLife);
+
+    // 只为其他协议所用的各项此时不接受。
+    let others = [
+        ("--pin", "4826"),
+        ("--announce", "192.0.2.1"),
+        ("--identity", "/etc/androidauto"),
+        ("--dial", "192.0.2.7:5277"),
+        ("--parked", "yes"),
+    ];
+    for (name, value) in others {
+        let refused = reason(converting(&[name, value]));
+        assert_eq!(refused, format!("无法识别的参数 {name}"));
+    }
+    // 该项只在手机一侧的协议是 CarLife 时接受。
+    let words = ["convert", "--car", "192.0.2.7", "--data", "kept"];
+    let rest = ["--seconds", "5", "--encryption", "no"];
+    let refused = reason(parsed(&[&words[..], &rest].concat()));
+    assert_eq!(refused, "无法识别的参数 --encryption");
+}
+
+#[test]
+fn a_virtual_carlife_phone_takes_where_the_box_is_and_what_it_presents() {
+    let clip = clip("carlife.h264", STREAM);
+    let mut words = vec!["phone", "--protocol", "carlife"];
+    words.extend(
+        needed("phone", &clip)
+            .into_iter()
+            .flat_map(<[&str; 2]>::from),
+    );
+    let Ok(Role::CarLifePhone(given)) = parsed(&words) else {
+        panic!("应当得出虚拟 CarLife 手机的参数");
+    };
+    assert_eq!(given.boxed, address("192.0.2.9"));
+    assert_eq!(given.duration, Duration::from_secs(20));
+    // 它没有配对口令，声音只以媒体的用途送出。
+    for (name, value) in [("--pin", "4826"), ("--sound", "call")] {
+        let more = [&words[..], &[name, value]].concat();
+        assert_eq!(reason(parsed(&more)), format!("无法识别的参数 {name}"));
     }
 }
 

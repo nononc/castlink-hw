@@ -1,4 +1,4 @@
-//! 装到设备上的可执行文件：CarPlay 或 Android Auto 接入、亿连或 CarLife 接出的转接盒，
+//! 装到设备上的可执行文件：CarPlay、Android Auto 或 CarLife 接入，亿连或 CarLife 接出的转接盒，
 //! 经操作系统的套接字与文件运行。
 //!
 //! 现有的组合：手机经网络接入；两侧的协议由配置给出。亿连的车机经邀请接入，它位于配置给出的地址，
@@ -15,6 +15,10 @@
 //! 手机一侧的协议是 Android Auto 时，握手所出示的证书与私钥取自配置给出的目录；转接盒在协议规定的端口上
 //! 等待手机连接，配置给出了手机的地址时改为主动连接。此时没有配件的身份与已配对的手机，也不公布服务；
 //! 手机不经口令配对，配置页上只能更改名称。
+//!
+//! 手机一侧的协议是 CarLife 时，转接盒在一个数据报端口上等待：手机发来数据报之后，转接盒连接该手机上的
+//! 六个端口。内容加密所用的私钥每次组装时现生成，不落盘。此时同样没有配件的身份与已配对的手机，
+//! 也不公布服务；配置页上只能更改名称。
 //!
 //! 配置说明设备具备蓝牙时（蓝牙经系统的 `bluetoothd` 使用，见 `ble_bluez`），手机经蓝牙上的配件通道被邀请：
 //! 邀请中有转接盒自设的热点与转接盒在其上的地址，手机连接该热点之后接入；只接纳应邀而来的手机。
@@ -51,6 +55,7 @@ use box_ports::{Absent, Port, Unidentified};
 use box_runtime::androidauto;
 use box_runtime::browser::{self, sharing, Shared};
 use box_runtime::carlife;
+use box_runtime::carlife_host;
 use box_runtime::carplay::{
     self, amend, changed, direct, epoch, invited, preferred, restore, service, Identity, Records,
     PHONES,
@@ -87,6 +92,15 @@ pub const IDENTIFIED: &str = "配件身份：取自 ";
 pub const INVITING: &str = "蓝牙：手机经配件通道邀请，连接热点 ";
 /// 手机一侧的协议是 Android Auto 时说明的一行的开头，其后是证书与私钥所在的目录。
 pub const HOSTING: &str = "手机一侧的协议是 Android Auto：握手所用的证书与私钥取自 ";
+/// 手机一侧的协议是 CarLife 时说明的一行的开头，其后是转接盒等待手机发来数据报的端口，
+/// 以及是否要求手机加密内容（[`SEALING`] 或 [`UNSEALED`]）。
+pub const AWAITING_CALL: &str = "手机一侧的协议是 CarLife：等待手机发来数据报，端口 ";
+/// 要求手机加密内容时，[`AWAITING_CALL`] 一行的结尾。
+pub const SEALING: &str = "；要求手机加密内容";
+/// 不要求手机加密内容时，[`AWAITING_CALL`] 一行的结尾。
+pub const UNSEALED: &str = "；不要求手机加密内容";
+/// 内容加密所用的私钥无法生成时的原因。
+pub const UNKEYED: &str = "内容加密所用的私钥无法生成";
 /// 转接盒等待手机连接时说明的一行的开头，其后是端口。
 pub const AWAITING_PHONE: &str = "在该端口上等待手机连接：";
 /// 转接盒主动连接手机时说明的一行的开头，其后是手机的地址与端口。
@@ -153,6 +167,13 @@ impl TowardPhone for Wireless {
 
 /// 手机一侧的协议是 Android Auto 时朝手机的只有字节流。
 impl TowardPhone for Tcp {
+    fn records(&self) -> Option<&Keeper<Records, Folder>> {
+        None
+    }
+}
+
+/// 手机一侧的协议是 CarLife 时朝手机的是字节流与数据报。
+impl TowardPhone for (Tcp, Udp) {
     fn records(&self) -> Option<&Keeper<Records, Folder>> {
         None
     }
@@ -498,6 +519,38 @@ fn assemble(
             let toward_phone = assembly.reactor.streams()?;
             return assembly.run(Equipment {
                 source: androidauto::Source::new(settings),
+                toward_phone,
+                bonding: Missing::<Bonding>::new(),
+                pairing: Absent,
+            });
+        }
+        Phone::CarLife(carlife) => {
+            // 同样没有配件的身份与已配对的手机：须保留的只有使用者更改过的名称。
+            let preferences = preferred(&mut folder);
+            let told = changed(&preferences);
+            let common = &config.common.chosen(&preferences.unwrap_or_default());
+            let settings = carlife_host::Settings {
+                encrypts: carlife.encrypts,
+                ..carlife_host::settings(&common.name)
+            };
+            let private = carlife_host::Private::from_seed(entropy()?);
+            let private = private.ok_or(io::Error::other(UNKEYED))?;
+            let mut assembly = Assembly {
+                common,
+                pin: None,
+                publish: None,
+                reactor,
+                limit,
+                preface,
+                report,
+            };
+            assembly.say(&Vec::from_iter(told));
+            let sealing = if carlife.encrypts { SEALING } else { UNSEALED };
+            let awaiting = format!("{AWAITING_CALL}{}{sealing}", carlife_host::PORT);
+            assembly.say(&[awaiting]);
+            let toward_phone = (assembly.reactor.streams()?, assembly.reactor.datagrams());
+            return assembly.run(Equipment {
+                source: carlife_host::Source::new(settings, private),
                 toward_phone,
                 bonding: Missing::<Bonding>::new(),
                 pairing: Absent,
