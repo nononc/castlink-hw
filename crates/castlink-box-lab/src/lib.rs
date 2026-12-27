@@ -33,6 +33,7 @@ mod phone;
 mod play;
 
 use std::io;
+use std::time::{Duration, Instant};
 
 use box_model::peer::{CarEvent, PhoneEvent};
 use box_runtime::journal::{lines, Seen};
@@ -98,11 +99,56 @@ fn observe(out: &mut dyn io::Write, voice: &mut Voice, event: &PhoneEvent) -> bo
     matches!(event, PhoneEvent::Planned { .. })
 }
 
-/// 把虚拟车机观察到的一件事写入 `out`：画面与声音不逐一写出。收到的是一帧画面时返回 `true`。
-fn witness(out: &mut dyn io::Write, event: &CarEvent) -> bool {
-    let media = matches!(event, CarEvent::Picture { .. } | CarEvent::Sound { .. });
-    if !media {
-        let _ = writeln!(out, "{event:?}");
+/// 虚拟车机收到的画面中尚未写出的部分。
+#[derive(Default)]
+struct Showing {
+    /// 当前一秒的起点，以及上一帧画面到达的时刻，均自开始运行起计。收到第一帧画面之前没有取值。
+    since: Option<(Duration, Duration)>,
+    frames: usize,
+    bytes: usize,
+    /// 相邻两帧画面到达的时刻相差最多的一次。
+    widest: Duration,
+}
+
+impl Showing {
+    /// 记入 `now` 时到达的一帧画面，其中有 `bytes` 个字节。距当前一秒的起点满一秒时给出说明该秒的一行，
+    /// 此后自该帧重新计起；与上一帧的间隔计入该帧所在的一秒。
+    fn shown(&mut self, now: Duration, bytes: usize) -> Option<String> {
+        let (since, last) = self.since.unwrap_or((now, now));
+        let full = now - since >= Duration::from_secs(1);
+        let line = full.then(|| {
+            let widest = self.widest.as_millis();
+            format!(
+                "画面：{} 帧，{} 字节，相邻两帧至多相隔 {widest} 毫秒",
+                self.frames, self.bytes
+            )
+        });
+        if full {
+            *self = Showing::default();
+        }
+        self.since = Some((if full { now } else { since }, now));
+        self.frames += 1;
+        self.bytes += bytes;
+        self.widest = self.widest.max(now - last);
+        line
+    }
+}
+
+/// 把虚拟车机在 `now` 时观察到的一件事写入 `out`：声音不写出；画面不逐帧写出，记入 `showing`，每满一秒写出一行。
+/// 收到的是一帧画面时返回 `true`。
+fn witness(
+    out: &mut dyn io::Write,
+    showing: &mut Showing,
+    now: Duration,
+    event: &CarEvent,
+) -> bool {
+    let line = match event {
+        CarEvent::Picture { data, .. } => showing.shown(now, data.len()),
+        CarEvent::Sound { .. } => None,
+        other => Some(format!("{other:?}")),
+    };
+    if let Some(line) = line {
+        let _ = writeln!(out, "{line}");
     }
     matches!(event, CarEvent::Picture { .. })
 }
@@ -144,8 +190,18 @@ pub fn run(
             let _ = writeln!(out, "{line}");
             reached = true;
         }),
-        Role::Car(options) => car(options, |event| reached |= witness(out, event)),
-        Role::CarLifeCar(options) => carlife_car(options, |event| reached |= witness(out, event)),
+        Role::Car(options) => {
+            let (mut showing, started) = (Showing::default(), Instant::now());
+            car(options, |event| {
+                reached |= witness(out, &mut showing, started.elapsed(), event);
+            })
+        }
+        Role::CarLifeCar(options) => {
+            let (mut showing, started) = (Showing::default(), Instant::now());
+            carlife_car(options, |event| {
+                reached |= witness(out, &mut showing, started.elapsed(), event);
+            })
+        }
     };
     match ran {
         Ok(()) if reached => 0,
@@ -159,6 +215,9 @@ pub fn run(
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
+    use box_model::audio::Lane;
     use box_model::capability::{negotiate, SinkOffer, SourceOffer};
     use box_model::peer::CarEvent;
     use box_model::status::Progress;
@@ -168,7 +227,7 @@ mod tests {
     use box_model::peer::PhoneEvent;
     use box_model::video::Size;
 
-    use super::{observe, tell, witness, Voice};
+    use super::{observe, tell, witness, Showing, Voice};
 
     #[test]
     fn of_what_the_box_learns_only_a_picture_on_its_way_to_the_car_counts() {
@@ -242,17 +301,39 @@ mod tests {
     }
 
     #[test]
-    fn of_what_the_car_sees_only_a_picture_counts_and_media_is_not_written_out() {
-        let mut out = Vec::new();
-        let picture = CarEvent::Picture {
+    fn of_what_the_car_sees_only_a_picture_counts_and_pictures_are_summed_up_by_the_second() {
+        let (mut out, mut showing) = (Vec::new(), Showing::default());
+        let mut at = |out: &mut Vec<u8>, millis, event: &CarEvent| {
+            witness(out, &mut showing, Duration::from_millis(millis), event)
+        };
+        let picture = |bytes| CarEvent::Picture {
             keyframe: true,
-            data: vec![0x65, 0x88],
+            data: vec![0x65; bytes],
+        };
+        let sound = CarEvent::Sound {
+            lane: Lane::Media,
+            data: vec![0; 4],
         };
 
-        // 画面计入而不写出；其他事件写出而不计入。
-        assert!(witness(&mut out, &picture));
+        // 画面计入；声音不写出，其他事件写出，二者均不计入。
+        assert!(at(&mut out, 5_000, &picture(10)));
+        assert!(!at(&mut out, 5_010, &sound));
+        assert!(at(&mut out, 5_400, &picture(20)));
+        assert!(at(&mut out, 5_999, &picture(30)));
         assert_eq!(out, b"");
-        assert!(!witness(&mut out, &CarEvent::Gone));
-        assert_eq!(out, b"Gone\n");
+        // 自第一帧起满一秒：写出该秒的一行，其中不含此刻到达的一帧。
+        at(&mut out, 6_000, &picture(40));
+        assert!(!at(&mut out, 6_001, &CarEvent::Gone));
+        // 很久没有画面时，间隔计入其后一帧所在的一秒；不足一秒的部分不写出。
+        at(&mut out, 9_000, &picture(50));
+        at(&mut out, 10_000, &picture(60));
+
+        assert_eq!(
+            String::from_utf8(out).expect("是文字"),
+            "画面：3 帧，60 字节，相邻两帧至多相隔 599 毫秒\n\
+             Gone\n\
+             画面：1 帧，40 字节，相邻两帧至多相隔 1 毫秒\n\
+             画面：1 帧，50 字节，相邻两帧至多相隔 3000 毫秒\n"
+        );
     }
 }
