@@ -28,7 +28,7 @@ pub const USAGE: &str = "用法：
                      --seconds <秒数>
   castlink-box-lab phone   --protocol carlife --box <地址> --clip <文件> --size <宽>x<高> --fps <帧率> \
                      --seconds <秒数>
-  castlink-box-lab car     --box <地址> --seconds <秒数> [--announce <本机的地址>]
+  castlink-box-lab car     --box <地址> --seconds <秒数> [--announce <本机的地址>] [--cable yes|no]
   castlink-box-lab car     --protocol carlife --seconds <秒数>
   castlink-box-lab identity --out <目录>";
 /// 未指定时邀请中报告的应用包名。
@@ -123,6 +123,8 @@ pub struct Car {
     /// 给出时，在网络上公布车机的服务，转接盒据此找到它；取值是车机在该网络上的地址，
     /// 多播经该地址所在的接口收发。
     pub announce: Option<Ipv4Addr>,
+    /// 不等待邀请，每隔一秒主动连接转接盒，如同经 USB 线缆接入的车机。
+    pub cabled: bool,
     /// 运行的时长。
     pub duration: Duration,
 }
@@ -368,6 +370,11 @@ fn car(given: &mut Given) -> Result<Role, String> {
     Ok(Role::Car(Car {
         boxed: given.address("box", "转接盒")?,
         announce: given.announce()?,
+        cabled: match given.optional("cable").as_deref() {
+            None | Some("no") => false,
+            Some("yes") => true,
+            Some(_) => return Err("--cable 应当是 yes 或 no".to_string()),
+        },
         duration: given.duration()?,
     }))
 }

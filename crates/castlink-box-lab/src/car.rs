@@ -1,7 +1,8 @@
 //! 虚拟车机，经真实的套接字运行：接入转接盒，接收画面与声音；转接盒请求麦克风的声音期间送出一段正弦波。
 //!
 //! - 虚拟亿连车机（[`car`]）等待邀请，反向连接转接盒。给出公布所用的地址时，它在所处的网络上公布车机的服务，
-//!   转接盒据此找到它；多播经该地址所在的接口收发。
+//!   转接盒据此找到它；多播经该地址所在的接口收发。按经线缆接入的方式运行时，它不等待邀请，
+//!   每隔一秒主动连接转接盒，直到建立连接。
 //! - 虚拟 CarLife 车机（[`carlife_car`]）等待转接盒发出的数据报，连接发出它的地址。
 
 use std::io;
@@ -41,6 +42,9 @@ const VOICE_RATE: u32 = 16_000;
 const VOICE_FRAMES: usize = 320;
 const VOICE_EVERY: Duration = Duration::from_millis(20);
 
+/// 经线缆接入的车机主动连接转接盒的间隔。
+const ARRIVE_EVERY: Duration = Duration::from_secs(1);
+
 /// 运行虚拟亿连车机，持续 `options.duration`；它观察到的每一件事交给 `report`。
 ///
 /// 转接盒请求麦克风的声音期间，它每 20 毫秒送出一段 440 赫兹的正弦波（16 千赫、单声道），各段首尾相接。
@@ -71,7 +75,15 @@ pub fn car(options: Car, report: impl FnMut(&CarEvent)) -> io::Result<()> {
         Either::Left(event) => Some(event),
         Either::Right(_) => None,
     };
-    attend(driver, options.duration, Either::Left, seen, report);
+    let arriving = options.cabled.then_some(ARRIVE_EVERY);
+    attend(
+        driver,
+        options.duration,
+        arriving,
+        Either::Left,
+        seen,
+        report,
+    );
     Ok(())
 }
 
@@ -87,7 +99,14 @@ pub fn carlife_car(options: CarLifeCar, report: impl FnMut(&CarEvent)) -> io::Re
     let ports = (reactor.streams()?, reactor.datagrams());
     let mut driver = Driver::new(machine, ports, reactor);
     driver.command(CarCommand::Arrive);
-    attend(driver, options.duration, |command| command, Some, report);
+    attend(
+        driver,
+        options.duration,
+        None,
+        |command| command,
+        Some,
+        report,
+    );
     Ok(())
 }
 
@@ -95,9 +114,11 @@ pub fn carlife_car(options: CarLifeCar, report: impl FnMut(&CarEvent)) -> io::Re
 /// `command` 把对虚拟车机下达的命令写成该状态机接受的命令，`seen` 自它上报的事件中取出虚拟车机观察到的事。
 ///
 /// 转接盒请求麦克风的声音期间，每 20 毫秒送出一段 440 赫兹的正弦波（16 千赫、单声道），各段首尾相接。
+/// 给出 `arriving` 时，每隔该时长要求虚拟车机主动接入一次：已建立连接时该要求没有作用。
 fn attend<M, P>(
     mut driver: Driver<M, P, Reactor>,
     duration: Duration,
+    arriving: Option<Duration>,
     command: impl Fn(CarCommand) -> RequestOf<M::Up>,
     seen: impl Fn(NoticeOf<M::Up>) -> Option<CarEvent>,
     mut report: impl FnMut(&CarEvent),
@@ -108,14 +129,20 @@ fn attend<M, P>(
     let end = driver.now() + duration;
     // 转接盒请求麦克风的声音期间：已送出的采样帧数，以及下一段应当送出的时刻。
     let mut speaking = None;
+    let mut arrival = arriving.map(|every| (driver.now(), every));
     while driver.now() < end {
         let now = driver.now();
+        if let Some((due, every)) = arrival.as_mut().filter(|(due, _)| *due <= now) {
+            driver.command(command(CarCommand::Arrive));
+            *due = now + *every;
+        }
         if let Some((spoken, due)) = speaking.as_mut().filter(|(_, due)| *due <= now) {
             let voice = tone(VOICE_RATE, 1, *spoken, VOICE_FRAMES);
             driver.command(command(CarCommand::Speak(voice)));
             (*spoken, *due) = (*spoken + VOICE_FRAMES, *due + VOICE_EVERY);
         }
-        driver.turn_until(speaking.map_or(end, |(_, due)| end.min(due)));
+        let spoken = speaking.map_or(end, |(_, due)| end.min(due));
+        driver.turn_until(arrival.map_or(spoken, |(due, _)| spoken.min(due)));
         for event in driver.take_events().into_iter().filter_map(&seen) {
             if let CarEvent::Listening(listening) = event {
                 speaking = listening.then(|| (0, driver.now()));
