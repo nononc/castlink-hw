@@ -509,6 +509,33 @@ fn a_side_that_ends_while_nothing_is_running_only_loses_its_offer() {
 }
 
 #[test]
+fn a_side_that_ends_while_the_session_waits_for_both_only_loses_its_offer() {
+    // 已被要求开始，内容源已报告能力，接收端的对端尚未报告。
+    let mut driven = Driven::new();
+    driven.feed(Input::Above(Command::Start));
+    driven.feed(from_source(SourceNotice::Offer(phone())));
+
+    // 内容源离开：没有投屏可以结束，接收端不被要求停止。
+    assert_eq!(
+        driven.feed(from_source(SourceNotice::Ended(EndReason::PeerClosed))),
+        [ready(Side::Source, false)]
+    );
+    // 尚未报告能力的接收端离开：内容源不被要求停止，它的能力仍在。
+    assert_eq!(
+        driven.feed(from_source(SourceNotice::Offer(phone()))),
+        [ready(Side::Source, true)]
+    );
+    assert!(driven
+        .feed(from_sink(SinkNotice::Ended(EndReason::PeerClosed)))
+        .is_empty());
+
+    // 会话仍在等待：两侧到齐即开始，不必再次被要求开始。
+    let outputs = driven.feed(from_sink(SinkNotice::Offer(car(WIDE))));
+    assert_eq!(outputs.first(), Some(&ready(Side::Sink, true)));
+    assert_eq!(outputs.last(), Some(&event(Event::Started(plan(WIDE)))));
+}
+
+#[test]
 fn the_progress_of_the_sink_is_passed_up_only_while_a_projection_is_running() {
     let delivered = || from_sink(SinkNotice::Progress(Progress::FirstPicture));
 

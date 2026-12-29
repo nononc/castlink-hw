@@ -1,7 +1,9 @@
 //! 会话：把一个内容源与一个接收端经中间模型接起来。
 //!
 //! 会话不了解任何协议。它等待两侧各自报告能力，确定计划，先要求接收端、再要求内容源按计划开始；
-//! 此后把内容交给接收端，把回馈交给内容源；任何一侧结束时，另一侧随之停止。
+//! 此后把内容交给接收端，把回馈交给内容源；投屏期间任何一侧结束时，另一侧随之停止。
+//! 没有投屏时（没有被要求开始，或仍在等待两侧的能力到齐）一侧结束，只清除该侧的能力：没有投屏可以结束，
+//! 另一侧不被要求停止——它的对端可能正在握手，或已就绪而在等待，要求停止会使它断开；会话仍在等待时继续等待。
 //!
 //! 没有投屏时报告的内容与回馈、投屏中不在计划之内的内容与回馈，会话一律丢弃。
 //! 端点因此不必自行判断，它收到的内容或回馈总在计划之内。
@@ -138,6 +140,10 @@ impl Session {
         !matches!(self.state, State::Idle)
     }
 
+    fn running(&self) -> bool {
+        matches!(self.state, State::Running(_))
+    }
+
     /// 已被要求开始且两侧的能力到齐时确定计划。接收端先开始：它的要求决定向手机报告的内容。
     ///
     /// 没有被要求开始时不协商：两侧的能力即使没有交集，也只是留待下一次开始时再看。
@@ -233,7 +239,7 @@ impl Session {
                 liveness,
             }),
             SourceNotice::Ended(reason) => {
-                if self.active() {
+                if self.running() {
                     self.end(reason, Origin::Side(Side::Source));
                 } else {
                     self.lose(Side::Source);
@@ -260,12 +266,12 @@ impl Session {
             }),
             // 进展属于正在进行的投屏：没有投屏时到达的不予转报。
             SinkNotice::Progress(progress) => {
-                if matches!(self.state, State::Running(_)) {
+                if self.running() {
                     self.report(Event::Progress(progress));
                 }
             }
             SinkNotice::Ended(reason) => {
-                if self.active() {
+                if self.running() {
                     self.end(reason, Origin::Side(Side::Sink));
                 } else {
                     self.lose(Side::Sink);
