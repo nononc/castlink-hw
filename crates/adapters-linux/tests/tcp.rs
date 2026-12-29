@@ -10,6 +10,10 @@ use box_types::stream::{ConnId, ConnectRequest, Notice, Request};
 use box_types::Segments;
 use bytes::Bytes;
 
+/// 对端不读取时，端口至多向状态机索取的字节数：对端的操作系统收下的、本端的操作系统已发出与尚未发出的合计。
+/// 尚未发出的字节不设上限时，该数量是它的数倍。
+const MOST_TAKEN_UNREAD: usize = 1024 * 1024;
+
 /// 等待一项结果的最长时间。
 const PATIENCE: Duration = Duration::from_secs(30);
 
@@ -582,4 +586,33 @@ fn connecting_to_an_address_that_cannot_be_reached_at_all_fails() {
     });
 
     assert_eq!(failed, ConnectRequest(5));
+}
+
+#[test]
+fn a_peer_that_does_not_read_stops_the_port_asking_for_data_after_a_bounded_amount() {
+    let mut served = Served::new();
+    let conn = served.joined();
+    // 状态机始终有数据可交：每次被索取时交出上限所容许的全部。
+    let mut taken = 0;
+    let mut supply = |lane: ConnId, budget: usize, out: &mut Segments| {
+        assert_eq!(lane, conn);
+        taken += budget;
+        out.push(pattern(budget));
+    };
+
+    // 对端不读取：操作系统不再接收之后，端口不再索取。
+    let mut idle_since = served.reactor.now();
+    while served.reactor.now() < idle_since + Duration::from_millis(300) {
+        if served.streams.pull(&mut supply) {
+            idle_since = served.reactor.now();
+        } else {
+            let soon = served.reactor.now() + Duration::from_millis(20);
+            served.reactor.wait(Some(soon));
+        }
+    }
+
+    assert!(
+        taken <= MOST_TAKEN_UNREAD,
+        "对端不读取时端口仍索取了 {taken} 字节"
+    );
 }

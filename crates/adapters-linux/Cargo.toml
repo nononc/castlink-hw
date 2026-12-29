@@ -9,7 +9,7 @@ box-ports.workspace = true
 box-types.workspace = true
 bytes.workspace = true
 mio.workspace = true
-socket2.workspace = true
+socket2 = { workspace = true, features = ["all"] }
 
 [dev-dependencies]
 box-budget.workspace = true

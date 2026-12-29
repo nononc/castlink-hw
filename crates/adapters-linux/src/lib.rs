@@ -28,7 +28,7 @@ mod wireless;
 
 pub use arp::Arp;
 pub use reactor::{Outlet, Reactor};
-pub use tcp::{Census, Tcp, MOST_LINGERING};
+pub use tcp::{Census, Tcp, MOST_LINGERING, MOST_UNSENT};
 pub use udp::Udp;
 pub use wireless::Wireless;
 

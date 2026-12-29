@@ -7,11 +7,19 @@ use box_types::stream::{ConnId, ConnectRequest, Notice, Request, Streams};
 use box_types::{Pool, Segments, Supply};
 use mio::net::{TcpListener, TcpStream};
 use mio::{Interest, Registry, Token};
+use socket2::SockRef;
 
 /// 一次读取至多取得的字节数，也是读缓冲块的大小。
 const CHUNK: usize = 64 * 1024;
 /// 一次向状态机索取的字节数上限。
 const BUDGET: usize = 64 * 1024;
+/// 每条连接上，已交给操作系统而操作系统尚未发出的字节数达到该值时，操作系统不再接收数据
+/// （`TCP_NOTSENT_LOWAT`）。
+///
+/// 取值为一次向状态机索取的字节数：码率为 20 Mbit/s 时相当于约 26 毫秒的数据。该限制只计尚未发出的字节，
+/// 已发出而未被确认的字节仍由拥塞窗口决定，链路可用的吞吐因此不受它限制：尚未发出的字节不足该值的一半时
+/// 套接字即可再次写入，大于该值的一帧分为多次交给操作系统。
+pub const MOST_UNSENT: u32 = 64 * 1024;
 /// 全部套接字登记时使用的标记：事件只用于唤醒等待，不据此区分套接字。
 const WAKE: Token = Token(0);
 /// 已要求关闭、对端尚未关闭的连接的保留数量上限。超出时最早的一条被立即关闭。
@@ -47,6 +55,9 @@ pub struct Census {
 ///   无法绑定时不 panic，只记下原因供查询（[`Tcp::refused`]）：选配功能不可用不应当使转接盒无法运行。
 /// - 每条连接上，交给操作系统的数据立即发出，不等待此前发出的数据被确认（`TCP_NODELAY`）：
 ///   状态机每次交出的是完整的报文，推迟发送只会增加画面、触控与应答的时延。
+/// - 每条连接上，操作系统至多保留 [`MOST_UNSENT`] 字节尚未发出的数据，此后不再接收，端口也不再向状态机索取：
+///   链路的吞吐低于状态机产生数据的速率时，积压留在状态机内，由状态机按自身的策略丢弃，
+///   而不是在操作系统的发送缓冲中越积越多、使送达的时延不断增长。
 /// - 状态机要求关闭一条连接时，此前已取得的数据先发完，然后结束发送方向；此后不再有该连接的报告。
 ///   套接字保留到对端关闭为止，其间到达的字节读出后丢弃：尚有未读的字节时关闭套接字，操作系统会复位连接，
 ///   对端可能因此无法收到已发出的数据。这样保留的连接至多 [`MOST_LINGERING`] 条。
@@ -199,9 +210,11 @@ impl Tcp {
     }
 }
 
-/// 使一条连接的套接字立即发出交给它的数据，并登记它：它有动静时唤醒等待。
+/// 使一条连接的套接字立即发出交给它的数据、至多保留 [`MOST_UNSENT`] 字节尚未发出的数据，并登记它：
+/// 它有动静时唤醒等待。
 fn enlist(registry: &Registry, mut stream: TcpStream) -> io::Result<TcpStream> {
     stream.set_nodelay(true)?;
+    SockRef::from(&stream).set_tcp_notsent_lowat(MOST_UNSENT)?;
     registry.register(&mut stream, WAKE, Interest::READABLE | Interest::WRITABLE)?;
     Ok(stream)
 }
@@ -345,11 +358,12 @@ mod tests {
     use box_ports::Port;
     use box_types::stream::{ConnectRequest, Request};
     use mio::Poll;
+    use socket2::SockRef;
 
-    use super::Tcp;
+    use super::{Tcp, MOST_UNSENT};
 
     #[test]
-    fn connections_accepted_and_connections_made_alike_send_without_delay() {
+    fn connections_accepted_and_made_alike_send_without_delay_and_bound_what_is_unsent() {
         let poll = Poll::new().expect("可以创建");
         let mut tcp = Tcp::new(poll.registry().try_clone().expect("可以复制"));
         // 对端是标准库的套接字：一个被端口连接，一个连接端口。
@@ -373,6 +387,8 @@ mod tests {
 
         for conn in tcp.conns.values() {
             assert!(conn.stream.nodelay().expect("可以读取该选项"));
+            let unsent = SockRef::from(&conn.stream).tcp_notsent_lowat();
+            assert_eq!(unsent.expect("可以读取该选项"), MOST_UNSENT);
         }
     }
 }
