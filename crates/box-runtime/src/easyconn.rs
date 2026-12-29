@@ -144,6 +144,9 @@ pub fn sought(package: &str, settings: sink::Settings) -> Sought {
     reaching(radios, package.to_string(), None, settings)
 }
 
+/// 经 USB 线缆传输时，USB 功能向车机呈现的接口。
+pub const CABLE: box_types::usb::Interface = link_usbmux::device::INTERFACE;
+
 /// 亿连扮演手机的状态机叠在 USB 上的复用通道的设备一侧之上。
 pub type Wired = Stack<Device, Sink>;
 

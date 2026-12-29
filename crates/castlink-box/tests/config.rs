@@ -8,7 +8,7 @@ use box_runtime::carplay::Preferences;
 use box_runtime::carplay::{epoch, Identity};
 use box_runtime::hotspot::Hotspot;
 use castlink_box::config::{
-    AndroidAuto, Bluetooth, CarLife, CarPlay, CarProtocol, Common, Phone, BUS, HOST, PACKAGE,
+    AndroidAuto, Bluetooth, CarLife, CarPlay, CarProtocol, Common, Phone, Usb, BUS, HOST, PACKAGE,
 };
 use castlink_box::{settings, Config};
 
@@ -72,6 +72,7 @@ fn the_items_that_must_be_given_are_enough_and_the_rest_have_defaults() {
                 car_protocol: CarProtocol::EasyConn,
                 car: Some(IpAddr::V4(Ipv4Addr::new(192, 168, 43, 1))),
                 neighbours: None,
+                usb: None,
                 package: PACKAGE.to_string(),
                 width_mm: 0,
                 right_hand_drive: false,
@@ -126,6 +127,7 @@ fn every_item_can_be_given_in_any_order_among_comments_and_blank_lines() {
                 car_protocol: CarProtocol::EasyConn,
                 car: Some("2001:db8::7".parse().expect("是地址")),
                 neighbours: Some(PathBuf::from("/proc/net/arp")),
+                usb: None,
                 package: "org.example.box".to_string(),
                 width_mm: 310,
                 right_hand_drive: true,
@@ -588,4 +590,66 @@ fn what_the_user_changed_on_the_page_takes_the_place_of_what_the_file_gives() {
         ..phone.clone()
     };
     assert_eq!(phone.chosen(&changed), repinned);
+}
+
+#[test]
+fn a_car_on_a_usb_cable_is_given_by_the_function_directory_and_the_controller() {
+    let cabled = |more: &str| {
+        let text = format!("{}{more}", without("car"));
+        Config::parse(&text).map(|config| config.common.usb)
+    };
+    let usb = Usb {
+        functions: "/dev/usb-ffs/car".into(),
+        attachment: "/sys/kernel/config/usb_gadget/g/UDC".into(),
+        controller: "musb-hdrc.0".into(),
+    };
+    let directory = "car-usb = /dev/usb-ffs/car\n";
+    let attachment = "car-usb-attachment = /sys/kernel/config/usb_gadget/g/UDC\n";
+    let controller = "car-usb-controller = musb-hdrc.0\n";
+    let all = format!("{directory}{attachment}{controller}");
+    let reason = |text: String| cabled(&text).expect_err("不应采用");
+
+    assert_eq!(cabled(""), Ok(None));
+    assert_eq!(cabled(&all), Ok(Some(usb)));
+    assert_eq!(
+        reason(format!("{directory}{controller}")),
+        "car-usb 给出时须给出 car-usb-attachment"
+    );
+    assert_eq!(
+        reason(format!("{directory}{attachment}")),
+        "car-usb 给出时须给出 car-usb-controller"
+    );
+    assert_eq!(
+        reason(attachment.to_string()),
+        "car-usb-attachment 只与 car-usb 一并给出"
+    );
+    assert_eq!(
+        reason(controller.to_string()),
+        "car-usb-controller 只与 car-usb 一并给出"
+    );
+    assert_eq!(
+        reason(format!("car-usb =\n{attachment}{controller}")),
+        "car-usb 应当是一个目录的路径"
+    );
+    assert_eq!(
+        reason(format!("{directory}car-usb-attachment =\n{controller}")),
+        "car-usb-attachment 不能为空"
+    );
+    assert_eq!(
+        reason(format!("{directory}{attachment}car-usb-controller =\n")),
+        "car-usb-controller 不能为空"
+    );
+    // 车机经线缆接入时不经网络寻找它，线缆上只有亿连。
+    assert_eq!(
+        reason(format!("{all}car = 192.168.43.1\n")),
+        "car-usb 给出时不得给出 car 与 neighbours"
+    );
+    assert_eq!(
+        reason(format!("{all}neighbours = /proc/net/arp\n")),
+        "car-usb 给出时不得给出 car 与 neighbours"
+    );
+    assert_eq!(
+        reason(format!("{all}car-protocol = carlife\n")),
+        "car-usb 只在 car-protocol 为 easyconn 时使用"
+    );
 }

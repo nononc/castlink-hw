@@ -26,6 +26,7 @@ fn config(data: &Path, encrypts: bool) -> Config {
         // 该地址上没有车机：邀请无人接受。
         car: Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
         neighbours: None,
+        usb: None,
         package: PACKAGE.to_string(),
         width_mm: 0,
         right_hand_drive: false,

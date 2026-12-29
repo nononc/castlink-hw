@@ -16,6 +16,9 @@
 //! | `car-protocol` | 车机一侧的协议：`easyconn` 或 `carlife` | `easyconn` |
 //! | `car` | 车机的地址 | 亿连：在所处的网络上查找车机；CarLife：在邻居中寻找车机 |
 //! | `neighbours` | 邻居表所在的文件，格式同 Linux 的 `/proc/net/arp`。亿连：查找车机时另行试探其中各台主机的邀请端口；CarLife：没有给出 `car` 时向其中各台主机发出数据报，车机由此找到转接盒 | 亿连：不试探；CarLife：须给出 `car` |
+//! | `car-usb` | 车机经 USB 线缆接入时，FunctionFS 挂载的目录：转接盒在其中提供复用通道的接口，车机经它连接转接盒上的端口 | 车机经网络接入 |
+//! | `car-usb-attachment` | USB 设备的配置中记录控制器名称的文件：向它写入控制器的名称即连接总线，写入空行即断开 | `car-usb` 给出时必须给出 |
+//! | `car-usb-controller` | USB 设备控制器的名称 | `car-usb` 给出时必须给出 |
 //! | `package` | 亿连邀请车机时报告的应用包名 | [`PACKAGE`] |
 //! | `screen-width-mm` | 屏幕的物理宽度，单位为毫米：手机据以决定界面上各项的大小 | 按默认的宽度报告 |
 //! | `right-hand-drive` | 方向盘是否位于右侧：`yes` 或 `no` | `no` |
@@ -32,7 +35,8 @@
 //! | `hotspot-channel` | 该热点所在的信道 | `bluetooth` 为 `yes` 时必须给出 |
 //!
 //! `bus` 与热点的三项只在 `bluetooth` 为 `yes` 时使用，否则不得给出。`package` 只在车机一侧的协议是亿连时使用，
-//! 否则不得给出；协议是 CarLife 时须给出 `car` 与 `neighbours` 之一。
+//! 否则不得给出；协议是 CarLife 时须给出 `car` 与 `neighbours` 之一。`car-usb` 只在车机一侧的协议是亿连时使用，
+//! 给出时不得给出 `car` 与 `neighbours`；`car-usb-attachment` 与 `car-usb-controller` 只与 `car-usb` 一并给出。
 //!
 //! `device-id`、`pin`、`announce`、`identity` 与 `bluetooth` 只在手机一侧的协议是 CarPlay 时使用，
 //! 以 `androidauto-` 开头的三项只在协议是 Android Auto 时使用，`carlife-encryption` 只在协议是 CarLife 时使用，
@@ -120,6 +124,17 @@ pub struct Config {
     pub common: Common,
 }
 
+/// 车机经 USB 线缆接入时所用的各项。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Usb {
+    /// FunctionFS 挂载的目录。
+    pub functions: PathBuf,
+    /// USB 设备的配置中记录控制器名称的文件。
+    pub attachment: PathBuf,
+    /// USB 设备控制器的名称。
+    pub controller: String,
+}
+
 /// 与手机一侧的协议无关的各项设定。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Common {
@@ -134,6 +149,8 @@ pub struct Common {
     /// 邻居表所在的文件。亿连：给出时，查找车机期间另行试探其中各台主机的邀请端口；
     /// CarLife：没有给出车机的地址时向其中各台主机发出数据报。
     pub neighbours: Option<PathBuf>,
+    /// 车机经 USB 线缆接入时所用的各项。没有给出时车机经网络接入。
+    pub usb: Option<Usb>,
     /// 亿连邀请车机时报告的应用包名。
     pub package: String,
     /// 屏幕的物理宽度，单位为毫米；为零时按默认的宽度报告。手机据以决定界面上各项的大小。
@@ -173,7 +190,7 @@ impl CarPlay {
 }
 
 /// 各项的名称，按说明中的次序。
-const NAMES: [&str; 26] = [
+const NAMES: [&str; 29] = [
     "name",
     "phone-protocol",
     "device-id",
@@ -186,6 +203,9 @@ const NAMES: [&str; 26] = [
     "car-protocol",
     "car",
     "neighbours",
+    "car-usb",
+    "car-usb-attachment",
+    "car-usb-controller",
     "package",
     "screen-width-mm",
     "right-hand-drive",
@@ -358,6 +378,36 @@ impl Config {
             }
             table => table.map(PathBuf::from),
         };
+        let with_usb = ["car-usb-attachment", "car-usb-controller"];
+        let usb = match given.take("car-usb") {
+            Some(functions) => {
+                let mut needed = |name: &str| match given.take(name) {
+                    Some(value) if !value.is_empty() => Ok(value),
+                    Some(_) => Err(format!("{name} 不能为空")),
+                    None => Err(format!("car-usb 给出时须给出 {name}")),
+                };
+                if functions.is_empty() {
+                    return Err("car-usb 应当是一个目录的路径".to_string());
+                }
+                Some(Usb {
+                    functions: functions.into(),
+                    attachment: needed(with_usb[0])?.into(),
+                    controller: needed(with_usb[1])?,
+                })
+            }
+            None => match with_usb.into_iter().find(|name| given.take(name).is_some()) {
+                Some(name) => return Err(format!("{name} 只与 car-usb 一并给出")),
+                None => None,
+            },
+        };
+        if usb.is_some() {
+            if car_protocol != CarProtocol::EasyConn {
+                return Err("car-usb 只在 car-protocol 为 easyconn 时使用".to_string());
+            }
+            if car.is_some() || neighbours.is_some() {
+                return Err("car-usb 给出时不得给出 car 与 neighbours".to_string());
+            }
+        }
         let package = given.take("package");
         if car_protocol == CarProtocol::CarLife {
             if package.is_some() {
@@ -432,6 +482,7 @@ impl Config {
             car_protocol,
             car,
             neighbours,
+            usb,
             package: package.unwrap_or(PACKAGE.to_string()),
             width_mm,
             right_hand_drive,

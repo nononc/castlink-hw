@@ -45,6 +45,7 @@ use std::net::Ipv4Addr;
 use std::path::Path;
 use std::time::{Duration, SystemTime};
 
+use adapters_linux::gadget::Gadget;
 use adapters_linux::storage::Folder;
 use adapters_linux::{entropy, Arp, Reactor, Tcp, Udp};
 use ble_bluez::bonding::Agent;
@@ -63,7 +64,7 @@ use box_runtime::carplay::{
 use box_runtime::console::{consoled, Change, Consoled, Managed, Shown};
 use box_runtime::discovery::{discoverable, Command, Discoverable, Event, Host, Service};
 use box_runtime::driver::Driver;
-use box_runtime::easyconn::{self, Invited, Sought};
+use box_runtime::easyconn::{self, Invited, Sought, Wired};
 use box_runtime::journal::{lines, watch_with, Seen, Watched};
 use box_runtime::supervisor::{supervise, Policy, Supervised};
 use box_types::bonding::Bonding;
@@ -86,6 +87,8 @@ pub const CALLING: &str = "车机一侧的协议是 CarLife：向车机发出数
 pub const CALLING_AROUND: &str = "车机一侧的协议是 CarLife：向各台邻居发出数据报，邻居表 ";
 /// 车机一侧的协议是 CarLife，而配置既没有给出车机的地址、也没有给出邻居表时的原因：数据报无处可发。
 pub const UNREACHABLE_CAR: &str = "车机一侧的协议是 CarLife 时须给出车机的地址或邻居表";
+/// 车机经 USB 线缆接入时说明的一行的开头，其后是 FunctionFS 挂载的目录。
+pub const CABLED: &str = "车机经 USB 线缆接入：复用通道的接口由该目录提供 ";
 /// 配置给出了配件身份时说明的一行的开头，其后是配件身份所在的目录。
 pub const IDENTIFIED: &str = "配件身份：取自 ";
 /// 配置说明设备具备蓝牙时说明的一行的开头，其后是热点的名称与转接盒在其上的地址。
@@ -346,6 +349,8 @@ impl Assembly<'_> {
         Ports<P, (Tcp, Tcp), G>: Port<<Boxed<S, Invited, B> as Machine>::Down>,
         Boxed<S, Sought, B>: Watched<Up = Both<Managed, Control<Command, Event>>>,
         Ports<P, Seeking, G>: Port<<Boxed<S, Sought, B> as Machine>::Down>,
+        Boxed<S, Wired, B>: Watched<Up = Both<Managed, Control<Command, Event>>>,
+        Ports<P, Gadget, G>: Port<<Boxed<S, Wired, B> as Machine>::Down>,
         Boxed<S, carlife::Wireless, B>: Watched<Up = Both<Managed, Control<Command, Event>>>,
         Ports<P, Calling, G>: Port<<Boxed<S, carlife::Wireless, B> as Machine>::Down>,
     {
@@ -416,6 +421,33 @@ impl Assembly<'_> {
             return Ok(told);
         }
         let toward_car = easyconn::Settings::default();
+        if let Some(usb) = &config.usb {
+            self.say(&[format!("{CABLED}{}", usb.functions.display())]);
+            let outlet = self.reactor.outlet()?;
+            let (attachment, controller) = (usb.attachment.clone(), usb.controller.clone());
+            let cable = Gadget::open(
+                &usb.functions,
+                attachment,
+                controller,
+                &easyconn::CABLE,
+                &outlet,
+            )?;
+            let converting = sharing(source, easyconn::wired(toward_car), watched);
+            let supervised = supervise(converting, Policy::default());
+            let machine = discoverable(consoled(supervised, shown, config.page, bonding), seed);
+            let ports = (((equipment.toward_phone, (cable, viewers)), console), found);
+            let (reactor, preface) = (self.reactor, &self.preface);
+            let told = attend(
+                machine,
+                ports,
+                reactor,
+                publish,
+                self.limit,
+                preface,
+                self.report,
+            );
+            return Ok(told);
+        }
         let (sink, invites) = (self.reactor.streams()?, self.reactor.streams()?);
         let told = match config.car {
             Some(car) => {

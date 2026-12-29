@@ -16,6 +16,17 @@ impl Boundary for Function {
     type Lane = ToHost;
 }
 
+/// 功能向主机呈现的接口：主机据此识别在两个管道上往来的链路。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Interface {
+    /// 接口的类、子类与协议的编号。
+    pub class: u8,
+    pub subclass: u8,
+    pub protocol: u8,
+    /// 接口的名称，不含编码为零的字符。
+    pub name: &'static str,
+}
+
 /// 上层向下层提出的要求。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Request {

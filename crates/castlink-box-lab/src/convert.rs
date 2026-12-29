@@ -42,6 +42,7 @@ pub fn convert(options: Convert, report: impl FnMut(Seen)) -> io::Result<()> {
         car_protocol: options.protocol,
         car: Some(options.car),
         neighbours: None,
+        usb: None,
         package: options.package,
         width_mm: WIDTH_MM,
         right_hand_drive: false,

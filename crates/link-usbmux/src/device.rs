@@ -15,13 +15,20 @@ use core::net::{Ipv4Addr, SocketAddr};
 use core::time::Duration;
 
 use box_types::stream::{ConnId, Notice, Request, Streams};
-use box_types::usb::{self, Function, ToHost};
+use box_types::usb::{self, Function, Interface, ToHost};
 use box_types::{Input, InputOf, Instant, Machine, Output, OutputOf, Segments, Supply};
 use bytes::{Bytes, BytesMut};
 
 use crate::packet::{Protocol, Tcp, Version, VersionBody, ACK, MAX_PACKET, RST, SYN};
 use crate::wire::{Flow, Framer};
 
+/// 主机据以识别复用通道的接口。
+pub const INTERFACE: Interface = Interface {
+    class: 0xff,
+    subclass: 0xfe,
+    protocol: 2,
+    name: "Apple USB Multiplexor",
+};
 /// 向主机报告的接收窗口。收到的数据立即交给上层，不在此处积压。
 pub const RECEIVE_WINDOW: u32 = 1 << 20;
 /// 同时存在的连接数的上限。

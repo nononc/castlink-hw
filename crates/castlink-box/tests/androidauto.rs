@@ -26,6 +26,7 @@ fn config(data: &Path, identity: &Path) -> Config {
         // 该地址上没有车机：数据报无人接收。
         car: Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
         neighbours: None,
+        usb: None,
         package: PACKAGE.to_string(),
         width_mm: 0,
         right_hand_drive: false,

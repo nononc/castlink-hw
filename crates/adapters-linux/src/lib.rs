@@ -11,12 +11,15 @@
 //! 不由本 crate 提供的端口（例如经 D-Bus 与守护进程往来的蓝牙端口）经 [`Outlet`] 取得反应器的时钟，
 //! 并使反应器的等待被它们自行打开的套接字唤醒。
 //!
+//! [`gadget::Gadget`] 以 FunctionFS 提供 USB 功能的边界：设备经 USB 线缆接入主机时，主机看到的一个接口。
+//!
 //! [`storage`] 以一个目录中的文件提供存放处所需的文件系统原语。[`entropy`] 给出操作系统的随机字节。
 
 use std::fs::File;
 use std::io::{self, Read};
 
 mod arp;
+pub mod gadget;
 mod reactor;
 pub mod storage;
 mod tcp;

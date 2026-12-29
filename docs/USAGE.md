@@ -18,7 +18,13 @@
 | Android Auto 的证书（手机一侧是 Android Auto 时） | 一个目录，其中是握手时出示的证书与私钥；运行 `castlink-box` 的用户可以读取 |
 
 设备具备蓝牙时（配置中 `bluetooth = yes`），手机经蓝牙被邀请：它由此得知热点的名称与密码，连接热点之后接入。
-没有蓝牙时转接盒无法邀请手机。现有的可执行文件不含 USB 的适配，车机经无线网络接入。
+没有蓝牙时转接盒无法邀请手机。
+
+车机经无线网络接入，或经 USB 线缆接入（配置中给出 `car-usb`）。经线缆接入时，设备须有工作在设备一侧的
+USB 端口，内核须提供 FunctionFS；USB 设备的各项（厂商与产品的编号、序列号、所含的功能）由操作系统经 configfs 配置，
+其中须含一个 FunctionFS 的功能，它挂载的目录与 `car-usb-attachment` 所指的文件须可由运行 `castlink-box` 的用户读写。
+转接盒启动时把设备连接到总线，退出时断开。车机把转接盒当作一部以线缆接入的 iPhone：
+设备的厂商与产品的编号须是车机接受的编号。
 
 手机一侧的协议是 Android Auto 时（配置中 `phone-protocol = androidauto`），手机经网络连接转接盒，
 或由转接盒连接手机；经蓝牙引导手机接入、经 USB 线缆接入尚未提供。各项限制见第 6 节。
@@ -49,6 +55,9 @@ castlink-box <配置文件>
 | `car-protocol` | 车机一侧的协议：`easyconn`（亿连）或 `carlife` | `easyconn` |
 | `car` | 车机的地址 | 亿连：在所处的网络上查找车机；CarLife：在邻居中寻找车机 |
 | `neighbours` | 邻居表所在的文件，格式同 Linux 的 `/proc/net/arp`。亿连：查找车机期间另行试探其中各台主机的邀请端口；CarLife：没有给出 `car` 时向其中各台主机发出数据报，车机由此找到转接盒 | 亿连：不试探；CarLife：须给出 `car` |
+| `car-usb` | 车机经 USB 线缆接入时，FunctionFS 挂载的目录：转接盒在其中提供复用通道的接口，车机经它连接转接盒上的端口 | 车机经网络接入 |
+| `car-usb-attachment` | USB 设备的配置中记录控制器名称的文件（configfs 中该设备的 `UDC`）：向它写入控制器的名称即连接总线，写入空行即断开 | `car-usb` 给出时必须给出 |
+| `car-usb-controller` | USB 设备控制器的名称（`/sys/class/udc` 之下的名称） | `car-usb` 给出时必须给出 |
 | `package` | 亿连邀请车机时报告的应用包名 | `org.castlink.box` |
 | `screen-width-mm` | 屏幕的物理宽度，单位为毫米：手机据以决定界面上各项的大小 | 按默认的宽度报告 |
 | `right-hand-drive` | 方向盘是否位于右侧：`yes` 或 `no` | `no` |
@@ -68,7 +77,8 @@ castlink-box <配置文件>
 
 `bluetooth` 为 `yes` 时须同时给出 `identity`、`announce` 与热点的三项；`bus` 与热点的三项只在此时使用，否则不得给出。
 `package` 只在 `car-protocol` 为 `easyconn` 时使用，否则不得给出；`car-protocol` 为 `carlife` 时须给出 `car` 与
-`neighbours` 之一。
+`neighbours` 之一。`car-usb` 只在 `car-protocol` 为 `easyconn` 时使用，给出时不得给出 `car` 与 `neighbours`；
+`car-usb-attachment` 与 `car-usb-controller` 只与 `car-usb` 一并给出。
 `device-id`、`pin`、`announce`、`identity` 与 `bluetooth` 只在 `phone-protocol` 为 `carplay` 时使用，
 以 `androidauto-` 开头的三项只在 `phone-protocol` 为 `androidauto` 时使用，`carlife-encryption` 只在
 `phone-protocol` 为 `carlife` 时使用，否则均不得给出。`phone-protocol` 为 `carlife` 时，`screen-width-mm` 与
@@ -239,6 +249,9 @@ page = 80
 - **验证的范围。** 可执行文件尚未在真实的设备上与真实的手机、车机一同验证。已核对的是：状态机在仿真中面对
   虚拟手机与虚拟车机时的表现；可执行文件在本机回环地址上经真实套接字的表现；朝手机的一侧连同蓝牙上的配件通道，
   在一台运行 BlueZ 的开发机上与一部真实的手机的往来（[ARCHITECTURE.md](ARCHITECTURE.md)）。
+- **经 USB 线缆接入车机尚未与真实的车机核对。** 已核对的是：转接盒装在一块以 FunctionFS 提供 USB 功能的开发板上，
+  由一台运行 usbmuxd 的电脑经线缆连接它的端口，虚拟车机由此收到画面与声音。转接盒不提供 iPhone 的配对服务
+  （复用通道上的 62078 端口）：先经该服务核对设备的主机不会连接转接盒的其他端口。
 - **Android Auto 尚未与真实的手机核对。** 手机一侧的协议是 Android Auto 时，各条消息的往来按公开的实现写成。
   已核对的是：状态机在仿真中面对虚拟手机与虚拟车机时的表现；可执行文件在本机回环地址上经真实套接字、
   面对虚拟手机时的表现。握手时须出示的证书不随本软件提供，手机接受何种证书由手机决定。
