@@ -616,3 +616,85 @@ fn a_peer_that_does_not_read_stops_the_port_asking_for_data_after_a_bounded_amou
         "对端不读取时端口仍索取了 {taken} 字节"
     );
 }
+
+impl Served {
+    /// 等待一段时间，使对端此前的连接、数据与关闭均已到达本机；其间不询问端口。
+    fn lets_arrive(&mut self) {
+        let soon = self.reactor.now() + Duration::from_millis(100);
+        while self.reactor.now() < soon {
+            self.reactor.wait(Some(soon));
+        }
+    }
+
+    /// 端口在一段时间之内没有任何报告。
+    fn reports_nothing(&mut self) {
+        let until = self.reactor.now() + Duration::from_millis(100);
+        while self.reactor.now() < until {
+            assert_eq!(self.streams.poll(), None);
+            self.reactor.wait(Some(until));
+        }
+    }
+}
+
+#[test]
+fn reports_already_gathered_for_a_connection_are_dropped_when_it_is_closed() {
+    // 连接建立的报告交付时，该连接上已到达的数据、对端的关闭已在端口内等待交付。
+    for leaves in [false, true] {
+        let mut served = Served::new();
+        let mut peer = TcpStream::connect(local(served.port)).expect("可以连接");
+        std::io::Write::write_all(&mut peer, b"too early").expect("可以写入");
+        let other = TcpStream::connect(local(served.port)).expect("可以连接");
+        if leaves {
+            drop(other);
+        }
+        served.lets_arrive();
+        let mut accepted = Vec::new();
+        for _ in 0..2 {
+            match served.streams.poll() {
+                Some(Notice::Accepted { conn, .. }) => accepted.push(conn),
+                other => panic!("两条连接的建立应当先报告：{other:?}"),
+            }
+        }
+
+        for conn in accepted {
+            served.streams.request(Request::Close { conn });
+        }
+
+        served.reports_nothing();
+        drop(peer);
+    }
+}
+
+#[test]
+fn connections_accepted_but_not_yet_reported_are_dropped_when_their_port_is_no_longer_listened_on()
+{
+    let mut served = Served::new();
+    let _first = TcpStream::connect(local(served.port)).expect("可以连接");
+    let mut second = TcpStream::connect(local(served.port)).expect("可以连接");
+    std::io::Write::write_all(&mut second, b"never reported").expect("可以写入");
+    served.lets_arrive();
+    let Some(Notice::Accepted { conn, .. }) = served.streams.poll() else {
+        panic!("第一条连接的建立应当先报告");
+    };
+
+    served
+        .streams
+        .request(Request::Unlisten { port: served.port });
+
+    // 已报告的连接不受影响；尚未报告的一条不再报告，端口也不保留它，对端得知连接已结束。
+    served.reports_nothing();
+    assert_eq!(
+        served.streams.census(),
+        Census {
+            open: 1,
+            ..Census::default()
+        }
+    );
+    second
+        .set_read_timeout(Some(PATIENCE))
+        .expect("可以设定时限");
+    let mut rest = Vec::new();
+    let ended = std::io::Read::read_to_end(&mut second, &mut rest);
+    assert!(matches!(ended, Ok(0) | Err(_)), "{ended:?}");
+    served.streams.request(Request::Close { conn });
+}

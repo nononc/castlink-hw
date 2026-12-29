@@ -62,6 +62,8 @@ pub struct Census {
 ///   套接字保留到对端关闭为止，其间到达的字节读出后丢弃：尚有未读的字节时关闭套接字，操作系统会复位连接，
 ///   对端可能因此无法收到已发出的数据。这样保留的连接至多 [`MOST_LINGERING`] 条。
 /// - 对端关闭连接或连接出错时，报告连接已关闭。
+/// - 报告在询问时成批生成、逐项交付。状态机要求关闭一条连接时，该连接已生成而尚未交付的报告一并丢弃；
+///   不再监听一个端口时，该端口上已接受而尚未报告的连接随即关闭，不再报告。
 pub struct Tcp {
     registry: Registry,
     listeners: BTreeMap<u16, TcpListener>,
@@ -198,6 +200,17 @@ impl Tcp {
         }
     }
 
+    /// 丢弃已生成而尚未交付的报告中属于连接 `conn` 的各项。
+    fn forget(&mut self, conn: ConnId) {
+        self.notices.retain(|notice| match notice {
+            Notice::Accepted { conn: on, .. }
+            | Notice::Connected { conn: on, .. }
+            | Notice::Data { conn: on, .. }
+            | Notice::Closed { conn: on } => *on != conn,
+            Notice::ConnectFailed { .. } => true,
+        });
+    }
+
     /// 此刻持有的套接字数量。
     pub fn census(&self) -> Census {
         let lingering = self.conns.values().filter(|conn| conn.closing).count();
@@ -293,6 +306,16 @@ impl Port<Streams> for Tcp {
             }
             Request::Unlisten { port } => {
                 self.listeners.remove(&port);
+                // 该端口上已接受而尚未报告的连接：状态机无从得知这些连接，因而无从要求关闭，由端口关闭。
+                let unreported = |notice: &Notice| match notice {
+                    Notice::Accepted { port: at, conn, .. } if *at == port => Some(*conn),
+                    _ => None,
+                };
+                let unreported: Vec<ConnId> = self.notices.iter().filter_map(unreported).collect();
+                for conn in unreported {
+                    self.conns.remove(&conn);
+                    self.forget(conn);
+                }
             }
             Request::Connect { request, to } => {
                 let connecting =
@@ -303,6 +326,7 @@ impl Port<Streams> for Tcp {
                 }
             }
             Request::Close { conn } => {
+                self.forget(conn);
                 let Some(state) = self.conns.get_mut(&conn) else {
                     return;
                 };
