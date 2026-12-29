@@ -1,5 +1,5 @@
 //! 以真实的套接字在本机回环地址上核对两种端口占用的内存：到达的数据很短、而状态机暂不释放时，
-//! 各段数据并不各占一个块。
+//! 各段数据并不各占一个块；发送不分配内存。
 
 use std::io::Write;
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream, UdpSocket};
@@ -8,8 +8,9 @@ use std::time::Duration;
 use adapters_linux::Reactor;
 use box_budget::{measure, MeteredAllocator};
 use box_ports::{Port, Reactor as _};
-use box_types::{datagram, stream};
-use bytes::BytesMut;
+use box_types::stream::ConnId;
+use box_types::{datagram, stream, Segments};
+use bytes::{Bytes, BytesMut};
 
 #[global_allocator]
 static ALLOCATOR: MeteredAllocator = MeteredAllocator;
@@ -113,4 +114,31 @@ fn a_byte_kept_from_each_of_many_datagrams_does_not_hold_a_block_apiece() {
         "保留 {MANY} 个数据报占用了 {} 字节",
         usage.retained_bytes
     );
+}
+
+#[test]
+fn sending_on_a_connection_that_has_sent_before_allocates_nothing() {
+    let mut reactor = Reactor::new().expect("可以创建反应器");
+    let mut server = reactor.streams().expect("可以创建端口");
+    let port = free_port();
+    server.request(stream::Request::Listen { port });
+    let _client = TcpStream::connect(local(port)).expect("可以连接");
+    let accepted = gather(&mut reactor, 1, || server.poll());
+    assert!(
+        matches!(accepted.as_slice(), [stream::Notice::Accepted { .. }]),
+        "{accepted:?}"
+    );
+    // 状态机每次交出两段：协议头与载荷。
+    let (head, body) = (Bytes::from_static(b"head"), Bytes::from_static(&[7; 1024]));
+    let mut supply = |_: ConnId, _: usize, out: &mut Segments| {
+        out.push(head.clone());
+        out.push(body.clone());
+    };
+    // 第一次发送时，存放各段的容器取得它的容量。
+    assert!(server.pull(&mut supply));
+
+    let (pulled, usage) = measure(|| server.pull(&mut supply));
+
+    assert!(pulled);
+    assert_eq!(usage.allocations, 0);
 }

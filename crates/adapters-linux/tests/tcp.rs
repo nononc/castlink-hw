@@ -698,3 +698,25 @@ fn connections_accepted_but_not_yet_reported_are_dropped_when_their_port_is_no_l
     assert!(matches!(ended, Ok(0) | Err(_)), "{ended:?}");
     served.streams.request(Request::Close { conn });
 }
+
+#[test]
+fn many_small_segments_handed_over_at_once_arrive_whole_and_in_order() {
+    let mut pair = Pair::new();
+    let (at_server, at_client) = pair.connected();
+    // 一次交出的段数多于一次交给操作系统的段数。
+    let sent = pattern(100 * 7);
+    let mut parts = Some(sent.clone());
+    let mut supply = |lane: ConnId, _: usize, out: &mut Segments| {
+        assert_eq!(lane, at_client);
+        let mut rest = parts.take().unwrap_or_default();
+        while !rest.is_empty() {
+            out.push(rest.split_to(7));
+        }
+    };
+    assert!(pair.client.pull(&mut supply));
+
+    let (received, closed) = pair.server_reads(at_server, sent.len());
+
+    assert!(!closed);
+    assert_eq!(received, sent);
+}

@@ -20,6 +20,8 @@ const BUDGET: usize = 64 * 1024;
 /// 已发出而未被确认的字节仍由拥塞窗口决定，链路可用的吞吐因此不受它限制：尚未发出的字节不足该值的一半时
 /// 套接字即可再次写入，大于该值的一帧分为多次交给操作系统。
 pub const MOST_UNSENT: u32 = 64 * 1024;
+/// 一次交给操作系统的段数上限，其余各段留待下一次。状态机交出的一条消息通常是协议头与载荷两三段。
+const MOST_SLICES: usize = 16;
 /// 全部套接字登记时使用的标记：事件只用于唤醒等待，不据此区分套接字。
 const WAKE: Token = Token(0);
 /// 已要求关闭、对端尚未关闭的连接的保留数量上限。超出时最早的一条被立即关闭。
@@ -266,15 +268,16 @@ impl Conn {
     }
 
     /// 把 `unsent` 交给操作系统，直到发完或操作系统暂不接收。连接出错时返回 `false`。
+    /// 每次交出至多 [`MOST_SLICES`] 段，各段的位置列在栈上，不为此分配内存。
     fn flush(&mut self) -> bool {
         while !self.unsent.is_empty() {
-            let slices: Vec<IoSlice<'_>> = self
-                .unsent
-                .parts()
-                .iter()
-                .map(|part| IoSlice::new(part))
-                .collect();
-            match self.stream.write_vectored(&slices) {
+            let mut slices = [IoSlice::new(&[]); MOST_SLICES];
+            let parts = self.unsent.parts();
+            for (slice, part) in slices.iter_mut().zip(parts) {
+                *slice = IoSlice::new(part);
+            }
+            let filled = slices.get(..parts.len()).unwrap_or(&slices);
+            match self.stream.write_vectored(filled) {
                 Ok(0) => return false,
                 Ok(written) => self.unsent.advance(written),
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
