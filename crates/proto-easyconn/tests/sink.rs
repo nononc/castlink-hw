@@ -38,12 +38,22 @@ type Out = OutputOf<Sink>;
 const SILENCE_LIMIT: Duration = QUIET_WIRELESS;
 const AWAY_SILENCE_LIMIT: Duration = Duration::from_secs(12);
 
+/// 车机的地址。
+const CAR: Ipv4Addr = Ipv4Addr::new(192, 168, 43, 20);
+/// 同一网络中的另一台设备。
+const BYSTANDER: Ipv4Addr = Ipv4Addr::new(192, 168, 43, 21);
+
 /// 车机在某个端口上建立了连接。
 fn accepted(port: u16, conn: ConnId) -> Notice {
+    accepted_from(CAR, port, conn)
+}
+
+/// 地址为 `address` 的设备在某个端口上建立了连接。
+fn accepted_from(address: Ipv4Addr, port: u16, conn: ConnId) -> Notice {
     Notice::Accepted {
         port,
         conn,
-        from: SocketAddr::new(Ipv4Addr::LOCALHOST.into(), 0),
+        from: SocketAddr::new(address.into(), 40_000),
     }
 }
 
@@ -115,6 +125,14 @@ impl Driven {
         // 建立连接本身不产生其他动作（第三条业务连接除外，该情形另有用例）。
         assert!(outputs.is_empty(), "建立连接不应立即产生动作：{outputs:?}");
         conn
+    }
+
+    /// 另一台设备在某个端口上建立连接，返回连接编号与随之产生的动作。
+    fn intrude(&mut self, port: u16) -> (ConnId, Vec<Out>) {
+        self.next += 1;
+        let conn = ConnId(self.next);
+        let outputs = self.feed(Input::Below(accepted_from(BYSTANDER, port, conn)));
+        (conn, outputs)
     }
 
     /// 车机在一条连接上发送一个包。
@@ -712,6 +730,89 @@ fn a_car_that_starts_over_ends_the_old_projection_and_begins_a_new_one() {
 }
 
 #[test]
+fn a_connection_from_another_address_neither_joins_the_projection_nor_replaces_any_of_its_connections(
+) {
+    let mut driven = Driven::new();
+    let (c2p, p2c, control) = driven.linked(1280, 720);
+    let video = driven.connect(VIDEO);
+    let close = |conn| vec![Output::Below(Request::Close { conn })];
+
+    for port in [CONTROL, VIDEO] {
+        let (stranger, outputs) = driven.intrude(port);
+        assert_eq!(outputs, close(stranger), "端口 {port}");
+        assert_eq!(driven.send_bytes(stranger, b"not the car"), []);
+    }
+    for link in [0x0001_0000, 0x0002_0000] {
+        let (stranger, outputs) = driven.intrude(BUSINESS);
+        assert_eq!(outputs, []);
+        let outputs = driven.send(stranger, Kind::Business, &Packet::command(link));
+        assert_eq!(outputs, close(stranger), "建链 {link:#x}");
+    }
+
+    // 本次投屏的四条连接仍然各司其职。
+    driven.send(c2p, Kind::Business, &Packet::command(0x7000_0000));
+    assert_eq!(driven.one_reply(c2p, Kind::Business).command, 0x7000_0001);
+    driven.send(control, Kind::Control, &Packet::command(0x0040));
+    assert_eq!(driven.one_reply(control, Kind::Control).command, 0x0041);
+    let outputs = driven.command(SinkRequest::Stop(EndReason::Requested));
+    assert_eq!(closed(&outputs), [c2p, p2c, control, video]);
+}
+
+#[test]
+fn a_connection_from_another_address_does_not_pass_for_the_car_being_heard() {
+    let mut driven = Driven::new();
+    driven.linked(1280, 720);
+    driven.connect(VIDEO);
+
+    driven.now = driven.now + (SILENCE_LIMIT - MS);
+    for port in [CONTROL, VIDEO] {
+        driven.intrude(port);
+    }
+    driven.now = driven.now + MS;
+    let outputs = driven.feed(Input::Tick);
+
+    assert_eq!(ended(&outputs), [EndReason::Timeout]);
+}
+
+#[test]
+fn connections_made_from_another_address_before_the_request_channel_are_closed_when_it_arrives() {
+    let mut driven = Driven::new();
+    let (control, outputs) = driven.intrude(CONTROL);
+    assert_eq!(outputs, []);
+    let (video, outputs) = driven.intrude(VIDEO);
+    assert_eq!(outputs, []);
+
+    let c2p = driven.connect(BUSINESS);
+    let outputs = driven.send(c2p, Kind::Business, &Packet::command(0x0001_0000));
+
+    assert_eq!(closed(&outputs), [control, video]);
+    assert_eq!(ended(&outputs), [EndReason::PeerClosed]);
+    assert_eq!(driven.one_reply(c2p, Kind::Business).command, 0x0001_0001);
+    // 车机随后建立的连接正常归入本次投屏。
+    let control = driven.connect(CONTROL);
+    let outputs = driven.send(
+        control,
+        Kind::Control,
+        &Packet::new(0x0010, capture_body(1280, 720)),
+    );
+    assert!(offer(&outputs).is_some());
+}
+
+#[test]
+fn connections_the_car_itself_made_before_the_request_channel_stay() {
+    let mut driven = Driven::new();
+    let control = driven.connect(CONTROL);
+    let video = driven.connect(VIDEO);
+
+    let c2p = driven.connect(BUSINESS);
+    let outputs = driven.send(c2p, Kind::Business, &Packet::command(0x0001_0000));
+
+    assert_eq!(outputs, []);
+    let outputs = driven.command(SinkRequest::Stop(EndReason::Requested));
+    assert_eq!(closed(&outputs), [c2p, control, video]);
+}
+
+#[test]
 fn a_second_downlink_replaces_the_first() {
     let mut driven = Driven::new();
     let (_c2p, p2c, _control) = driven.linked(1280, 720);
@@ -935,7 +1036,8 @@ fn no_sequence_of_car_bytes_brings_the_machine_down() {
                     let port = ports[rng.below(ports.len() as u64) as usize];
                     driven.next += 1;
                     let conn = ConnId(driven.next);
-                    driven.feed(Input::Below(accepted(port, conn)));
+                    let address = [CAR, BYSTANDER][rng.below(2) as usize];
+                    driven.feed(Input::Below(accepted_from(address, port, conn)));
                     conns.push(conn);
                 }
                 1 if !conns.is_empty() => {

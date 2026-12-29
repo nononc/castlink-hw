@@ -62,6 +62,7 @@ impl Desk {
     }
 
     /// 把一条新建立的连接归入相应的位置，给出因此需要关闭的连接：被它取代的连接，或它本身。
+    /// 事件端口与画面端口上的连接不是来自当前呼叫的手机的地址时，关闭的是它本身。
     pub(super) fn admit(
         &mut self,
         port: u16,
@@ -84,6 +85,8 @@ impl Desk {
             return oldest;
         }
         match (port, &mut self.call) {
+            // 事件连接与画面连接上没有验证：只有来自当前呼叫的控制连接对端地址的连接归入该呼叫。
+            (_, Some(call)) if call.address().ip() != from.ip() => Some(conn),
             (EVENTS, Some(call)) => call.attach_events(conn, greeting),
             (SCREEN, Some(call)) => call.attach_viewing(conn, now),
             _ => Some(conn),

@@ -2016,6 +2016,35 @@ fn a_second_connection_on_a_port_takes_the_place_of_the_first() {
 }
 
 #[test]
+fn a_connection_from_another_address_cannot_take_the_place_of_the_call_s() {
+    let (mut driven, phone, mut events, mut screen) = projection();
+    let now = driven.now;
+    events.plain(&mut driven, usize::MAX);
+
+    for port in [EVENTS, SCREEN] {
+        let stranger = driven.connect_from(BYSTANDER, port);
+        assert_eq!(driven.asked(), [close(stranger)], "端口 {port}");
+        driven.send(stranger, b"not from the phone");
+        assert_eq!(driven.asked(), []);
+    }
+    assert_eq!(driven.reported(), []);
+
+    // 当前呼叫的两条连接不受影响。
+    screen.frame(&mut driven, &[SPS, PPS, IDR]);
+    assert_eq!(
+        driven.reported(),
+        [config(&[SPS, PPS]), picture(&[SPS, PPS, IDR], true, now)]
+    );
+    driven.command(appearance(Appearance::Night));
+    assert!(!events.plain(&mut driven, usize::MAX).is_empty());
+    driven.command(SourceRequest::Stop(EndReason::Requested));
+    assert_eq!(
+        driven.asked(),
+        [close(phone.conn), close(events.conn), close(screen.conn)]
+    );
+}
+
+#[test]
 fn opening_the_screen_again_closes_the_connection_of_the_earlier_one() {
     let (mut driven, mut phone, _events, screen) = projection();
     let now = driven.now;

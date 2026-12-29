@@ -26,15 +26,20 @@ const LINK_P2C_REPLY: u32 = 0x0002_0001;
 const CAR_HEARTBEAT: u32 = 0x7000_0000;
 
 impl Sink {
-    /// 业务端口上一条新连接发来了第一个包：据此确定该连接的种类。
+    /// 业务端口上一条新连接发来了第一个包：据此确定该连接的种类。已有请求通道而该连接来自其他地址时关闭它。
+    /// 请求通道建立时，控制端口、视频端口上已有来自其他地址的连接的，此前的各条连接按先前的投屏结束。
     pub(super) fn opened(&mut self, now: Instant, id: ConnId, packet: Packet) {
         let Some(index) = self.fresh.iter().position(|conn| conn.id == id) else {
             return;
         };
         let conn = self.fresh.remove(index);
         match packet.command {
+            _ if self.live.elsewhere(conn.from) => self.close(id),
             LINK_C2P => {
-                if self.live.c2p.is_some() {
+                let strangers = [&self.live.control, &self.live.video];
+                let strangers = strangers.into_iter().flatten();
+                let strangers = strangers.filter(|other| other.from != conn.from).count();
+                if self.live.c2p.is_some() || strangers > 0 {
                     self.end(EndReason::PeerClosed);
                 }
                 self.live.c2p = Some(conn);

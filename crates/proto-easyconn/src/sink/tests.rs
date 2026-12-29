@@ -8,7 +8,13 @@ fn sink() -> Sink {
 }
 
 fn conn(id: u32) -> Conn {
-    Conn::new(ConnId(id), Kind::Control)
+    conn_from(id, 1)
+}
+
+/// 来自地址 `192.0.2.<host>` 的一条连接。
+fn conn_from(id: u32, host: u8) -> Conn {
+    let from = core::net::Ipv4Addr::new(192, 0, 2, host);
+    Conn::new(ConnId(id), from.into(), Kind::Control)
 }
 
 fn frame() -> VideoFrame {
@@ -156,5 +162,34 @@ fn a_recording_asked_for_without_a_downlink_does_not_pass() {
     assert_eq!(
         broken(|sink| sink.live.recording = Some(crate::audio::formats()[0])),
         Err(String::from("没有下行通道，却记录有已请求车机开始的录音"))
+    );
+}
+
+#[test]
+fn connections_of_one_projection_from_more_than_one_address_do_not_pass() {
+    let scattered = Err(String::from("本次投屏的各条连接来自不止一个地址"));
+    assert_eq!(
+        broken(|sink| {
+            sink.live.c2p = Some(conn(1));
+            sink.live.p2c = Some(conn_from(2, 2));
+        }),
+        scattered
+    );
+    assert_eq!(
+        broken(|sink| {
+            sink.live.c2p = Some(conn(1));
+            sink.live.p2c = Some(conn(2));
+            sink.live.control = Some(conn(3));
+            sink.live.video = Some(conn_from(4, 2));
+        }),
+        scattered
+    );
+    // 尚无请求通道时，控制端口与视频端口上的连接可以来自不同的地址。
+    assert_eq!(
+        broken(|sink| {
+            sink.live.control = Some(conn(3));
+            sink.live.video = Some(conn_from(4, 2));
+        }),
+        Ok(())
     );
 }

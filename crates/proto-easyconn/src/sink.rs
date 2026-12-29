@@ -11,6 +11,10 @@
 //!
 //!    业务端口上的一条连接属于哪一种，由它发来的第一个包（建链所用的命令）决定，与它建立的先后无关。
 //!    已有请求通道时又建立一条请求通道，表示车机重新开始：先前的投屏到此结束，从新的连接重新开始。
+//!
+//!    各条连接上均没有验证，本次投屏的车机以请求通道对端的地址为准：已有请求通道时，来自其他地址的连接
+//!    不归入本次投屏，也不取代其中的连接，随即关闭（业务端口上的在它发来建链的包时关闭）。请求通道建立时，
+//!    此前在控制端口、视频端口上由其他地址建立的连接随之关闭。
 //! 3. 控制端口（[`CONTROL`]）：视频尺寸协商 `0x10`、心跳 `0x40`、握手 `0x70`；车机的触控与按键 `0x20` 也经此到达。
 //! 4. 视频端口（[`VIDEO`]）：车机发送 `0x72` 请求一帧，手机应答一帧（`[4 字节小端长度][裸 Annex-B]`，
 //!    见 [`crate::video`]）：关键帧以参数集开头，访问单元定界符与增强信息不在其中。帧体的字节不复制。
@@ -78,6 +82,7 @@ pub use picture::PULL_HOLD;
 use alloc::collections::VecDeque;
 use alloc::string::String;
 use alloc::vec::Vec;
+use core::net::IpAddr;
 use core::time::Duration;
 
 use box_model::audio::{Format, Lane};
@@ -209,14 +214,17 @@ impl Default for Settings {
 /// 一条连接的收发状态。
 struct Conn {
     id: ConnId,
+    /// 对端的地址。
+    from: IpAddr,
     decoder: business::Decoder,
     outbox: Segments,
 }
 
 impl Conn {
-    fn new(id: ConnId, kind: Kind) -> Self {
+    fn new(id: ConnId, from: IpAddr, kind: Kind) -> Self {
         Conn {
             id,
+            from,
             decoder: business::Decoder::new(kind),
             outbox: Segments::new(),
         }
@@ -342,6 +350,19 @@ impl Live {
         .flatten()
     }
 
+    /// 已有请求通道，而 `from` 不是它对端的地址。
+    fn elsewhere(&self, from: IpAddr) -> bool {
+        self.c2p.as_ref().is_some_and(|car| car.from != from)
+    }
+
+    /// 本次投屏的各条连接是否来自不止一个地址。
+    fn scattered(&self) -> bool {
+        let conns = [&self.c2p, &self.p2c, &self.control, &self.video];
+        let mut addresses = conns.into_iter().flatten().map(|conn| conn.from);
+        let first = addresses.next();
+        addresses.any(|address| Some(address) != first)
+    }
+
     /// 移除对端已关闭的连接，不再关闭它。
     fn forget(&mut self, id: ConnId) {
         for slot in [
@@ -448,22 +469,29 @@ impl Sink {
 
     /// 车机在某个端口上建立了连接。业务端口上的连接先保留并等待其发来数据，至多保留 [`FRESH`] 条；其他端口上
     /// 新的连接取代先前的连接。投屏进行中控制端口、视频端口上建立连接，同样视为车机有数据到达。
-    fn accepted(&mut self, now: Instant, port: u16, id: ConnId) {
+    ///
+    /// 各条连接上均没有验证：已有请求通道时，控制端口、视频端口上不是来自车机的地址的连接随即关闭。
+    fn accepted(&mut self, now: Instant, port: u16, id: ConnId, from: IpAddr) {
+        if port != BUSINESS && self.live.elsewhere(from) {
+            return self.close(id);
+        }
         if port != BUSINESS && self.live.heard.is_some() {
             self.live.heard = Some(now);
         }
         let replaced = match port {
             BUSINESS => {
                 let oldest = (self.fresh.len() == FRESH).then(|| self.fresh.remove(0));
-                self.fresh.push(Conn::new(id, Kind::Business));
+                self.fresh.push(Conn::new(id, from, Kind::Business));
                 oldest
             }
             CONTROL => {
                 self.release_held();
-                self.live.control.replace(Conn::new(id, Kind::Control))
+                self.live
+                    .control
+                    .replace(Conn::new(id, from, Kind::Control))
             }
             VIDEO => {
-                let old = self.live.video.replace(Conn::new(id, Kind::Control));
+                let old = self.live.video.replace(Conn::new(id, from, Kind::Control));
                 // 车机此前请求的帧是在先前的连接上请求的。
                 self.forget_pulls();
                 if old.is_some() && self.live.picture == Picture::Showing {
@@ -608,7 +636,9 @@ impl Machine for Sink {
 
     fn handle(&mut self, now: Instant, input: InputOf<Self>) {
         match input {
-            Input::Below(Notice::Accepted { port, conn, .. }) => self.accepted(now, port, conn),
+            Input::Below(Notice::Accepted { port, conn, from }) => {
+                self.accepted(now, port, conn, from.ip());
+            }
             Input::Below(Notice::Data { conn, bytes }) => self.data(now, conn, bytes),
             Input::Below(Notice::Closed { conn }) => match self.role(conn) {
                 Some(Role::Fresh) => self.fresh.retain(|fresh| fresh.id != conn),
@@ -707,6 +737,9 @@ impl Machine for Sink {
         }
         if self.live.recording.is_some() && self.live.p2c.is_none() {
             return Err(String::from("没有下行通道，却记录有已请求车机开始的录音"));
+        }
+        if self.live.c2p.is_some() && self.live.scattered() {
+            return Err(String::from("本次投屏的各条连接来自不止一个地址"));
         }
         if self.live.leaving_by.is_some() && self.live.c2p.is_none() {
             return Err(String::from("没有车机的请求通道，却记录有它停止投屏的要求"));
