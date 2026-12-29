@@ -75,7 +75,7 @@ pub enum Asked {
     Feedback,
     /// 手机的一条命令。
     Command(Value),
-    /// 关闭若干路流；没有正文或正文无法解析时表示整个会话。
+    /// 关闭若干路流；没有正文、正文无法解析或连接尚未验证时表示整个会话。
     Teardown(Option<Value>),
 }
 
@@ -389,6 +389,8 @@ impl Control {
             ("RECORD", _) if sealed => Asked::Record,
             ("POST", "/feedback") => Asked::Feedback,
             ("POST", "/command") if sealed => Asked::Command(plist::parse(&request.body)?),
+            // 验证之前的连接不属于任何呼叫，其结束请求的正文不读取。
+            ("TEARDOWN", _) if !sealed => Asked::Teardown(None),
             ("TEARDOWN", _) => Asked::Teardown(plist::parse(&request.body).ok()),
             ("SETUP" | "RECORD", _) | ("POST", "/pair-setup" | "/pair-verify" | "/command") => {
                 return Err(Failure::OutOfTurn)

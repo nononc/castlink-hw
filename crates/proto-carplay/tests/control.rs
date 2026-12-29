@@ -447,7 +447,7 @@ fn a_command_or_feedback_may_be_answered_with_content() {
 }
 
 #[test]
-fn feedback_and_teardown_are_taken_before_verification_too() {
+fn feedback_and_teardown_are_taken_before_verification_too_but_the_content_is_left_unread() {
     let mut receiver = Receiver::new();
     let which = Value::dict([("streams", Value::Array(vec![]))]);
     let body = plist::serialize(&which).expect("可以序列化");
@@ -461,21 +461,42 @@ fn feedback_and_teardown_are_taken_before_verification_too() {
         &body,
         Version::Rtsp,
     )));
-    let unreadable = response(&receiver.receive(&written(
-        "TEARDOWN",
-        "rtsp://x",
-        Some(4),
-        b"not a property list",
-        Version::Rtsp,
-    )));
 
-    for reply in [feedback, whole, some, unreadable] {
+    for reply in [feedback, whole, some] {
         assert_eq!((reply.status, reply.body.len()), (200, 0));
     }
     assert_eq!(
         receiver.asked,
         [
             Asked::Feedback,
+            Asked::Teardown(None),
+            Asked::Teardown(None)
+        ]
+    );
+    assert!(receiver.failed.is_empty());
+}
+
+#[test]
+fn after_verification_a_teardown_names_the_streams_its_content_lists() {
+    let mut receiver = Receiver::new();
+    receiver.verify();
+    let mut phone = phone_side();
+    let which = Value::dict([("streams", Value::Array(vec![]))]);
+    let body = plist::serialize(&which).expect("可以序列化");
+    let teardown = |sequence, body: &[u8]| {
+        written("TEARDOWN", "rtsp://x", Some(sequence), body, Version::Rtsp)
+    };
+
+    let whole = phone.ask(&mut receiver, &teardown(3, b""));
+    let some = phone.ask(&mut receiver, &teardown(4, &body));
+    let unreadable = phone.ask(&mut receiver, &teardown(5, b"not a property list"));
+
+    for reply in [whole, some, unreadable] {
+        assert_eq!((reply.status, reply.body.len()), (200, 0));
+    }
+    assert_eq!(
+        receiver.asked,
+        [
             Asked::Teardown(None),
             Asked::Teardown(Some(which)),
             Asked::Teardown(None)

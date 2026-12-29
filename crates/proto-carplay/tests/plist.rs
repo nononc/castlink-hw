@@ -7,7 +7,7 @@ use support::hex;
 
 use box_sim::Rng;
 use bytes::Bytes;
-use proto_carplay::plist::{parse, serialize, Error, Value, MAX_DEPTH, MAX_NODES};
+use proto_carplay::plist::{parse, serialize, Error, Value, MAX_BYTES, MAX_DEPTH, MAX_NODES};
 
 fn text(value: &str) -> Value {
     Value::String(value.to_string())
@@ -296,6 +296,7 @@ fn nested(depth: usize) -> Value {
 
 #[test]
 fn the_limits_are_fixed() {
+    assert_eq!(MAX_BYTES, 4 * 1024 * 1024);
     assert_eq!(MAX_DEPTH, 64);
     assert_eq!(MAX_NODES, 65_536);
 }
@@ -377,6 +378,81 @@ fn as_many_nodes_as_the_limit_are_read_and_one_more_is_not() {
     let one_more = Value::Array(vec![Value::Bool(true); MAX_NODES]);
     let written = serialize(&one_more).expect("可以序列化");
     assert_eq!(parse(&written), Err(Error::TooLarge));
+}
+
+/// 一个数组把同一个对象引用 `times` 次的文件。`object` 是该对象的字节。
+fn repeated(object: &[u8], times: u16) -> Vec<u8> {
+    let mut file = b"bplist00".to_vec();
+    file.extend([0xAF, 0x11]);
+    file.extend(times.to_be_bytes());
+    file.extend(std::iter::repeat_n(1u8, usize::from(times)));
+    let shared = file.len() as u32;
+    file.extend(object);
+    let table = file.len() as u64;
+    file.extend(8u32.to_be_bytes());
+    file.extend(shared.to_be_bytes());
+    file.extend([0, 0, 0, 0, 0, 0, 4, 1]);
+    file.extend(2u64.to_be_bytes());
+    file.extend(0u64.to_be_bytes());
+    file.extend(table.to_be_bytes());
+    file
+}
+
+/// 一个带个数的对象：标记字节、写成两字节整数的个数、内容。
+fn counted(kind: u8, count: u16, content: &[u8]) -> Vec<u8> {
+    let mut object = vec![kind | 0x0F, 0x11];
+    object.extend(count.to_be_bytes());
+    object.extend(content);
+    object
+}
+
+#[test]
+fn a_small_file_that_unfolds_into_a_flood_of_bytes_is_refused() {
+    // 一段 64 KiB 的数据被引用六万次：文件不到 128 KiB，展开之后接近 4 GiB。
+    let chunk = u16::MAX;
+    let file = repeated(
+        &counted(0x40, chunk, &vec![0x5A; usize::from(chunk)]),
+        60_000,
+    );
+    assert!(file.len() < 128 * 1024);
+
+    assert_eq!(parse(&file), Err(Error::TooLarge));
+}
+
+#[test]
+fn as_many_bytes_as_the_limit_are_read_and_one_more_is_not() {
+    let at_the_limit = Value::Data(Bytes::from(vec![7; MAX_BYTES]));
+    let written = serialize(&at_the_limit).expect("可以序列化");
+    assert_eq!(parse(&written), Ok(at_the_limit));
+
+    let one_more = Value::Data(Bytes::from(vec![7; MAX_BYTES + 1]));
+    let written = serialize(&one_more).expect("可以序列化");
+    assert_eq!(parse(&written), Err(Error::TooLarge));
+}
+
+#[test]
+fn text_and_data_referred_to_many_times_count_at_each_place() {
+    // 每种对象在文件中占 32 KiB：恰好用尽上限的次数可以读出，多引用一次则不可。
+    let size = 32 * 1024;
+    let times = u16::try_from(MAX_BYTES / size).expect("次数可以容纳于两个字节");
+    let objects = [
+        counted(0x40, size as u16, &vec![1; size]),
+        counted(0x50, size as u16, &vec![b'a'; size]),
+        counted(0x60, (size / 2) as u16, &[0x4F, 0x60].repeat(size / 2)),
+    ];
+    for object in objects {
+        let read = parse(&repeated(&object, times)).expect("可以读出");
+        assert_eq!(
+            read.as_array().map(<[Value]>::len),
+            Some(usize::from(times))
+        );
+        assert_eq!(
+            parse(&repeated(&object, times + 1)),
+            Err(Error::TooLarge),
+            "{:02x}",
+            object[0]
+        );
+    }
 }
 
 #[test]

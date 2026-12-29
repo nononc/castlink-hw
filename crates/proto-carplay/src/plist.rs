@@ -4,8 +4,9 @@
 //! （偏移的宽度、对象编号的宽度、对象个数、顶层对象的编号、偏移表的起点）。数组与字典中存放的是其他对象的编号。
 //!
 //! 读取一侧不信任其中任何长度、编号与偏移：越界的、内容伸入偏移表的、嵌套过深的（[`MAX_DEPTH`]）、
-//! 展开之后节点过多的（[`MAX_NODES`]）一律拒绝。同一个对象可以被引用多次，几十个字节即可构造出展开之后
-//! 上亿个节点的文件，因此计数的对象是展开之后的节点。
+//! 展开之后节点过多的（[`MAX_NODES`]）、展开之后文字与数据的字节过多的（[`MAX_BYTES`]）一律拒绝。
+//! 同一个对象可以被引用多次，几十个字节即可构造出展开之后上亿个节点的文件，一段数据被引用多少次就被复制
+//! 多少次，因此计数的对象是展开之后的节点与字节。
 //!
 //! 参照 CastLink 的 `Sources/Protocols/BinaryPlist/BinaryPlist.swift` 写成，见仓库根目录的
 //! `THIRD_PARTY_NOTICES.md`。
@@ -20,6 +21,8 @@ use bytes::{BufMut, Bytes, BytesMut};
 pub const MAX_DEPTH: usize = 64;
 /// 一份属性列表展开之后的节点数上限。
 pub const MAX_NODES: usize = 65_536;
+/// 一份属性列表展开之后，各段文字与数据在文件中所占字节数之和的上限。被引用多次的对象每次都计入。
+pub const MAX_BYTES: usize = 4 * 1024 * 1024;
 
 const MAGIC: &[u8; 8] = b"bplist00";
 const TRAILER: usize = 32;
@@ -127,7 +130,7 @@ pub enum Error {
     Malformed,
     /// 嵌套深度超过 [`MAX_DEPTH`]。
     TooDeep,
-    /// 展开之后的节点数超过 [`MAX_NODES`]。
+    /// 展开之后的节点数超过 [`MAX_NODES`]，或文字与数据的字节数超过 [`MAX_BYTES`]。
     TooLarge,
 }
 
@@ -160,6 +163,7 @@ pub fn parse(data: &[u8]) -> Result<Value, Error> {
         offset_size,
         ref_size,
         visited: 0,
+        copied: 0,
     };
     reader.object(top, 0)
 }
@@ -183,6 +187,8 @@ struct Reader<'a> {
     ref_size: usize,
     /// 已展开的节点数。
     visited: usize,
+    /// 已展开的文字与数据的字节数。
+    copied: usize,
 }
 
 impl<'a> Reader<'a> {
@@ -216,6 +222,16 @@ impl<'a> Reader<'a> {
             .ok()
             .filter(|offset| (MAGIC.len()..self.objects.len()).contains(offset))
             .ok_or(Error::Malformed)
+    }
+
+    /// 一段文字或数据的内容：`at` 处的 `len` 个字节，计入展开之后的字节数。
+    fn content(&mut self, at: usize, len: usize) -> Result<&'a [u8], Error> {
+        let content = self.bytes(at, len)?;
+        self.copied += content.len();
+        if self.copied > MAX_BYTES {
+            return Err(Error::TooLarge);
+        }
+        Ok(content)
     }
 
     /// `at` 处连续的 `count` 个对象编号。
@@ -274,11 +290,13 @@ impl<'a> Reader<'a> {
             0x30 => Ok(Value::Date(f64::from_be_bytes(self.array(start + 1)?))),
             0x40 => {
                 let (count, at) = self.sized(start, info)?;
-                Ok(Value::Data(Bytes::copy_from_slice(self.bytes(at, count)?)))
+                Ok(Value::Data(Bytes::copy_from_slice(
+                    self.content(at, count)?,
+                )))
             }
             0x50 => {
                 let (count, at) = self.sized(start, info)?;
-                let text = self.bytes(at, count)?;
+                let text = self.content(at, count)?;
                 if !text.is_ascii() {
                     return Err(Error::Malformed);
                 }
@@ -288,7 +306,7 @@ impl<'a> Reader<'a> {
             }
             0x60 => {
                 let (count, at) = self.sized(start, info)?;
-                let text = self.bytes(at, count.checked_mul(2).ok_or(Error::Malformed)?)?;
+                let text = self.content(at, count.checked_mul(2).ok_or(Error::Malformed)?)?;
                 let units = text
                     .as_chunks::<2>()
                     .0
