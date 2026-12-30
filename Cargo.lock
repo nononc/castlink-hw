@@ -753,6 +753,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "link-lockdown"
+version = "0.1.0"
+dependencies = [
+ "box-sim",
+ "box-types",
+ "bytes",
+]
+
+[[package]]
 name = "link-mdns"
 version = "0.1.0"
 dependencies = [

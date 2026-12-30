@@ -23,6 +23,7 @@ members = [
     "crates/box-console",
     "crates/browser-receiver",
     "crates/link-http",
+    "crates/link-lockdown",
     "crates/link-mdns",
     "crates/link-usbmux",
     "crates/ble-central",
