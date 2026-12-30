@@ -1,7 +1,9 @@
 //! 驱动：把一台状态机接到端口上运行。
 //!
 //! 驱动按状态机约定的次序调用它（见 `box_types::Machine`）：交付一项输入，取尽动作，向各条可以发出数据的通道
-//! 拉取，直到二者均不再有所得，然后才交付下一项输入。状态机提出的要求交给端口执行，上报的事件留待调用方取走，
+//! 拉取，直到二者均不再有所得，然后才交付下一项输入。状态机内部的条件（`box_types::Machine::check`）
+//! 在此时核对一次，而不是在每次调用之后：一项输入引出许多次取动作与拉取，条件在它们全部结束时核对。
+//! 状态机提出的要求交给端口执行，上报的事件留待调用方取走，
 //! 交出的计算在另一个线程上执行，其间状态机正常处理其他输入；结果得出时唤醒等待，并先于端口的报告送回。
 //! 输入依次取自：已完成的计算、端口的报告、到期的唤醒。
 //!
@@ -117,7 +119,7 @@ where
     /// 接上端口，并执行状态机构造时已排定的动作。
     pub fn new(machine: M, ports: P, reactor: R) -> Self {
         let mut driver = Driver {
-            machine: Strict::new(machine),
+            machine: Strict::per_input(machine),
             ports,
             reactor,
             turn: 0,
@@ -225,7 +227,8 @@ where
     }
 
     /// 取尽状态机的动作并逐项执行，再向可以发出数据的通道拉取；如此往复，直到二者均不再有所得。
-    /// 每一轮拉取之后都再取一次动作：状态机收到下一项输入时，动作总是已经取尽。发出过数据时返回 `true`。
+    /// 每一轮拉取之后都再取一次动作：状态机收到下一项输入时，动作总是已经取尽。二者取尽之后核对状态机
+    /// 内部的条件，其间没有交付输入、也没有取到动作或数据时不核对。发出过数据时返回 `true`。
     fn settle(&mut self, now: Instant) -> bool {
         let mut sent = false;
         self.act(now);
@@ -238,6 +241,7 @@ where
             let acted = self.act(now);
             sent |= pulled;
             if !pulled && !acted {
+                self.machine.audit();
                 return sent;
             }
         }

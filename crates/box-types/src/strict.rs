@@ -9,22 +9,52 @@ use crate::time::Instant;
 ///
 /// 检查的内容：交付输入之前的最后一次调用是返回 `None` 的 `poll_output`；各次调用的时刻单调不减；
 /// 一次拉取追加的数据不超过给定的上限，也不减少此前已在 `out` 中的数据；
-/// 每次调用之后状态机自身的条件（[`Machine::check`]）仍然成立。
+/// 状态机自身的条件（[`Machine::check`]）仍然成立。
+///
+/// 状态机自身的条件何时核对，由构造的方式决定：[`Strict::new`] 与 [`Strict::named`] 在每次调用之后核对；
+/// [`Strict::per_input`] 在驱动方调用 [`Strict::audit`] 时核对，驱动方须在交付下一项输入之前调用它。
+/// 其余各项检查与构造的方式无关。
 pub struct Strict<M> {
     machine: M,
     /// panic 信息开头的名称。
     label: String,
     drained: bool,
     latest: Instant,
+    pace: Pace,
+    /// 上一次核对之后，状态机收到过输入、交出过动作或数据。只在 [`Pace::EveryInput`] 时记录。
+    unchecked: bool,
+}
+
+/// 状态机自身的条件何时核对。
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Pace {
+    /// 每次调用之后。
+    EveryCall,
+    /// 驱动方调用 [`Strict::audit`] 时。
+    EveryInput,
 }
 
 impl<M> Strict<M> {
+    /// 每次调用之后核对状态机自身的条件。
     pub fn new(machine: M) -> Self {
         Strict {
             machine,
             label: String::from("状态机"),
             drained: false,
             latest: Instant::ORIGIN,
+            pace: Pace::EveryCall,
+            unchecked: false,
+        }
+    }
+
+    /// 状态机自身的条件不在每次调用之后核对：驱动方在一项输入引出的动作与数据均已取尽时调用
+    /// [`Strict::audit`]，条件在该处核对。上一项输入之后没有调用 [`Strict::audit`] 即交付下一项输入时 panic。
+    ///
+    /// 条件被破坏的时刻与报告它的时刻之间，可以有同一项输入引出的其余各次调用。
+    pub fn per_input(machine: M) -> Self {
+        Strict {
+            pace: Pace::EveryInput,
+            ..Strict::new(machine)
         }
     }
 
@@ -47,9 +77,27 @@ impl<M> Strict<M> {
 }
 
 impl<M: Machine> Strict<M> {
+    /// 核对状态机自身的条件，不成立时 panic。上一次核对之后状态机没有收到输入、也没有交出动作或数据时不核对。
+    ///
+    /// 以 [`Strict::new`] 构造时每次调用之后均已核对，此处不再核对。
+    pub fn audit(&mut self) {
+        if self.unchecked {
+            self.unchecked = false;
+            self.verify();
+        }
+    }
+
     fn verify(&self) {
         if let Err(broken) = self.machine.check() {
             panic!("{}内部的条件不再成立：{broken}", self.label);
+        }
+    }
+
+    /// 一次调用结束：`changed` 指该次调用交付了输入、取出了动作或数据。
+    fn called(&mut self, changed: bool) {
+        match self.pace {
+            Pace::EveryCall => self.verify(),
+            Pace::EveryInput => self.unchecked |= changed,
         }
     }
 }
@@ -66,16 +114,21 @@ impl<M: Machine> Machine for Strict<M> {
             "{}的动作尚未取尽，就收到了下一项输入",
             self.label
         );
+        assert!(
+            !self.unchecked,
+            "{}内部的条件尚未核对，就收到了下一项输入",
+            self.label
+        );
         self.drained = false;
         self.machine.handle(now, input);
-        self.verify();
+        self.called(true);
     }
 
     fn poll_output(&mut self, now: Instant) -> Option<OutputOf<Self>> {
         self.observe(now);
         let output = self.machine.poll_output(now);
         self.drained = output.is_none();
-        self.verify();
+        self.called(output.is_some());
         output
     }
 
@@ -102,7 +155,7 @@ impl<M: Machine> Machine for Strict<M> {
             self.label
         );
         self.drained = false;
-        self.verify();
+        self.called(added > 0);
     }
 
     fn next_wake(&self) -> Option<Instant> {
@@ -117,6 +170,7 @@ impl<M: Machine> Machine for Strict<M> {
 #[cfg(test)]
 mod tests {
     use alloc::collections::VecDeque;
+    use core::cell::Cell;
     use core::convert::Infallible;
     use core::time::Duration;
 
@@ -259,10 +313,13 @@ mod tests {
         machine.poll_transmit(at(1), (), 8, &mut out, &mut Top);
     }
 
-    /// 内部的条件在首次发生 `breaks_in` 所指的一种调用时被破坏。
+    /// 内部的条件在首次发生 `breaks_in` 所指的一种调用时被破坏，没有指明时始终成立。输入是命令时排入一项事件，
+    /// 被拉取时在上限之内交出一个字节。条件被核对的次数记入 `checks`。
     struct Fragile {
-        breaks_in: Call,
+        breaks_in: Option<Call>,
         intact: bool,
+        outputs: VecDeque<Output<Wire, Control<(), ()>, Infallible>>,
+        checks: Cell<u32>,
     }
 
     #[derive(Clone, Copy, PartialEq)]
@@ -274,7 +331,7 @@ mod tests {
 
     impl Fragile {
         fn touch(&mut self, call: Call) {
-            self.intact &= call != self.breaks_in;
+            self.intact &= Some(call) != self.breaks_in;
         }
     }
 
@@ -283,27 +340,34 @@ mod tests {
         type Up = Control<(), ()>;
         type Job = Infallible;
 
-        fn handle(&mut self, _now: Instant, _input: InputOf<Self>) {
+        fn handle(&mut self, _now: Instant, input: InputOf<Self>) {
             self.touch(Call::Handle);
+            if let Input::Above(()) = input {
+                self.outputs.push_back(Output::Above(()));
+            }
         }
 
         fn poll_output(&mut self, _now: Instant) -> Option<OutputOf<Self>> {
             self.touch(Call::Output);
-            None
+            self.outputs.pop_front()
         }
 
         fn poll_transmit(
             &mut self,
             _now: Instant,
             _lane: (),
-            _budget: usize,
-            _out: &mut Segments,
+            budget: usize,
+            out: &mut Segments,
             _above: &mut dyn Supply<Infallible>,
         ) {
             self.touch(Call::Transmit);
+            if budget > 0 {
+                out.push(Bytes::from_static(b"x"));
+            }
         }
 
         fn check(&self) -> Result<(), String> {
+            self.checks.set(self.checks.get() + 1);
             if self.intact {
                 Ok(())
             } else {
@@ -312,14 +376,24 @@ mod tests {
         }
     }
 
+    fn sound() -> Fragile {
+        Fragile {
+            breaks_in: None,
+            intact: true,
+            outputs: VecDeque::new(),
+            checks: Cell::new(0),
+        }
+    }
+
+    fn breaking_in(breaks_in: Call) -> Fragile {
+        Fragile {
+            breaks_in: Some(breaks_in),
+            ..sound()
+        }
+    }
+
     fn fragile(breaks_in: Call) -> Strict<Fragile> {
-        Strict::named(
-            "被测",
-            Fragile {
-                breaks_in,
-                intact: true,
-            },
-        )
+        Strict::named("被测", breaking_in(breaks_in))
     }
 
     #[test]
@@ -335,8 +409,8 @@ mod tests {
     #[test]
     fn the_conditions_of_the_wrapped_machine_can_be_checked_from_outside() {
         let machine = Strict::new(Fragile {
-            breaks_in: Call::Handle,
             intact: false,
+            ..breaking_in(Call::Handle)
         });
 
         assert_eq!(machine.check(), Err(String::from("计数不一致")));
@@ -360,5 +434,149 @@ mod tests {
     #[should_panic(expected = "内部的条件不再成立")]
     fn a_condition_broken_by_a_pull_is_reported_at_once() {
         fragile(Call::Transmit).poll_transmit(at(0), (), 8, &mut Segments::new(), &mut Top);
+    }
+
+    /// 驱动方在每项输入引出的动作与数据取尽时才核对的包装，已取尽构造时的动作。
+    fn audited(fragile: Fragile) -> Strict<Fragile> {
+        let mut machine = Strict::per_input(fragile);
+        assert!(machine.poll_output(at(0)).is_none());
+        machine.audit();
+        machine
+    }
+
+    #[test]
+    fn a_driver_that_audits_after_each_input_passes_and_each_audit_checks_once() {
+        let mut machine = audited(sound());
+        let mut out = Segments::new();
+        assert_eq!(machine.inner().checks.get(), 0, "没有动作时不核对");
+
+        machine.handle(at(1), Input::Above(()));
+        assert!(machine.poll_output(at(1)).is_some());
+        assert!(machine.poll_output(at(1)).is_none());
+        machine.poll_transmit(at(1), (), 0, &mut out, &mut Top);
+        assert!(machine.poll_output(at(1)).is_none());
+        assert_eq!(machine.inner().checks.get(), 0);
+        machine.audit();
+        assert_eq!(machine.inner().checks.get(), 1);
+
+        machine.handle(at(2), Input::Tick);
+        assert!(machine.poll_output(at(2)).is_none());
+        machine.audit();
+        assert_eq!(machine.inner().checks.get(), 2);
+    }
+
+    #[test]
+    fn an_audit_with_nothing_handled_or_handed_out_since_the_last_one_does_not_check() {
+        let mut machine = audited(sound());
+
+        machine.audit();
+        assert!(machine.poll_output(at(1)).is_none());
+        machine.poll_transmit(at(1), (), 0, &mut Segments::new(), &mut Top);
+        machine.audit();
+
+        assert_eq!(machine.inner().checks.get(), 0);
+    }
+
+    #[test]
+    fn a_pull_that_hands_out_data_without_any_input_is_checked_by_the_next_audit() {
+        let mut machine = audited(sound());
+        let mut out = Segments::new();
+
+        machine.poll_transmit(at(1), (), 8, &mut out, &mut Top);
+        machine.audit();
+
+        assert_eq!(out.bytes(), 1);
+        assert_eq!(machine.inner().checks.get(), 1);
+    }
+
+    #[test]
+    #[should_panic(expected = "状态机内部的条件不再成立：计数不一致")]
+    fn a_condition_broken_by_an_input_is_reported_by_the_audit_that_follows() {
+        let mut machine = audited(breaking_in(Call::Handle));
+        machine.handle(at(1), Input::Tick);
+        assert!(machine.poll_output(at(1)).is_none());
+        assert_eq!(machine.inner().checks.get(), 0, "核对之前不报告");
+        machine.audit();
+    }
+
+    #[test]
+    #[should_panic(expected = "内部的条件不再成立")]
+    fn a_condition_broken_while_handing_out_an_action_is_reported_by_the_audit_that_follows() {
+        let mut machine = Strict::per_input(Fragile {
+            outputs: VecDeque::from([Output::Above(())]),
+            ..breaking_in(Call::Output)
+        });
+        assert!(machine.poll_output(at(0)).is_some());
+        assert!(machine.poll_output(at(0)).is_none());
+        machine.audit();
+    }
+
+    #[test]
+    #[should_panic(expected = "内部的条件不再成立")]
+    fn a_condition_broken_by_a_pull_is_reported_by_the_audit_that_follows() {
+        let mut machine = audited(breaking_in(Call::Transmit));
+        machine.handle(at(1), Input::Tick);
+        assert!(machine.poll_output(at(1)).is_none());
+        machine.poll_transmit(at(1), (), 8, &mut Segments::new(), &mut Top);
+        assert!(machine.poll_output(at(1)).is_none());
+        machine.audit();
+    }
+
+    #[test]
+    #[should_panic(expected = "状态机内部的条件尚未核对，就收到了下一项输入")]
+    fn an_input_delivered_before_the_audit_of_the_one_before_is_reported() {
+        let mut machine = audited(sound());
+        machine.handle(at(1), Input::Tick);
+        assert!(machine.poll_output(at(1)).is_none());
+        machine.handle(at(2), Input::Tick);
+    }
+
+    #[test]
+    #[should_panic(expected = "内部的条件尚未核对，就收到了下一项输入")]
+    fn an_input_delivered_after_an_unaudited_pull_that_handed_out_data_is_reported() {
+        let mut machine = audited(sound());
+        machine.poll_transmit(at(1), (), 8, &mut Segments::new(), &mut Top);
+        assert!(machine.poll_output(at(1)).is_none());
+        machine.handle(at(1), Input::Tick);
+    }
+
+    #[test]
+    #[should_panic(expected = "的动作尚未取尽")]
+    fn an_input_while_outputs_are_pending_is_reported_when_auditing_per_input() {
+        let mut machine = audited(sound());
+        machine.handle(at(1), Input::Above(()));
+        machine.audit();
+        machine.handle(at(1), Input::Above(()));
+    }
+
+    #[test]
+    #[should_panic(expected = "收到的时刻早于上一次调用")]
+    fn time_running_backwards_is_reported_when_auditing_per_input() {
+        let mut machine = audited(sound());
+        machine.handle(at(5), Input::Tick);
+        machine.poll_output(at(4));
+    }
+
+    #[test]
+    #[should_panic(expected = "一次交出 9 字节，超出允许的 8 字节")]
+    fn handing_out_more_than_the_budget_is_reported_when_auditing_per_input() {
+        let mut machine = Strict::per_input(Chatty {
+            greed: Greed::OverBudget,
+            ..Chatty::default()
+        });
+        machine.poll_transmit(at(1), (), 8, &mut Segments::new(), &mut Top);
+    }
+
+    #[test]
+    fn auditing_a_wrapper_that_checks_after_every_call_checks_nothing_more() {
+        let mut machine = fragile(Call::Transmit);
+        assert!(machine.poll_output(at(0)).is_none());
+        machine.handle(at(1), Input::Tick);
+        let checked = machine.inner().checks.get();
+
+        machine.audit();
+
+        assert_eq!(checked, 2);
+        assert_eq!(machine.inner().checks.get(), checked);
     }
 }

@@ -1,10 +1,12 @@
 //! 驱动：以内存中的端口与一只由用例拨动的时钟代替真实的端口，核对驱动调用状态机的次序、
-//! 要求与报告的去向、发送时的拉取、等待与唤醒、计算的执行。
+//! 要求与报告的去向、发送时的拉取、等待与唤醒、计算的执行、状态机内部的条件何时被核对。
 
-use std::cell::RefCell;
+use std::any::Any;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, VecDeque};
 use std::convert::Infallible;
 use std::net::{Ipv4Addr, SocketAddr};
+use std::panic::{self, AssertUnwindSafe};
 use std::rc::Rc;
 use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Condvar, Mutex};
@@ -649,4 +651,190 @@ fn a_wake_that_is_due_is_not_kept_waiting_by_notices_that_keep_coming() {
     world.borrow_mut().notices.extend(conns.map(accepted));
     driver.turn();
     assert_eq!(driver.take_events().len(), 3 * most);
+}
+
+/// 行为同 [`Echo`]；内部的条件在 `breaks` 所指的调用中被破坏，被核对的次数记入 `checks`。
+struct Watched {
+    echo: Echo,
+    breaks: Option<Call>,
+    intact: bool,
+    checks: Rc<Cell<u32>>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Call {
+    /// 交付一项输入。
+    Handle,
+    /// 取出一项动作。
+    Output,
+    /// 拉取到数据。
+    Transmit,
+}
+
+impl Watched {
+    fn touch(&mut self, call: Call) {
+        self.intact &= self.breaks != Some(call);
+    }
+}
+
+impl Machine for Watched {
+    type Down = Streams;
+    type Up = Control<Order, Seen>;
+    type Job = Squaring;
+
+    fn handle(&mut self, now: Instant, input: InputOf<Self>) {
+        self.touch(Call::Handle);
+        self.echo.handle(now, input);
+    }
+
+    fn poll_output(&mut self, now: Instant) -> Option<OutputOf<Self>> {
+        let output = self.echo.poll_output(now)?;
+        self.touch(Call::Output);
+        Some(output)
+    }
+
+    fn poll_transmit(
+        &mut self,
+        now: Instant,
+        conn: ConnId,
+        budget: usize,
+        out: &mut Segments,
+        above: &mut dyn Supply<Infallible>,
+    ) {
+        let before = out.bytes();
+        self.echo.poll_transmit(now, conn, budget, out, above);
+        if out.bytes() > before {
+            self.touch(Call::Transmit);
+        }
+    }
+
+    fn next_wake(&self) -> Option<Instant> {
+        self.echo.next_wake()
+    }
+
+    fn check(&self) -> Result<(), String> {
+        self.checks.set(self.checks.get() + 1);
+        if self.intact {
+            Ok(())
+        } else {
+            Err(String::from("记录不一致"))
+        }
+    }
+}
+
+fn watched(breaks: Option<Call>) -> (Watched, Rc<Cell<u32>>) {
+    let checks = Rc::new(Cell::new(0));
+    let machine = Watched {
+        echo: Echo::new(),
+        breaks,
+        intact: true,
+        checks: Rc::clone(&checks),
+    };
+    (machine, checks)
+}
+
+/// `run` 引出的 panic 的说明；没有 panic 时为 `None`。
+fn panic_of(run: impl FnOnce()) -> Option<String> {
+    let payload: Box<dyn Any + Send> = panic::catch_unwind(AssertUnwindSafe(run)).err()?;
+    let said = payload.downcast::<String>().expect("说明是一段文字");
+    Some(*said)
+}
+
+const BROKEN: &str = "状态机内部的条件不再成立：记录不一致";
+
+#[test]
+fn a_condition_broken_by_an_input_is_reported_before_the_next_input_is_delivered() {
+    let world = Shared::default();
+    let (machine, _checks) = watched(Some(Call::Handle));
+    let mut driver = Driver::new(machine, Net(world.clone()), Clock(world.clone()));
+    world
+        .borrow_mut()
+        .notices
+        .extend([accepted(1), accepted(2)]);
+
+    let said = panic_of(|| driver.turn());
+
+    assert_eq!(said.as_deref(), Some(BROKEN));
+    assert_eq!(world.borrow().notices.len(), 1, "第二项报告尚未取出");
+}
+
+#[test]
+fn a_condition_broken_while_data_is_pulled_is_reported_within_the_same_input() {
+    let world = Shared::default();
+    let (machine, _checks) = watched(Some(Call::Transmit));
+    let mut driver = Driver::new(machine, Net(world.clone()), Clock(world.clone()));
+    world.borrow_mut().writable = vec![(ConnId(1), 16)];
+    world
+        .borrow_mut()
+        .notices
+        .extend([accepted(1), data(1, b"hello"), accepted(2)]);
+
+    let said = panic_of(|| driver.turn());
+
+    assert_eq!(said.as_deref(), Some(BROKEN));
+    assert_eq!(world.borrow().sent, [(ConnId(1), b"hello".to_vec())]);
+    assert_eq!(world.borrow().notices.len(), 1, "其后的报告尚未取出");
+}
+
+#[test]
+fn a_condition_broken_by_a_pull_that_no_input_led_to_is_reported_in_that_turn() {
+    let world = Shared::default();
+    let (machine, _checks) = watched(Some(Call::Transmit));
+    let mut driver = Driver::new(machine, Net(world.clone()), Clock(world.clone()));
+    world
+        .borrow_mut()
+        .notices
+        .extend([accepted(1), data(1, b"held")]);
+    driver.turn();
+    assert_eq!(world.borrow().sent, []);
+
+    // 连接此后可以发出数据：没有新的输入。
+    world.borrow_mut().writable = vec![(ConnId(1), 16)];
+    let said = panic_of(|| driver.turn());
+
+    assert_eq!(said.as_deref(), Some(BROKEN));
+    assert_eq!(world.borrow().waits, []);
+}
+
+#[test]
+fn a_condition_broken_by_the_actions_arranged_at_construction_is_reported_at_once() {
+    let world = Shared::default();
+    let (machine, _checks) = watched(Some(Call::Output));
+
+    let said = panic_of(|| {
+        Driver::new(machine, Net(world.clone()), Clock(world.clone()));
+    });
+
+    assert_eq!(said.as_deref(), Some(BROKEN));
+}
+
+#[test]
+fn the_conditions_are_checked_once_for_each_input_however_many_calls_it_leads_to() {
+    let world = Shared::default();
+    let (machine, checks) = watched(None);
+    let mut driver = Driver::new(machine, Net(world.clone()), Clock(world.clone()));
+    assert_eq!(checks.get(), 1, "构造时已排定的动作执行之后核对一次");
+
+    // 两项报告，后一项引出三轮拉取；两条命令各引出一项事件。
+    world.borrow_mut().writable = vec![(ConnId(1), 2)];
+    world
+        .borrow_mut()
+        .notices
+        .extend([accepted(1), data(1, b"hello")]);
+    driver.turn();
+    driver.command(Order::Say(4));
+    driver.command(Order::Say(5));
+    assert_eq!(world.borrow().sent.len(), 3);
+    assert_eq!(checks.get(), 1 + 4);
+
+    // 到期的唤醒同样是一项输入。
+    driver.command(Order::WakeAt(at(50)));
+    driver.turn();
+    assert_eq!(driver.take_events().last(), Some(&Seen::Rang(at(50))));
+    assert_eq!(checks.get(), 1 + 4 + 2);
+
+    // 没有输入、也没有数据发出时不核对。
+    driver.turn_until(at(90));
+    driver.turn_until(at(120));
+    assert_eq!(checks.get(), 1 + 4 + 2);
 }
