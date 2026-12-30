@@ -19,6 +19,7 @@ use box_model::status::EndReason;
 use box_model::video::{Codec, Size, VideoConfig};
 use box_types::stream::{ConnId, Notice, Request};
 use box_types::{Either, Input, Instant, Machine, Output};
+use bytes::BytesMut;
 use proto_carlife::cipher::Cipher;
 use proto_carlife::head_unit::MOST_SOUND;
 use proto_carlife::message::{
@@ -26,7 +27,7 @@ use proto_carlife::message::{
     Sound, Spot,
 };
 use proto_carlife::source::{Phone as Known, Picture, Settings, KEYFRAME_SPACING};
-use proto_carlife::wire::Channel;
+use proto_carlife::wire::{self, Channel};
 
 use driving::*;
 
@@ -331,6 +332,33 @@ fn a_box_without_a_private_key_drops_a_phone_that_asks_for_the_public_key_or_han
         );
         assert!(phone.jobs.is_empty(), "没有私钥时没有可交出的计算");
         assert!(phone.open.is_empty(), "六条连接均已关闭");
+    }
+}
+
+#[test]
+fn a_sound_channel_accepts_a_packet_of_sound_and_no_more_whatever_a_picture_may_be() {
+    for channel in [Channel::Media, Channel::Guidance, Channel::Voice] {
+        let ids = message::Sound::on(channel).expect("是声音的通道");
+        let announced = |phone: &mut Phone, length: usize| {
+            let conn = phone.conns[place(channel)].expect("该通道的连接已建立");
+            let mut bytes = BytesMut::new();
+            wire::header(channel, ids.data, 0, length, &mut bytes).expect("可以写出");
+            phone.feed(Input::Below(Either::Left(Notice::Data { conn, bytes })))
+        };
+
+        // 包头声明的长度恰为一包声音的上限：等待正文到齐。
+        let mut phone = Phone::new();
+        phone.greeted();
+        assert_eq!(announced(&mut phone, MOST_SOUND), []);
+
+        // 超出一个字节：连接随即结束，不等待正文。
+        let mut phone = Phone::new();
+        phone.greeted();
+        assert_eq!(
+            notices(&announced(&mut phone, MOST_SOUND + 1)),
+            [SourceNotice::Ended(EndReason::Internal)],
+            "{channel:?}"
+        );
     }
 }
 

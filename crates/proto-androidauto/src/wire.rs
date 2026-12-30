@@ -41,12 +41,12 @@ pub const HEAD: usize = 4;
 pub const LONG_HEAD: usize = 8;
 /// 一帧承载的明文的字节数上限。
 pub const MOST_PAYLOAD: usize = 0x4000;
-/// 一条消息的字节数上限。
+/// 一条消息的字节数上限，也是各通道上尚未到齐的消息合计的字节数上限。
 pub const MOST_MESSAGE: usize = 8 * 1024 * 1024;
 /// 通道号的个数上限：通道号不小于该值的帧不被接受。
 pub const MOST_CHANNELS: u8 = 16;
 
-/// 拼接拆为若干帧的消息所用的块的大小。更长的消息各使用一个与自身等长的块。
+/// 拼接拆为若干帧的消息所用的块的大小。更长的消息所用的内存在它到齐或被放弃之后不再保留。
 const JOIN_BLOCK: usize = 256 * 1024;
 
 /// 帧头。
@@ -170,7 +170,7 @@ pub enum Broken {
     Channel,
     /// 后续的一帧到达时，该通道上没有尚未到齐的消息。
     Orphan,
-    /// 消息的长度超出 [`MOST_MESSAGE`]。
+    /// 消息的长度超出 [`MOST_MESSAGE`]，或各通道上尚未到齐的消息合计超出上限。
     TooLong,
     /// 消息不足以容纳消息号。
     Short,
@@ -181,26 +181,61 @@ struct Join {
     channel: u8,
     /// 消息的各帧拼接于此；块在该通道上第一次出现拆为若干帧的消息时才分配。
     pool: Pool,
-    /// 尚未到齐的消息：它的第一帧的标志，以及已拼接的字节数。
-    arriving: Option<(u8, usize)>,
+    arriving: Option<Arriving>,
+}
+
+/// 尚未到齐的消息。
+#[derive(Clone, Copy)]
+struct Arriving {
+    /// 第一帧的标志。
+    flags: u8,
+    /// 已拼接的字节数。
+    length: usize,
+    /// 按第一帧声明的总长备齐的字节数。
+    ahead: usize,
 }
 
 /// 把收到的各帧还原为消息。
-#[derive(Default)]
+///
+/// 各通道上尚未到齐的消息已拼接的字节合计不超过一个上限，按各条消息的第一帧声明的总长备齐的内存合计
+/// 也不超过该上限：对端在许多条通道上各发来一条消息的开头而不发完时，占用的内存不随通道数增长。
+/// 声明的总长只用于备齐内存；上限之内，一条消息所用的内存在第一帧到达时一次备齐。
 pub struct Assembler {
     /// 出现过拆为若干帧的消息的各条通道。
     joins: Vec<Join>,
+    /// 各通道上尚未到齐的消息合计的字节数上限。
+    most: usize,
+}
+
+impl Default for Assembler {
+    fn default() -> Self {
+        Assembler::new()
+    }
 }
 
 impl Assembler {
+    /// 各通道上尚未到齐的消息合计至多 [`MOST_MESSAGE`] 字节。
     pub fn new() -> Self {
-        Assembler::default()
+        Assembler::holding(MOST_MESSAGE)
+    }
+
+    /// 各通道上尚未到齐的消息合计至多 `most` 字节。
+    pub fn holding(most: usize) -> Self {
+        Assembler {
+            joins: Vec::new(),
+            most,
+        }
+    }
+
+    /// 此后各通道上尚未到齐的消息合计至多 `most` 字节。已拼接的部分不受影响。
+    pub fn hold(&mut self, most: usize) {
+        self.most = most;
     }
 
     /// 各通道上尚未到齐的消息已拼接的字节数之和。
     pub fn pending(&self) -> usize {
         let arriving = self.joins.iter().filter_map(|join| join.arriving);
-        arriving.map(|(_, length)| length).sum()
+        arriving.map(|arriving| arriving.length).sum()
     }
 
     /// 放弃各通道上尚未到齐的消息。
@@ -235,28 +270,43 @@ impl Assembler {
             }
             None => return Err(Broken::Orphan),
         };
+        // 其他各通道上尚未到齐的消息：已拼接的字节合计，以及已占用的内存（备齐的与已拼接的取大者）合计。
+        let others = self.joins.iter().enumerate();
+        let others = others.filter(|(other, _)| *other != index);
+        let (elsewhere, taken) = others
+            .filter_map(|(_, join)| join.arriving)
+            .fold((0_usize, 0_usize), |(joined, taken), other| {
+                (joined + other.length, taken + other.length.max(other.ahead))
+            });
         let join = self.joins.get_mut(index).ok_or(Broken::Orphan)?;
         if head.first() {
             join.discard();
-            join.arriving = Some((head.flags, 0));
-            // 声明的总长只用于一次备齐内存：其后各帧拼接时不必再移动已拼接的部分。
+            // 声明的总长只用于一次备齐内存：其后各帧拼接时不必再移动已拼接的部分。备齐的字节数不超出
+            // 上限中其他各通道尚未占用的部分，各通道备齐的内存合计因此不超过上限。
             let declared = usize::try_from(head.total.unwrap_or(0)).unwrap_or(MOST_MESSAGE);
-            join.pool.reserve(declared.clamp(plain.len(), MOST_MESSAGE));
+            let room = self.most.saturating_sub(taken);
+            let ahead = declared.min(MOST_MESSAGE).min(room).max(plain.len());
+            join.pool.reserve(ahead);
+            join.arriving = Some(Arriving {
+                flags: head.flags,
+                length: 0,
+                ahead,
+            });
         }
-        let (flags, length) = join.arriving.ok_or(Broken::Orphan)?;
-        let length = length + plain.len();
-        if length > MOST_MESSAGE {
+        let arriving = join.arriving.as_mut().ok_or(Broken::Orphan)?;
+        arriving.length += plain.len();
+        let Arriving { flags, length, .. } = *arriving;
+        if length > MOST_MESSAGE || elsewhere + length > self.most {
             join.discard();
             return Err(Broken::TooLong);
         }
         let buffer = join.pool.reserve(plain.len());
         buffer.extend_from_slice(&plain);
         if !head.last() {
-            join.arriving = Some((flags, length));
             return Ok(None);
         }
         let whole = buffer.split().freeze();
-        join.arriving = None;
+        join.settle();
         Message::new(head.channel, flags, whole).map(Some)
     }
 }
@@ -272,7 +322,18 @@ impl Join {
 
     /// 放弃尚未到齐的消息：已拼接的部分不再保留。没有这样的消息时没有已拼接的部分。
     fn discard(&mut self) {
-        self.arriving = None;
         self.pool.reserve(0).clear();
+        self.settle();
+    }
+
+    /// 尚未到齐的消息已到齐或被放弃。它本身或为它备齐的内存长于一个块时，这些内存不留在缓冲池中：
+    /// 缓冲池换为新的，此后仍按块分配。
+    fn settle(&mut self) {
+        let Some(arriving) = self.arriving.take() else {
+            return;
+        };
+        if arriving.length.max(arriving.ahead) > JOIN_BLOCK {
+            self.pool = Pool::new(JOIN_BLOCK);
+        }
     }
 }

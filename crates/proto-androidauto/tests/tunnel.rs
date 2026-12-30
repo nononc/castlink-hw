@@ -8,9 +8,10 @@ use box_types::{Pool, Segments};
 use bytes::BytesMut;
 use proto_androidauto::secure::record::{MOST_OVERHEAD, TAG};
 use proto_androidauto::secure::Suite;
-use proto_androidauto::tunnel::{Fault, Tunnel};
+use proto_androidauto::tunnel::{Fault, Tunnel, MOST_UNSECURED};
 use proto_androidauto::wire::{
-    Broken, Head, Message, FIRST, HEAD, LAST, LONG_HEAD, MOST_PAYLOAD, SEALED, SHARED,
+    Broken, Head, Message, FIRST, HEAD, LAST, LONG_HEAD, MOST_CHANNELS, MOST_PAYLOAD, SEALED,
+    SHARED,
 };
 use support::keys;
 
@@ -329,4 +330,52 @@ fn sending_and_receiving_allocate_nothing_once_under_way() {
         assert_eq!(length, 64 * (40_008 + 1_928));
         assert_eq!(usage.allocations, 0, "{suite:?} {usage:?}");
     }
+}
+
+#[test]
+fn before_the_handshake_a_message_longer_than_the_early_limit_is_refused() {
+    let mut rng = Rng::new(29);
+    let body = rng.bytes(MOST_UNSECURED + 1);
+
+    // 握手完成之前：拆为若干帧的消息合计超出上限时被拒绝，恰在上限之内的被接受。
+    let (mut phone, mut car) = (Tunnel::new(), Tunnel::new());
+    phone.send_plain(0, 1, &[&body[..MOST_UNSECURED - 2]]);
+    let wire = sent(&mut phone);
+    let got = received(&mut car, &wire).expect("在上限之内");
+    assert_eq!(got.len(), 1);
+    phone.send_plain(0, 1, &[&body[..MOST_UNSECURED - 1]]);
+    let wire = sent(&mut phone);
+    assert_eq!(
+        received(&mut car, &wire),
+        Err(Fault::Frame(Broken::TooLong))
+    );
+
+    // 握手完成之后，同样长的消息被接受。
+    let (mut car, mut phone) = secured(Suite::ALL[0]);
+    phone.send(1, false, 1, &[&body]);
+    let wire = sent(&mut phone);
+    let got = received(&mut car, &wire).expect("合乎规则");
+    assert_eq!(got.len(), 1);
+    assert_eq!(got[0].body.len(), body.len());
+}
+
+#[test]
+fn before_the_handshake_openings_on_every_channel_hold_a_block_apiece_whatever_they_declare() {
+    let mut car = Tunnel::new();
+    let mut wire = BytesMut::new();
+    for channel in 0..MOST_CHANNELS {
+        Head {
+            channel,
+            flags: FIRST,
+            length: 8,
+            total: Some(u32::MAX),
+        }
+        .write(&mut wire);
+        wire.extend_from_slice(&[7_u8; 8]);
+    }
+
+    let (got, usage) = measure(|| received(&mut car, &wire));
+    assert_eq!(got, Ok(Vec::new()));
+    // 十六条通道各一个 256 KiB 的块；按声明的总长备齐时是十六条消息的上限。
+    assert!(usage.peak_bytes <= 5 * 1024 * 1024, "{usage:?}");
 }

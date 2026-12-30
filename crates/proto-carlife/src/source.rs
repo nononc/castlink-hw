@@ -82,8 +82,16 @@ use crate::wire::{self, Channel, Decoder, Message};
 const STRIKES: u8 = 3;
 /// 一次连接中的通道数。
 const CHANNELS: usize = Channel::ALL.len();
-/// 手机发来的一条消息的正文的字节数上限。手机发送的最长的消息是画面的一帧。
-const MOST_INBOUND: usize = MOST_PICTURE;
+/// 手机在 `channel` 上发来的一条消息的正文的字节数上限：画面通道上是画面的一帧，三条声音通道上是一包声音，
+/// 命令与触控通道上是包头的长度字段所能表示的最大值。包头声明的长度超出该值时连接结束，
+/// 各条通道上等待到齐的字节因此各有与其内容相称的上限。
+const fn most_inbound(channel: Channel) -> usize {
+    match channel {
+        Channel::Video => MOST_PICTURE,
+        Channel::Media | Channel::Guidance | Channel::Voice => MOST_SOUND,
+        Channel::Command | Channel::Touch => u16::MAX as usize,
+    }
+}
 
 /// 发往手机的各条消息所在的内存池中每个块的字节数。发往手机的最长的消息是麦克风的一段声音。
 const OUTGOING: usize = 64 * 1024;
@@ -487,7 +495,7 @@ impl Source {
         if let Some(slot) = self.link.conns.get_mut(place(channel)) {
             *slot = Some(Conn {
                 id,
-                decoder: Decoder::new(channel, MOST_INBOUND),
+                decoder: Decoder::new(channel, most_inbound(channel)),
                 outbox: Segments::new(),
             });
         }
@@ -1161,7 +1169,7 @@ mod tests {
     fn conn(channel: Channel) -> Option<Conn> {
         Some(Conn {
             id: ConnId(u32::from(channel.number())),
-            decoder: Decoder::new(channel, MOST_INBOUND),
+            decoder: Decoder::new(channel, most_inbound(channel)),
             outbox: Segments::new(),
         })
     }

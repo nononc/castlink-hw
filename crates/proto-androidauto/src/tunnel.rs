@@ -2,7 +2,8 @@
 //!
 //! 车机一侧的状态机与虚拟手机各持有一条，二者只在各自发出、各自读取哪些消息上不同。
 //!
-//! 握手完成之前没有密钥：发出的帧不加密，收到的加密的帧无法解密，视为违反协议。密钥交来之后
+//! 握手完成之前没有密钥：发出的帧不加密，收到的加密的帧无法解密，视为违反协议；此时各通道上尚未到齐的
+//! 消息合计不超过 [`MOST_UNSECURED`]。密钥交来之后
 //! （[`Tunnel::secure`]），此后发出的消息逐帧加密，明确要求不加密的除外（[`Tunnel::send_plain`]：握手的最后
 //! 一段字节、握手完成的通知与对方是否仍在的询问及其答复）。收到的每一帧按帧头中的标志解密或原样采用，
 //! 消息是否经过加密记在消息上，由使用的一方核对。
@@ -22,6 +23,10 @@ use crate::wire::{self, Assembler, Broken, Head, Message, FIRST, LAST, SEALED, S
 
 /// 写出各帧所用的块的大小。
 const BLOCK: usize = 64 * 1024;
+
+/// 握手完成之前，各通道上尚未到齐的消息合计的字节数上限。此前往来的只有版本与握手的各段字节，
+/// 均远小于该值；对端的身份此时尚未经握手确认。
+pub const MOST_UNSECURED: usize = 64 * 1024;
 
 /// 连接上出现的违反协议之处。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -50,7 +55,7 @@ impl Tunnel {
     pub fn new() -> Tunnel {
         Tunnel {
             inbox: Inbox::new(),
-            assembler: Assembler::new(),
+            assembler: Assembler::holding(MOST_UNSECURED),
             opening: None,
             sealing: None,
             pool: Pool::new(BLOCK),
@@ -59,8 +64,10 @@ impl Tunnel {
         }
     }
 
-    /// 握手已经完成：此后发出的消息加密，收到的加密的帧可以解密。
+    /// 握手已经完成：此后发出的消息加密，收到的加密的帧可以解密，尚未到齐的消息合计的上限放宽为
+    /// [`wire::MOST_MESSAGE`]。
     pub fn secure(&mut self, keys: Keys) {
+        self.assembler.hold(wire::MOST_MESSAGE);
         self.sealing = Some(keys.sealing);
         self.opening = Some(keys.opening);
     }

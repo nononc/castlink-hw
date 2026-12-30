@@ -447,7 +447,7 @@ fn arbitrary_frames_are_refused_or_joined_without_holding_more_than_the_limit() 
             Ok(None) => {}
             Err(_) => refused += 1,
         }
-        assert!(assembler.pending() <= usize::from(MOST_CHANNELS) * MOST_MESSAGE);
+        assert!(assembler.pending() <= MOST_MESSAGE);
     }
     assert!(refused > 1_000, "任意的帧中应当有一部分不合规则：{refused}");
 }
@@ -500,4 +500,207 @@ fn the_memory_for_a_long_message_is_made_ready_once_at_its_first_frame() {
     let (short, long) = (joined(2), joined(200));
     assert_eq!(short, long, "{short} 与 {long}");
     assert!(short > 0);
+}
+
+#[test]
+fn messages_arriving_on_several_channels_together_hold_no_more_than_one_message_may() {
+    let chunk = vec![5_u8; MOST_PAYLOAD];
+    let mut assembler = Assembler::new();
+    // 第一条通道上的消息差一帧到上限，第二条通道上的第一帧恰好补足。
+    let full = MOST_MESSAGE / MOST_PAYLOAD;
+    let first = |channel| {
+        head(
+            channel,
+            FIRST,
+            MOST_PAYLOAD as u16,
+            Some(MOST_MESSAGE as u32),
+        )
+    };
+    assert_eq!(
+        assembler.accept(&first(1), BytesMut::from(&chunk[..])),
+        Ok(None)
+    );
+    for _ in 2..full {
+        let middle = head(1, 0, MOST_PAYLOAD as u16, None);
+        assert_eq!(
+            assembler.accept(&middle, BytesMut::from(&chunk[..])),
+            Ok(None)
+        );
+    }
+    assert_eq!(
+        assembler.accept(&first(2), BytesMut::from(&chunk[..])),
+        Ok(None)
+    );
+    assert_eq!(assembler.pending(), MOST_MESSAGE);
+
+    // 第三条通道上再来一条消息的开头：合计超出上限，该条被拒绝，此前两条不受影响。
+    let one_more = head(3, FIRST, 1, Some(2));
+    assert_eq!(
+        assembler.accept(&one_more, BytesMut::from(&[1_u8][..])),
+        Err(Broken::TooLong)
+    );
+    assert_eq!(assembler.pending(), MOST_MESSAGE);
+    for channel in [1, 2] {
+        let got = assembler.accept(&head(channel, LAST, 0, None), BytesMut::new());
+        assert!(matches!(got, Ok(Some(_))), "{got:?}");
+    }
+    assert_eq!(assembler.pending(), 0);
+    // 此前各条到齐之后，第三条通道上的消息可以拼接。
+    assert_eq!(
+        assembler.accept(&one_more, BytesMut::from(&[1_u8][..])),
+        Ok(None)
+    );
+}
+
+#[test]
+fn an_assembler_told_to_hold_less_refuses_what_exceeds_it_until_told_to_hold_more() {
+    let mut assembler = Assembler::holding(100);
+    let opening = head(4, FIRST, 60, Some(120));
+    let closing = head(4, LAST, 60, None);
+    let half = [9_u8; 60];
+
+    assert_eq!(
+        assembler.accept(&opening, BytesMut::from(&half[..])),
+        Ok(None)
+    );
+    assert_eq!(
+        assembler.accept(&closing, BytesMut::from(&half[..])),
+        Err(Broken::TooLong)
+    );
+    assert_eq!(assembler.pending(), 0);
+
+    assembler.hold(120);
+    assert_eq!(
+        assembler.accept(&opening, BytesMut::from(&half[..])),
+        Ok(None)
+    );
+    let got = assembler.accept(&closing, BytesMut::from(&half[..]));
+    assert_eq!(
+        got.map(|message| message.map(|message| message.body.len())),
+        Ok(Some(118))
+    );
+}
+
+/// 拼接所用的块的大小：每条通道第一次出现拆为若干帧的消息时分配一个。
+const BLOCK: usize = 256 * 1024;
+
+#[test]
+fn the_openings_of_messages_on_every_channel_reserve_no_more_than_one_message_may_hold_together() {
+    let mut assembler = Assembler::new();
+    let ((), usage) = measure(|| {
+        for channel in 0..MOST_CHANNELS {
+            let opening = head(channel, FIRST, 8, Some(u32::MAX));
+            let got = assembler.accept(&opening, BytesMut::from(&[7_u8; 8][..]));
+            assert_eq!(got, Ok(None));
+        }
+    });
+
+    // 第一条通道按声明的总长备齐一条消息的上限，其余各条通道各只有一个块；
+    // 各条通道都按声明的总长备齐时是十六条消息的上限。
+    let most = MOST_MESSAGE + usize::from(MOST_CHANNELS) * BLOCK;
+    assert!(usage.peak_bytes <= most, "{usage:?}");
+    assert!(usage.peak_bytes >= MOST_MESSAGE, "{usage:?}");
+}
+
+#[test]
+fn a_message_growing_beside_one_made_ready_in_full_keeps_the_memory_within_a_few_messages() {
+    // 一条通道按声明的总长备齐了上限而只发来开头；另一条通道上的消息因此没有备齐的内存，
+    // 随各帧到达逐步扩充，直至二者已拼接的字节合计到达上限。
+    let chunk = vec![5_u8; MOST_PAYLOAD];
+    let mut assembler = Assembler::new();
+    let ((), usage) = measure(|| {
+        let opening = head(1, FIRST, 8, Some(MOST_MESSAGE as u32));
+        let got = assembler.accept(&opening, BytesMut::from(&chunk[..8]));
+        assert_eq!(got, Ok(None));
+        let opening = head(2, FIRST, MOST_PAYLOAD as u16, Some(MOST_MESSAGE as u32));
+        let got = assembler.accept(&opening, BytesMut::from(&chunk[..]));
+        assert_eq!(got, Ok(None));
+        for _ in 2..MOST_MESSAGE / MOST_PAYLOAD {
+            let middle = head(2, 0, MOST_PAYLOAD as u16, None);
+            let got = assembler.accept(&middle, BytesMut::from(&chunk[..]));
+            assert_eq!(got, Ok(None));
+        }
+        let over = head(2, 0, MOST_PAYLOAD as u16, None);
+        let got = assembler.accept(&over, BytesMut::from(&chunk[..]));
+        assert_eq!(got, Err(Broken::TooLong));
+    });
+
+    // 备齐的一份，以及逐步扩充的一份：扩充所得的容量至多是已拼接的字节数的两倍。
+    assert!(usage.peak_bytes <= 3 * MOST_MESSAGE, "{usage:?}");
+}
+
+#[test]
+fn a_second_long_message_is_made_ready_in_full_once_the_first_has_arrived() {
+    // 为一条长消息备齐的内存在它到齐之后不再计入：其后另一条通道上的长消息仍然一次备齐。
+    let mut rng = Rng::new(41);
+    let whole = message(0, &rng.bytes(100 * MOST_PAYLOAD));
+    let mut assembler = Assembler::new();
+    let mut joined = |channel: u8| {
+        let frames = frames(channel, 0, &whole);
+        let (message, usage) = measure(|| assembled(&mut assembler, frames));
+        assert!(message.is_some());
+        usage.allocations
+    };
+    // 第一条消息另有登记通道的分配，不作比较。
+    joined(1);
+    let (second, third) = (joined(2), joined(3));
+    assert_eq!(second, third, "{second} 与 {third}");
+    // 一次是备齐的内存，一次是替换缓冲池之后的块的登记。
+    assert!(second <= 2, "{second}");
+}
+
+#[test]
+fn the_memory_made_ready_for_a_message_is_not_kept_once_the_message_is_abandoned() {
+    let mut assembler = Assembler::new();
+    let ((), usage) = measure(|| {
+        for _ in 0..4 {
+            let opening = head(6, FIRST, 8, Some(MOST_MESSAGE as u32));
+            let got = assembler.accept(&opening, BytesMut::from(&[7_u8; 8][..]));
+            assert_eq!(got, Ok(None));
+        }
+        assembler.clear();
+    });
+
+    // 同一通道上相继的各条消息各备齐一次，前一条的内存随它被放弃而释放。
+    assert!(usage.peak_bytes <= MOST_MESSAGE + BLOCK, "{usage:?}");
+    assert!(usage.retained_bytes <= 256 * 1024, "{usage:?}");
+}
+
+#[test]
+fn the_memory_of_a_message_longer_than_a_block_is_not_kept_once_the_message_is_dropped() {
+    let mut assembler = Assembler::new();
+    let long = message(1, &vec![6_u8; 1024 * 1024]);
+    // 各条通道先各拼接过一条不长的消息：拼接所用的块已经分配。
+    for channel in 0..MOST_CHANNELS {
+        let short = message(1, &vec![6_u8; 2 * MOST_PAYLOAD]);
+        drop(assembled(&mut assembler, frames(channel, 0, &short)));
+    }
+
+    let ((), usage) = measure(|| {
+        for channel in 0..MOST_CHANNELS {
+            let whole = assembled(&mut assembler, frames(channel, 0, &long)).expect("到齐");
+            assert_eq!(whole.body.len(), long.len() - 2);
+        }
+    });
+
+    // 各条通道上为长消息扩充的内存没有留下：留下时合计十余兆字节。
+    assert!(usage.retained_bytes <= 5 * 1024 * 1024, "{usage:?}");
+}
+
+#[test]
+fn the_memory_of_a_message_that_outgrew_the_total_it_declared_is_not_kept_either() {
+    let mut assembler = Assembler::new();
+    let long = message(1, &vec![6_u8; 1024 * 1024]);
+    let ((), usage) = measure(|| {
+        for channel in 0..MOST_CHANNELS {
+            let mut frames = frames(channel, 0, &long);
+            // 第一帧声明的总长远小于消息实际的长度：内存随各帧到达逐步扩充。
+            frames[0].0.total = Some(2);
+            let whole = assembled(&mut assembler, frames).expect("到齐");
+            assert_eq!(whole.body.len(), long.len() - 2);
+        }
+    });
+
+    // 各条通道上扩充所得的内存没有留下：留下时合计十余兆字节。
+    assert!(usage.retained_bytes <= 5 * 1024 * 1024, "{usage:?}");
 }
