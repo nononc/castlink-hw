@@ -1124,15 +1124,42 @@ fn a_keyframe_is_asked_for_periodically_whichever_viewer_plays_segments() {
     assert_eq!(driven.reported(), [keyframe_needed()]);
 }
 
+/// 同 [`plan`]，每秒的帧数不同。
+fn paced(frame_rate: u8) -> Plan {
+    let mut plan = plan();
+    plan.video = Some(VideoPlan {
+        codec: Codec::H264,
+        size: SIZE,
+        frame_rate,
+    });
+    plan
+}
+
+#[test]
+fn the_frames_between_periodic_keyframes_follow_the_frame_rate_of_the_plan() {
+    // 计划由另一个接收端决定时，其中每秒的帧数可以高于本接收端设定的上限。
+    let mut driven = Driven::new();
+    let _watcher = Watcher::join(&mut driven, "mse", None);
+    driven.command(SinkRequest::Start(paced(60)));
+    driven.configure();
+    driven.frame(true);
+    driven.reported();
+
+    // 每秒六十帧时同样取四秒的帧数。
+    for _ in 0..60 * 4 - 1 {
+        driven.frame(false);
+    }
+    assert_eq!(driven.reported(), []);
+    driven.frame(false);
+    assert_eq!(driven.reported(), [keyframe_needed()]);
+}
+
 #[test]
 fn at_a_low_frame_rate_a_keyframe_is_still_asked_for_every_sixty_frames() {
-    let mut driven = Driven::with(Settings {
-        frame_rate: 10,
-        ..settings()
-    });
-    driven.asked();
+    let mut driven = Driven::new();
     let _watcher = Watcher::join(&mut driven, "mse", None);
-    driven.start();
+    driven.command(SinkRequest::Start(paced(10)));
+    driven.configure();
     driven.frame(true);
     driven.reported();
 
