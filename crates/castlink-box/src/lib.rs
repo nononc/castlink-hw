@@ -432,7 +432,8 @@ impl Assembly<'_> {
                 &easyconn::CABLE,
                 &outlet,
             )?;
-            let converting = sharing(source, easyconn::wired(toward_car), watched);
+            let toward_car = easyconn::wired(entropy()?, toward_car);
+            let converting = sharing(source, toward_car, watched);
             let supervised = supervise(converting, Policy::default());
             let machine = discoverable(consoled(supervised, shown, config.page, bonding), seed);
             let ports = (((equipment.toward_phone, (cable, viewers)), console), found);

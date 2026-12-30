@@ -13,7 +13,8 @@
 //!   设备不具备低功耗蓝牙与无线网络的客户端一侧时（[`sought`]），二者以缺席的一层代替：车机只由查找得知，
 //!   例如它自行连接转接盒的热点之后；下方相应的两处没有边界。
 //! - 经 USB 线缆传输时（[`wired`]），车机经 USB 上的复用通道连接转接盒上的端口：亿连扮演手机的状态机叠在
-//!   复用通道的设备一侧之上，下方是 USB 功能，上方是接收端的边界。
+//!   线缆上的设备一侧（[`crate::cable`]：复用通道，其上是车机先行核对设备所用的配对服务）之上，
+//!   下方是 USB 功能，上方是接收端的边界。
 //!
 //! 各种传输方式下，亿连扮演手机的状态机及其设定相同。
 //!
@@ -29,7 +30,6 @@ use box_model::endpoint::SinkEnd;
 use box_supervisor::Usher;
 use box_types::{Beside, Control, Lookup, Machine, Merged, Missing, Passthrough, Stack, Station};
 use link_mdns::browser::Browser;
-use link_usbmux::device::Device;
 use proto_easyconn::approach::{self, Approach};
 use proto_easyconn::ble::message::AccessPoint;
 use proto_easyconn::ble::negotiator::{self, Negotiator};
@@ -38,6 +38,7 @@ use proto_easyconn::invite::{self, Inviter};
 use proto_easyconn::probe::Prober;
 use proto_easyconn::sink::{self, Sink};
 
+use crate::cable::{self, Tethered};
 use crate::facing::{Facing, Telling};
 
 pub use describe::describe;
@@ -145,19 +146,19 @@ pub fn sought(package: &str, settings: sink::Settings) -> Sought {
 }
 
 /// 经 USB 线缆传输时，USB 功能向车机呈现的接口。
-pub const CABLE: box_types::usb::Interface = link_usbmux::device::INTERFACE;
+pub const CABLE: box_types::usb::Interface = cable::INTERFACE;
 
-/// 亿连扮演手机的状态机叠在 USB 上的复用通道的设备一侧之上。
-pub type Wired = Stack<Device, Sink>;
+/// 亿连扮演手机的状态机叠在线缆上的设备一侧之上。
+pub type Wired = Stack<Tethered, Sink>;
 
-/// 组装经 USB 线缆传输时朝车机的一侧。`settings` 是对车机扮演手机时的设定，其中连接所经的介质
-/// 一律按有线对待：判定车机掉线的时限等随介质而定。
-pub fn wired(settings: sink::Settings) -> Wired {
+/// 组装经 USB 线缆传输时朝车机的一侧。`key` 是生成设备的公钥所用的随机字节（见 [`cable::tethered`]）；
+/// `settings` 是对车机扮演手机时的设定，其中连接所经的介质一律按有线对待：判定车机掉线的时限等随介质而定。
+pub fn wired(key: [u8; cable::KEY], settings: sink::Settings) -> Wired {
     let settings = sink::Settings {
         medium: Medium::Wired,
         ..settings
     };
-    Stack::new(Device::new(), Sink::new(settings))
+    Stack::new(cable::tethered(key), Sink::new(settings))
 }
 
 impl Telling for Sink {

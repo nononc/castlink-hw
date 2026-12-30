@@ -200,6 +200,7 @@ dependencies = [
  "bytes",
  "link-http",
  "link-iap2",
+ "link-lockdown",
  "link-mdns",
  "link-usbmux",
  "proto-androidauto",

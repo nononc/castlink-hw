@@ -15,6 +15,7 @@ browser-receiver.workspace = true
 bytes.workspace = true
 link-http.workspace = true
 link-iap2.workspace = true
+link-lockdown.workspace = true
 link-mdns.workspace = true
 link-usbmux.workspace = true
 proto-androidauto.workspace = true

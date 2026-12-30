@@ -14,6 +14,7 @@ use box_conformance::model::video::Size;
 use box_conformance::suite::{self, Joined};
 use box_conformance::tone::{is_tone, tone};
 use box_runtime::browser::{self, sharing, Shared};
+use box_runtime::cable;
 use box_runtime::carlife;
 use box_runtime::carplay::{direct, Direct};
 use box_runtime::carplay_carlife::{converter, wired, wireless, Converter, Wired};
@@ -28,6 +29,7 @@ use box_types::datagram::{self, Datagrams};
 use box_types::stream::{self, Streams};
 use box_types::{Beside, Either, Instant, Machine, Output, Passthrough, Stack, Strict};
 use bytes::Bytes;
+use link_lockdown::host::Host as Preflight;
 use link_usbmux::host::Host;
 use proto_carlife::beacon;
 use proto_carlife::head_unit::{Awaiting, HeadUnit, Manner};
@@ -182,6 +184,8 @@ fn the_box_recovers_after_damaged_data_and_cut_connections() {
 
 /// USB 线缆在仿真中占用的端口。
 const CABLE: u16 = 9;
+/// 生成设备的公钥所用的字节。
+const MATERIAL: [u8; cable::KEY] = [0x6B; cable::KEY];
 
 /// 仿真中接在转接盒下方的各个端口：朝手机的字节流与数据报、配对记录的存放处与配件身份、通向车机的 USB 线缆。
 type WiredPorts = Beside<Beside<Passthrough<Full>, Shelved>, Cable>;
@@ -192,17 +196,19 @@ fn cabled(_phone: IpAddr, _car: IpAddr) -> Stack<WiredPorts, Wired> {
         Beside::new(Passthrough::new(), shelved()),
         Cable::new(CABLE),
     );
-    Stack::new(ports, wired(carplay(), paired(), carlife()))
+    Stack::new(ports, wired(carplay(), paired(), MATERIAL, carlife()))
 }
 
-/// 车机在 USB 线缆的主机一端：虚拟主机经线缆连接转接盒，虚拟 CarLife 车机经它连接转接盒上的端口。
-fn plugged(boxed: IpAddr) -> Stack<Host, HeadUnit> {
+/// 车机在 USB 线缆的主机一端：虚拟主机经线缆连接转接盒，先在配对服务的端口上预检；
+/// 预检通过之后，虚拟 CarLife 车机才经它连接转接盒上的端口。
+fn plugged(boxed: IpAddr) -> Stack<Stack<Host, Preflight>, HeadUnit> {
     let manner = Manner {
         medium: Medium::Multiplexed,
         ..Manner::default()
     };
+    let host = Host::new(SocketAddr::new(boxed, CABLE));
     Stack::new(
-        Host::new(SocketAddr::new(boxed, CABLE)),
+        Stack::new(host, Preflight::new()),
         HeadUnit::new(boxed, manner),
     )
 }
@@ -1013,7 +1019,7 @@ fn the_medium_toward_the_car_follows_how_it_is_reached_whatever_the_settings_say
 
     let over_the_air = carlife::wireless(None, told(Medium::Multiplexed));
     assert_eq!(over_the_air.sink().settings().medium, Medium::Network);
-    let on_the_cable = carlife::wired(told(Medium::Network));
+    let on_the_cable = carlife::wired(MATERIAL, told(Medium::Network));
     assert_eq!(on_the_cable.sink().settings().medium, Medium::Multiplexed);
     // 其余各项取自给出的设定。
     let slow = carlife::Settings {
@@ -1028,7 +1034,10 @@ fn the_medium_toward_the_car_follows_how_it_is_reached_whatever_the_settings_say
         medium: Medium::Multiplexed,
         ..slow
     };
-    assert_eq!(carlife::wired(cabled.clone()).sink().settings(), &cabled);
+    assert_eq!(
+        carlife::wired(MATERIAL, cabled.clone()).sink().settings(),
+        &cabled
+    );
 }
 
 #[test]

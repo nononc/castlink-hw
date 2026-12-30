@@ -5,6 +5,7 @@
 //!   朝手机的一侧见 [`carplay`]、[`androidauto`] 与 [`carlife_host`]，第一种的手机可以经配件通道邀请；
 //!   朝车机的一侧见 [`easyconn`] 与 [`carlife`]，前者的车机可以经邀请接入）。组装的结果仍是不做 I/O 的状态机：下方是它用到的各个端口的
 //!   边界的合并，上方是会话的命令与事件。同一台状态机既可以放入仿真，也可以接到真实的端口上。
+//! - 线缆（[`cable`]）：车机经 USB 线缆接入时，复用通道与配对服务的设备一侧，各协议共用。
 //! - 热点（[`hotspot`]）：转接盒自身提供的热点，同一份内容交给手机与车机。
 //! - 发现（[`discovery`]）：在网络上公布服务的状态机与转接盒并排，手机据此找到转接盒。
 //! - 浏览器接收端（[`browser`]）：与朝车机的一侧并排，二者同时接收：投屏按车机的要求进行，浏览器观看同一路画面。
@@ -20,6 +21,7 @@ pub mod androidauto;
 pub mod androidauto_carlife;
 pub mod androidauto_easyconn;
 pub mod browser;
+pub mod cable;
 pub mod carlife;
 pub mod carlife_easyconn;
 pub mod carlife_host;

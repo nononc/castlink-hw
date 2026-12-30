@@ -14,6 +14,7 @@ use box_session::{assemble, Assembled};
 use proto_carplay::pairing::Phones;
 use proto_carplay::receiver::{self, Receiver};
 
+use crate::cable;
 use crate::carlife::{self, Sink};
 
 /// CarPlay 接入、CarLife 接出的转接盒。
@@ -33,10 +34,16 @@ pub fn converter(
 /// CarPlay 接入、CarLife 经 USB 线缆接出的转接盒。
 pub type Wired = Assembled<Receiver, carlife::Wired>;
 
-/// 组装一台 CarPlay 接入、CarLife 经 USB 线缆接出的转接盒。各项同 [`converter`]；
-/// 下方朝车机的一处是 USB 功能。
-pub fn wired(carplay: receiver::Settings, phones: Phones, carlife: carlife::Settings) -> Wired {
-    assemble(Receiver::new(carplay, phones), carlife::wired(carlife))
+/// 组装一台 CarPlay 接入、CarLife 经 USB 线缆接出的转接盒。`key` 是生成设备的公钥所用的随机字节
+/// （见 [`crate::cable::tethered`]），其余各项同 [`converter`]；下方朝车机的一处是 USB 功能。
+pub fn wired(
+    carplay: receiver::Settings,
+    phones: Phones,
+    key: [u8; cable::KEY],
+    carlife: carlife::Settings,
+) -> Wired {
+    let source = Receiver::new(carplay, phones);
+    assemble(source, carlife::wired(key, carlife))
 }
 
 /// CarPlay 接入、CarLife 经 Wi‑Fi 接出的转接盒：车机由转接盒发出的数据报找到转接盒。

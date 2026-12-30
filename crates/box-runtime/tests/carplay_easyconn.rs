@@ -4,7 +4,8 @@
 //! 手机先在网络上找到转接盒，再按找到的地址与端口接入；
 //! 手机须经配件通道邀请才发起连接时，在配件通道上被邀请之后接入并投屏，转接盒断电后重新上电时再次被邀请；
 //! 邀请失效之后才来的手机留在门外，配件通道再次发出邀请之后才被接纳；
-//! 车机经 USB 线缆上的复用通道接入时，同样通过成对端点的一致性场景；
+//! 车机经 USB 线缆上的复用通道接入时，同样通过成对端点的一致性场景：车机一侧的主机先与转接盒配对，
+//! 此后车机才连接转接盒上的端口；
 //! 转接盒与车机尚不在同一网络时，先经低功耗蓝牙向车机请求热点并加入，再邀请车机；
 //! 两侧均经邀请、车机的网络经蓝牙商定时，不论链路的状况如何，投屏无需任何命令即开始；
 //! 手机打开的每一路声音为运行日志说明一次，不论它打开多少次。
@@ -17,6 +18,7 @@ use box_conformance::model::peer::{CarCommand, CarEvent, PhoneCommand, PhoneEven
 use box_conformance::model::video::Size;
 use box_conformance::suite::{self, Joined};
 use box_conformance::tone::{is_tone, tone};
+use box_runtime::cable;
 use box_runtime::carplay::{self, service, Wireless, IDENTITY, PHONES};
 use box_runtime::carplay_easyconn::{converter, hosting, inviting, seeking, Converter, Radios};
 use box_runtime::discovery::{self, discoverable, Discoverable, Responder};
@@ -38,6 +40,7 @@ use box_types::stream::Streams;
 use box_types::{Beside, Both, Either, Machine, Nothing, Passthrough, Stack};
 use link_iap2::accessory::Wifi;
 use link_iap2::phone as channel;
+use link_lockdown::host::{Exit, Host as Preflight};
 use link_mdns::browser::Browser;
 use link_usbmux::host::Host;
 use proto_carplay::info;
@@ -1485,21 +1488,36 @@ const CABLE: u16 = 9;
 /// 仿真中接在转接盒下方的各个端口：朝手机的字节流与数据报、配对记录的存放处、通向车机的 USB 线缆。
 type WiredPorts = Beside<Beside<Passthrough<Full>, Shelved>, Cable>;
 
+/// 生成设备的公钥所用的字节。
+const MATERIAL: [u8; cable::KEY] = [0x6B; cable::KEY];
+
 /// CarPlay 接入、亿连经 USB 线缆接出的转接盒。
-fn wired(
-    _phone: IpAddr,
-    _car: IpAddr,
-) -> Stack<WiredPorts, box_runtime::session::Assembled<receiver::Receiver, easyconn::Wired>> {
+type WiredBox =
+    Stack<WiredPorts, box_runtime::session::Assembled<receiver::Receiver, easyconn::Wired>>;
+
+fn wired(_phone: IpAddr, _car: IpAddr) -> WiredBox {
     let ports = Beside::new(
         Beside::new(Passthrough::new(), shelved()),
         Cable::new(CABLE),
     );
     let source = receiver::Receiver::new(carplay(), paired());
-    Stack::new(ports, assemble(source, easyconn::wired(easyconn())))
+    Stack::new(
+        ports,
+        assemble(source, easyconn::wired(MATERIAL, easyconn())),
+    )
 }
 
-/// 车机在 USB 线缆的主机一端：虚拟主机经线缆连接转接盒，虚拟亿连车机经它连接转接盒上的端口。
-fn plugged(boxed: IpAddr) -> Stack<Host, Stack<Car, head_unit::Interpreter>> {
+/// 车机在 USB 线缆的主机一端：虚拟主机经线缆连接转接盒，先在配对服务的端口上预检；
+/// 预检通过之后，虚拟亿连车机才经它连接转接盒上的端口。
+type Plugged = Stack<Stack<Host, Preflight>, Stack<Car, head_unit::Interpreter>>;
+
+fn plugged(boxed: IpAddr) -> Plugged {
+    let host = Host::new(SocketAddr::new(boxed, CABLE));
+    Stack::new(Stack::new(host, Preflight::new()), car(boxed))
+}
+
+/// 主机不做预检的车机：虚拟亿连车机经复用通道直接连接转接盒上的端口。
+fn unchecked(boxed: IpAddr) -> Stack<Host, Stack<Car, head_unit::Interpreter>> {
     Stack::new(Host::new(SocketAddr::new(boxed, CABLE)), car(boxed))
 }
 
@@ -1515,6 +1533,49 @@ fn a_phone_and_a_car_on_a_usb_cable_are_joined_through_the_box() {
             width: 1904,
             height: 672,
         }
+    );
+    // 主机不做预检时同样如此：配对服务不妨碍直接连接其余端口的主机。
+    assert_eq!(joined, suite::pair(plain_phone, unchecked, wired));
+}
+
+#[test]
+fn the_host_of_the_car_pairs_with_the_box_first_and_only_starts_a_session_when_it_returns() {
+    let mut sim = Sim::new(23);
+    let at = Sim::nth_address(0);
+    let boxed = sim.add_node("box", wired(Sim::nth_address(2), Sim::nth_address(1)));
+    let car = sim.add_node("car", plugged(at));
+    let phone = sim.add_node("phone", phone(at));
+    sim.command(boxed, Command::Start);
+    sim.command(car, CarCommand::Arrive);
+    sim.command(phone, PhoneCommand::Join);
+    sim.run_for(Duration::from_secs(2));
+
+    // 投屏已开始：车机是在主机与转接盒配对之后接入的。
+    let started = suite::session_events(&mut sim, boxed);
+    assert!(
+        matches!(started.as_slice(), [Event::Started(_)]),
+        "{started:?}"
+    );
+    let preflight = sim.machine(car).lower().upper();
+    assert_eq!(preflight.last(), Some(Ok(Exit::Paired)));
+    assert_eq!(preflight.runs(), 1);
+
+    // 线缆被拔出又接入：投屏结束，手机随之离开。两侧再次接入时，主机凭保存的配对记录只开始会话，
+    // 车机随后接入，投屏重新开始。
+    let cable = sim.links().into_iter().find(|link| link.port == CABLE);
+    sim.reset_link(cable.expect("线缆已接通").id);
+    sim.run_for(Duration::from_secs(1));
+    sim.command(boxed, Command::Start);
+    sim.command(car, CarCommand::Arrive);
+    sim.command(phone, PhoneCommand::Join);
+    sim.run_for(Duration::from_secs(10));
+
+    let preflight = sim.machine(car).lower().upper();
+    assert_eq!(preflight.last(), Some(Ok(Exit::Session)));
+    let events = suite::session_events(&mut sim, boxed);
+    assert!(
+        matches!(events.last(), Some(Event::Started(_))),
+        "{events:?}"
     );
 }
 
@@ -1533,7 +1594,7 @@ fn toward_a_car_on_a_usb_cable_the_medium_is_wired_whatever_the_settings_say() {
         ..sink::Settings::default()
     };
 
-    let facing = easyconn::wired(given);
+    let facing = easyconn::wired(MATERIAL, given);
 
     // 判定车机掉线的时限等随介质而定；其余各项设定原样采用。
     let settings = facing.sink().settings();
