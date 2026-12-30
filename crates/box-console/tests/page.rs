@@ -346,6 +346,9 @@ fn the_script_of_the_page_is_fetched_separately_and_every_page_refers_to_it() {
     ] {
         assert!(html.contains("<script src=\"/script.js\" defer></script>"));
         assert_eq!(html.matches("<script").count(), 1);
+        // 脚本写出提示与说明连接中断的两处；不运行脚本时二者均不显示。
+        assert!(html.contains("<div id=\"toast\" role=\"status\" aria-live=\"polite\"></div>"));
+        assert!(html.contains("<p class=\"callout t-warn wide\" id=\"lost\" role=\"alert\">"));
         assert!(!html.contains("onclick") && !html.contains("onsubmit"));
     }
 }
@@ -1027,8 +1030,11 @@ fn the_journal_page_lists_what_was_noted_newest_first_with_the_time_of_each_line
     let html = journal(&mut page, at(0));
     assert!(listed(&html).is_empty(), "{html}");
     assert!(html.contains("<span class=\"tag\" id=\"count\">0 行</span>"));
-    assert!(html.contains("尚无内容"));
+    assert!(html.contains("<p class=\"empty\" id=\"empty\">尚无内容。</p>"));
     assert!(!html.contains("<form"));
+    // 暂停的按钮只在浏览器运行脚本时显示。
+    assert!(html.contains("<button type=\"button\" class=\"quiet js-only\" id=\"pause\">"));
+    assert!(STYLE.contains("#lost,.js-only{display:none}"));
 
     note(
         &mut page,
