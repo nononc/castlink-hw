@@ -15,8 +15,9 @@
 //! 失败与暂缓（[`Policy`]）：画面开始送达之后不足 `settled` 即结束，投屏已开始而画面始终没有送达即结束，
 //! 或尚未开始即因两侧无法协商一致而结束，计为一次失败。失败之后暂缓的时长自 `rest` 起，连续失败时逐次加倍，
 //! 至多 `most_rest`。画面送达满 `settled` 之后结束时，连续失败的次数清零。两侧尚未到齐时其中一侧离开，
-//! 没有开始过投屏：既不计为失败，也不清零。对端主动要求停止（[`EndReason::Requested`]）、或另一个接收端
-//! 取代了正在接收的一方（[`EndReason::Superseded`]）而结束时不计为失败，画面送达未满 `settled` 时也不清零。
+//! 会话不报告结束（见 `box_session`），监督器只得知该侧不再可以投屏。
+//! 对端主动要求停止（[`EndReason::Requested`]）、或另一个接收端取代了正在接收的一方
+//! （[`EndReason::Superseded`]）而结束时不计为失败，画面送达未满 `settled` 时也不清零。
 //!
 //! 状态（[`Status`]）：所处的阶段，画面是否在送达，两侧的对端各自是否已经可以投屏，最近一次结束的原因与来源，
 //! 连续失败的次数。
@@ -179,10 +180,8 @@ impl Supervisor {
             // 对端主动要求停止、接收的一方更换均不是失败。
             _ if matches!(reason, EndReason::Requested | EndReason::Superseded) => false,
             Some(settled) => !settled,
-            // 已开始而画面始终没有送达，或尚未开始即无法协商一致。
-            None => {
-                self.status.phase == Phase::Projecting || reason == EndReason::NegotiationFailed
-            }
+            // 已开始而画面始终没有送达，或尚未开始即无法协商一致：会话在投屏开始之前只因后者报告结束。
+            None => true,
         };
         if failed {
             self.status.failures += 1;

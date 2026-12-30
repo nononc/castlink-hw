@@ -362,35 +362,6 @@ fn rests_double_with_each_failure_in_a_row_up_to_the_longest() {
 }
 
 #[test]
-fn a_side_leaving_before_any_projection_started_neither_counts_nor_clears_the_failures() {
-    let (mut driven, _, _) = Driven::new();
-    driven.told(at(0), ready(Side::Sink, true));
-    driven.told(at(0), ready(Side::Source, true));
-    driven.ends(at(0), NO_MATCH);
-    driven.tick(at(1_000));
-
-    // 手机到来后又离开，车机一直不在：立即再次要求开始，连续失败的次数不变。
-    driven.told(at(2_000), ready(Side::Source, true));
-    let phone_left = (EndReason::PeerClosed, Origin::Side(Side::Source));
-    let (asked, statuses) = driven.told(at(3_000), ended(phone_left.0, phone_left.1));
-    assert_eq!(asked, [Asked::Start]);
-    let waiting = Status {
-        ended: Some(phone_left),
-        failures: 1,
-        ..status(Phase::Waiting, true, false)
-    };
-    assert_eq!(statuses, [waiting]);
-
-    // 下一次失败在此前的次数之上累计：暂缓 2 秒。
-    driven.told(at(3_000), ready(Side::Source, false));
-    driven.told(at(4_000), ready(Side::Sink, true));
-    driven.told(at(4_000), ready(Side::Source, true));
-    driven.told(at(4_000), started());
-    driven.ends(at(5_000), CAR_LEFT);
-    assert_eq!(driven.next_wake(), Some(at(7_000)));
-}
-
-#[test]
 fn a_projection_that_settles_clears_the_failures() {
     let mut driven = Driven::projecting(at(0));
     driven.ends(at(100), CAR_LEFT);
