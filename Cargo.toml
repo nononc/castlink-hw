@@ -28,6 +28,7 @@ members = [
     "crates/link-usbmux",
     "crates/ble-central",
     "crates/ble-bluez",
+    "crates/hci-socket",
     "crates/mfi-identity",
     "crates/box-bench",
     "crates/box-conformance",

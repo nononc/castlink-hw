@@ -26,7 +26,7 @@ pub struct Rule {
 pub const TEST_SUPPORT: &[&str] = &["box-sim", "box-budget", "box-conformance"];
 
 /// 允许使用不安全代码的 crate。其余 crate 的源码与用例中不得出现该关键字。
-pub const UNSAFE_ALLOWED: &[&str] = &["box-budget"];
+pub const UNSAFE_ALLOWED: &[&str] = &["box-budget", "hci-socket"];
 
 /// 解析对端数据的 crate 对非测试代码拒绝的 clippy 检查项：下标与切片越界、对空值与错误取值、
 /// 显式 panic、可能截断的整数转换。对端发来的任何字节因此都不会使这些 crate panic。
@@ -148,6 +148,8 @@ pub const RULES: &[Rule] = &[
     outside("adapters-linux", &["box-types", "box-ports"]),
     outside("ble-central", &["box-types", "box-ports"]),
     outside("ble-bluez", &["box-types", "box-ports", "ble-central"]),
+    // 直接与蓝牙控制器往来的套接字：只包含没有安全写法的系统调用，不依赖工作区内的其他 crate。
+    outside("hci-socket", &[]),
     outside("mfi-identity", &["box-types", "box-ports"]),
     outside("box-sim", &["box-types", "box-model", "box-ports"]),
     outside("box-budget", &[]),
@@ -183,6 +185,7 @@ pub const RULES: &[Rule] = &[
             "box-runtime",
             "adapters-linux",
             "ble-bluez",
+            "hci-socket",
             "mfi-identity",
         ],
     ),
