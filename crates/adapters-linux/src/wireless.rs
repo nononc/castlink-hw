@@ -39,6 +39,10 @@ const ADDRESS_WITHIN: Duration = Duration::from_secs(30);
 /// 等待取得地址期间，相邻两次读取路由表的间隔。
 const RECHECK: Duration = Duration::from_millis(250);
 
+/// 一次加入之内，连续多少次扫描没有找到热点即判定未能加入。控制接口在每次扫描没有找到之后
+/// 隔一段时间（不另行配置时为 5 秒）再次扫描：热点刚开设、或一次扫描漏过它时，其后的扫描仍会找到。
+const ABSENT_SCANS: u32 = 3;
+
 /// 路由表中表示该项为通往网关的一位（`RTF_GATEWAY`）。
 const GATEWAY_FLAG: u32 = 0x2;
 
@@ -52,8 +56,10 @@ enum Event {
     Connected,
     /// 与热点断开。
     Disconnected,
-    /// 未能加入：认证被拒、密码不符，或该热点不存在。
+    /// 未能加入：关联或认证被拒、密码不符。
     Rejected,
+    /// 一次扫描中没有找到该热点。
+    Absent,
     /// 其他事件，不据此行事。
     Other,
 }
@@ -72,9 +78,10 @@ fn classify(message: &str) -> Event {
     } else if message.contains("CTRL-EVENT-SSID-TEMP-DISABLED")
         || message.contains("CTRL-EVENT-ASSOC-REJECT")
         || message.contains("CTRL-EVENT-AUTH-REJECT")
-        || message.contains("CTRL-EVENT-NETWORK-NOT-FOUND")
     {
         Event::Rejected
+    } else if message.contains("CTRL-EVENT-NETWORK-NOT-FOUND") {
+        Event::Absent
     } else {
         Event::Other
     }
@@ -215,8 +222,8 @@ impl Drop for Control {
 enum State {
     /// 既未在加入，也未加入任何热点。
     Idle,
-    /// 正在加入，尚未连接上热点。
-    Joining,
+    /// 正在加入，尚未连接上热点。`absent` 是自开始加入或上一次连接上热点以来，没有找到热点的扫描的次数。
+    Joining { absent: u32 },
     /// 已连接上热点，尚未得出地址的结论。自 `since` 起等待，在 `next` 再次读取路由表；
     /// `configured` 表示上一次读取时该接口已有路由而没有默认路由。
     Associated {
@@ -239,9 +246,11 @@ enum State {
 ///   仍没有任何路由的，令控制接口断开并报告未能加入。路由表无法读取时无从得知地址：连接上热点即报告
 ///   已加入，没有网关。
 /// - 路由表中的内容由操作系统维护：此前所在的网络留下的路由在操作系统清除之前同样会被读到。
-/// - 认证被拒、密码不符、热点不存在（`CTRL-EVENT-SSID-TEMP-DISABLED`、`-ASSOC-REJECT`、`-AUTH-REJECT`、
-///   `-NETWORK-NOT-FOUND`）报告未能加入。尚未报告已加入期间的断开不作结果：切换热点时会先与原热点断开，
-///   连接上之后又断开的，由控制接口重新连接。
+/// - 关联或认证被拒、密码不符（`CTRL-EVENT-SSID-TEMP-DISABLED`、`-ASSOC-REJECT`、`-AUTH-REJECT`）时，
+///   令控制接口断开并报告未能加入。控制接口在被拒之后自行重试：不令其断开时，它此后仍可能连接上该热点。
+/// - 一次扫描没有找到热点（`CTRL-EVENT-NETWORK-NOT-FOUND`）不作结果，控制接口随后再次扫描。
+///   一次加入之内连续三次扫描均没有找到时，令控制接口断开并报告未能加入；连接上热点之后重新计数。
+/// - 尚未报告已加入期间的断开不作结果：切换热点时会先与原热点断开，连接上之后又断开的，由控制接口重新连接。
 /// - 已加入之后断开（`CTRL-EVENT-DISCONNECTED`）报告热点已不再可用。
 /// - 再次要求加入、或要求离开时，此前加入的或正在加入的先行放弃：其结果不再报告，
 ///   此前到达而尚未处理的事件一并丢弃。
@@ -294,7 +303,7 @@ impl Wireless {
     fn join(&mut self, ssid: &str, password: Option<&str>) {
         self.abandon();
         match self.configure(ssid, password) {
-            Ok(()) => self.state = State::Joining,
+            Ok(()) => self.state = State::Joining { absent: 0 },
             Err(()) => self.notices.push_back(Notice::Failed),
         }
     }
@@ -335,6 +344,13 @@ impl Wireless {
         let _ = self.control.command("REMOVE_NETWORK all");
     }
 
+    /// 未能加入：令控制接口断开，使其不再尝试，然后报告。
+    fn fail(&mut self) {
+        self.state = State::Idle;
+        self.release();
+        self.notices.push_back(Notice::Failed);
+    }
+
     /// 已加入：报告一次，连同网关。
     fn joined(&mut self, gateway: Option<Ipv4Addr>) {
         self.state = State::Joined;
@@ -357,9 +373,7 @@ impl Wireless {
             // 地址已取得，隔了一次读取仍没有默认路由：该网络不提供网关。
             self.joined(None);
         } else if expired {
-            self.state = State::Idle;
-            self.release();
-            self.notices.push_back(Notice::Failed);
+            self.fail();
         } else {
             let next = now + RECHECK;
             let configured = found.configured;
@@ -392,12 +406,19 @@ impl Wireless {
     /// 处理一条事件：按当前的进展给出报告。
     fn observe(&mut self, event: Event) {
         match (self.state, event) {
-            (State::Joining, Event::Connected) => self.address(Monotonic::now(), false),
+            (State::Joining { .. }, Event::Connected) => self.address(Monotonic::now(), false),
             // 连接上之后、取得地址之前断开：由控制接口重新连接，届时重新等待地址。
-            (State::Associated { .. }, Event::Disconnected) => self.state = State::Joining,
-            (State::Joining | State::Associated { .. }, Event::Rejected) => {
-                self.state = State::Idle;
-                self.notices.push_back(Notice::Failed);
+            (State::Associated { .. }, Event::Disconnected) => {
+                self.state = State::Joining { absent: 0 };
+            }
+            (State::Joining { .. } | State::Associated { .. }, Event::Rejected) => self.fail(),
+            (State::Joining { absent }, Event::Absent) => {
+                let absent = absent + 1;
+                if absent < ABSENT_SCANS {
+                    self.state = State::Joining { absent };
+                } else {
+                    self.fail();
+                }
             }
             (State::Joined, Event::Disconnected) => {
                 self.state = State::Idle;
@@ -562,7 +583,15 @@ wlan0\t00000000\t00000000\tZZZZ\n";
             classify("<3>CTRL-EVENT-SSID-TEMP-DISABLED id=0 reason=WRONG_KEY"),
             Event::Rejected
         );
-        assert_eq!(classify("<3>CTRL-EVENT-NETWORK-NOT-FOUND"), Event::Rejected);
+        assert_eq!(
+            classify("<3>CTRL-EVENT-ASSOC-REJECT bssid=aa:bb status_code=17"),
+            Event::Rejected
+        );
+        assert_eq!(
+            classify("<3>CTRL-EVENT-AUTH-REJECT aa:bb auth_type=0 status_code=1"),
+            Event::Rejected
+        );
+        assert_eq!(classify("<3>CTRL-EVENT-NETWORK-NOT-FOUND"), Event::Absent);
         assert_eq!(classify("<3>CTRL-EVENT-SCAN-STARTED"), Event::Other);
     }
 }

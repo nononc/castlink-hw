@@ -23,6 +23,9 @@ const CONNECTED: &str = "<3>CTRL-EVENT-CONNECTED - Connection to aa:bb:cc:00:00:
 const DISCONNECTED: &str = "<3>CTRL-EVENT-DISCONNECTED bssid=aa:bb:cc:00:00:01 reason=3";
 const WRONG_KEY: &str =
     "<3>CTRL-EVENT-SSID-TEMP-DISABLED id=0 ssid=\"CarAP-1234\" reason=WRONG_KEY";
+const ASSOC_REJECT: &str = "<3>CTRL-EVENT-ASSOC-REJECT bssid=aa:bb:cc:00:00:01 status_code=17";
+/// 一次扫描中没有找到所配置的热点。
+const NOT_FOUND: &str = "<3>CTRL-EVENT-NETWORK-NOT-FOUND";
 /// 不引出任何报告的事件。
 const SCANNING: &str = "<3>CTRL-EVENT-SCAN-STARTED";
 
@@ -264,6 +267,12 @@ impl Bench {
         }
     }
 
+    /// 至此收到的最后两条命令令控制接口断开并清除配置的网络。
+    fn has_left(&self) {
+        let seen = self.fake.seen();
+        assert_eq!(seen[seen.len() - 2..], ["DISCONNECT", "REMOVE_NETWORK all"]);
+    }
+
     /// 一段时间之内没有任何报告。
     fn stays_silent(&mut self) {
         let deadline = Instant::now() + Duration::from_millis(150);
@@ -406,9 +415,7 @@ fn without_an_address_within_the_limit_the_join_fails_and_the_hotspot_is_left() 
 
     assert_eq!(bench.notice(), Notice::Failed);
     assert!(connected.elapsed() >= limit, "时限之前不应当判定未能加入");
-    // 令控制接口断开，并清除配置的网络。
-    let seen = bench.fake.seen();
-    assert_eq!(seen[seen.len() - 2..], ["DISCONNECT", "REMOVE_NETWORK all"]);
+    bench.has_left();
     // 已不在加入：地址此后出现也不再报告。
     bench.routes_become(&default_route());
     bench.stays_silent();
@@ -505,9 +512,93 @@ fn a_wrong_password_reports_that_the_hotspot_was_not_joined() {
     bench.fake.emit(WRONG_KEY);
 
     assert_eq!(bench.wireless.poll(), Some(Notice::Failed));
+    bench.has_left();
     // 此后的连接事件不属于任何加入。
     bench.hears(CONNECTED);
     bench.stays_silent();
+}
+
+#[test]
+fn a_refused_association_reports_failure_and_stops_the_control_interface_from_retrying() {
+    let mut bench = Bench::usual("assoc-reject");
+
+    bench.join();
+    bench.fake.emit(ASSOC_REJECT);
+
+    assert_eq!(bench.wireless.poll(), Some(Notice::Failed));
+    // 控制接口在关联被拒之后自行重试：清除配置的网络使其停止。
+    bench.has_left();
+    bench.hears(CONNECTED);
+    bench.stays_silent();
+}
+
+#[test]
+fn a_scan_that_does_not_find_the_hotspot_is_not_yet_a_result() {
+    let mut bench = Bench::usual("absent-twice");
+
+    bench.join();
+    // 控制接口在每次扫描没有找到热点之后再次扫描：热点在其后的扫描中出现时仍然加入。
+    bench.hears(NOT_FOUND);
+    bench.hears(NOT_FOUND);
+    bench.stays_silent();
+    bench.fake.emit(CONNECTED);
+
+    let gateway = Some(ROUTER);
+    assert_eq!(bench.wireless.poll(), Some(Notice::Joined { gateway }));
+}
+
+#[test]
+fn three_scans_in_a_row_that_do_not_find_the_hotspot_fail_the_join_and_leave() {
+    let mut bench = Bench::usual("absent-thrice");
+
+    bench.join();
+    bench.hears(NOT_FOUND);
+    // 相邻两次扫描之间的其他事件不打断计数。
+    bench.hears(SCANNING);
+    bench.hears(NOT_FOUND);
+    bench.hears(SCANNING);
+    bench.fake.emit(NOT_FOUND);
+
+    assert_eq!(bench.wireless.poll(), Some(Notice::Failed));
+    bench.has_left();
+    // 已不在加入：此后的事件不引出报告。
+    bench.hears(NOT_FOUND);
+    bench.hears(CONNECTED);
+    bench.stays_silent();
+}
+
+#[test]
+fn connecting_to_the_hotspot_starts_the_count_of_fruitless_scans_anew() {
+    let mut bench = Bench::with("absent-connected", &no_address());
+
+    bench.join();
+    bench.hears(NOT_FOUND);
+    bench.hears(NOT_FOUND);
+    bench.hears(CONNECTED);
+    // 取得地址之前断开，控制接口重新扫描：此前没有找到热点的两次不计入。
+    bench.hears(DISCONNECTED);
+    bench.hears(NOT_FOUND);
+    bench.hears(NOT_FOUND);
+    bench.stays_silent();
+
+    bench.fake.emit(NOT_FOUND);
+    assert_eq!(bench.wireless.poll(), Some(Notice::Failed));
+}
+
+#[test]
+fn joining_again_starts_the_count_of_fruitless_scans_anew() {
+    let mut bench = Bench::usual("absent-again");
+
+    bench.join();
+    bench.hears(NOT_FOUND);
+    bench.hears(NOT_FOUND);
+    bench.join();
+    bench.hears(NOT_FOUND);
+    bench.hears(NOT_FOUND);
+    bench.stays_silent();
+
+    bench.fake.emit(NOT_FOUND);
+    assert_eq!(bench.wireless.poll(), Some(Notice::Failed));
 }
 
 #[test]
@@ -519,6 +610,7 @@ fn a_rejection_while_the_address_is_awaited_reports_that_the_hotspot_was_not_joi
     bench.fake.emit(WRONG_KEY);
 
     assert_eq!(bench.wireless.poll(), Some(Notice::Failed));
+    bench.has_left();
     bench.routes_become(&default_route());
     bench.stays_silent();
 }
@@ -658,8 +750,7 @@ fn leaving_abandons_the_join_and_its_result_is_not_reported() {
     bench.wireless.request(Request::Leave);
 
     bench.stays_silent();
-    let seen = bench.fake.seen();
-    assert_eq!(seen[seen.len() - 2..], ["DISCONNECT", "REMOVE_NETWORK all"]);
+    bench.has_left();
 }
 
 #[test]
@@ -699,8 +790,13 @@ fn events_without_a_join_are_not_reported() {
     bench.hears(CONNECTED);
     bench.hears(DISCONNECTED);
     bench.hears(WRONG_KEY);
+    for _ in 0..3 {
+        bench.hears(NOT_FOUND);
+    }
 
     bench.stays_silent();
+    // 没有在加入时不向控制接口下达任何命令。
+    assert_eq!(bench.fake.seen(), ["ATTACH"]);
 }
 
 #[test]
