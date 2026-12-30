@@ -20,8 +20,10 @@ use box_sim::Rng;
 use box_types::datagram;
 use box_types::identity;
 use box_types::stream::{ConnId, Notice, Request};
-use box_types::{Either, Input, InputOf, Instant, Job, Machine, Output, Segments, Strict, Top};
-use bytes::{Bytes, BytesMut};
+use box_types::{
+    Either, Input, InputOf, Instant, Job, Machine, Output, Pool, Segments, Strict, Top,
+};
+use bytes::{BufMut, Bytes, BytesMut};
 use proto_carplay::audio;
 use proto_carplay::events::MOST_WAITING;
 use proto_carplay::hid::{self, Contact, Device};
@@ -788,7 +790,10 @@ struct Speaker {
 impl Speaker {
     /// 发送一包：线上的字节，占 `frames` 个采样帧。
     fn play(&mut self, driven: &mut Driven, samples: &[u8], frames: u32) {
-        let packet = self.sender.seal(samples, frames).expect("可以封装");
+        let packet = self
+            .sender
+            .seal(samples, frames, &mut BytesMut::new())
+            .expect("可以封装");
         driven.datagram(self.port, SocketAddr::new(PHONE, 60_000), &packet);
     }
 }
@@ -3445,9 +3450,13 @@ fn packets_that_are_late_repeated_or_not_whole_frames_are_not_passed_on() {
     let now = driven.now;
     // 先封装四包，时间戳依次为 0、2、4、6，再打乱顺序发送。
     let mut sender = audio::Sender::phone(&phone.shared, 9);
-    let packets: Vec<Vec<u8>> = [1u8, 2, 3, 4]
+    let packets: Vec<BytesMut> = [1u8, 2, 3, 4]
         .iter()
-        .map(|mark| sender.seal(&[*mark, 0, 0, 0], 2).expect("可以封装"))
+        .map(|mark| {
+            sender
+                .seal(&[*mark, 0, 0, 0], 2, &mut BytesMut::new())
+                .expect("可以封装")
+        })
         .collect();
     let from = SocketAddr::new(PHONE, 60_000);
     let port = sound_ports(Kind::Main).0;
@@ -3468,12 +3477,16 @@ fn packets_that_are_late_repeated_or_not_whole_frames_are_not_passed_on() {
     );
 
     // 时间戳与上一包相同的另一包：丢弃。
-    let same = sender.seal_at(6, &[5, 0, 0, 0]).expect("可以封装");
+    let same = sender
+        .seal_at(6, &[5, 0, 0, 0], &mut BytesMut::new())
+        .expect("可以封装");
     driven.datagram(port, from, &same);
     assert_eq!(driven.reported(), []);
 
     // 不是整数个采样帧的包：不向上层交付；时间戳仍然记录。
-    let odd = sender.seal(&[9, 9, 9], 2).expect("可以封装");
+    let odd = sender
+        .seal(&[9, 9, 9], 2, &mut BytesMut::new())
+        .expect("可以封装");
     driven.datagram(port, from, &odd);
     assert_eq!(driven.reported(), []);
     let told = plist_of(&phone.feedback(&mut driven));
@@ -3486,7 +3499,9 @@ fn an_empty_packet_does_not_start_a_lane() {
     let (mut driven, mut phone) = sounding();
     let _ = phone.open_sound(&mut driven, Kind::Main, "media", STEREO_BIT, 9);
     let mut sender = audio::Sender::phone(&phone.shared, 9);
-    let empty = sender.seal_at(100, &[]).expect("可以封装");
+    let empty = sender
+        .seal_at(100, &[], &mut BytesMut::new())
+        .expect("可以封装");
 
     driven.datagram(
         sound_ports(Kind::Main).0,
@@ -3505,7 +3520,11 @@ fn the_time_stamp_may_wrap_around() {
     let mut sender = audio::Sender::phone(&phone.shared, 9);
     // 四包的时间戳依次为 0、2^31 − 1、2^32 − 2、2：最后一步发生了回绕。
     let steps = [i32::MAX as u32, i32::MAX as u32, 4, 1];
-    let packets = steps.map(|frames| sender.seal(&[1, 0, 0, 0], frames).expect("可以封装"));
+    let packets = steps.map(|frames| {
+        sender
+            .seal(&[1, 0, 0, 0], frames, &mut BytesMut::new())
+            .expect("可以封装")
+    });
     let from = SocketAddr::new(PHONE, 60_000);
 
     for packet in &packets {
@@ -3523,7 +3542,9 @@ fn the_time_stamp_may_wrap_around() {
 fn sound_packets_are_taken_only_from_the_phone_on_the_port_of_an_open_stream() {
     let (mut driven, mut phone) = sounding();
     let mut sender = audio::Sender::phone(&phone.shared, 9);
-    let packet = sender.seal(WIRE, 2).expect("可以封装");
+    let packet = sender
+        .seal(WIRE, 2, &mut BytesMut::new())
+        .expect("可以封装");
     let from = SocketAddr::new(PHONE, 60_000);
     let (data, control) = sound_ports(Kind::Main);
 
@@ -3791,18 +3812,18 @@ fn the_phone_asking_for_the_microphone_is_reported_and_the_car_s_voice_is_sent_t
     let mut listener = phone.listener(9);
     let heard: Vec<audio::Packet> = packets
         .iter()
-        .map(|packet| listener.open(packet).expect("手机可以解密"))
+        .map(|packet| listener.open(packet[..].into()).expect("手机可以解密"))
         .collect();
     assert_eq!(
         heard,
         [
             audio::Packet {
                 timestamp: 0,
-                payload: vec![0x12, 0x34, 0xAB, 0xCD, 0x00, 0x01]
+                payload: [0x12, 0x34, 0xAB, 0xCD, 0x00, 0x01][..].into()
             },
             audio::Packet {
                 timestamp: 3,
-                payload: vec![0xFF, 0xFE]
+                payload: [0xFF, 0xFE][..].into()
             },
         ]
     );
@@ -3946,12 +3967,15 @@ fn asking_again_in_the_same_format_is_not_reported_again_and_moves_the_voice() {
 
     driven.command(voice(&[5, 6]));
     let packets = spoken(&mut driven, 62_000);
-    let heard = phone.listener(10).open(&packets[0]).expect("按新的编号");
+    let heard = phone
+        .listener(10)
+        .open(packets[0][..].into())
+        .expect("按新的编号");
     assert_eq!(
         heard,
         audio::Packet {
             timestamp: 0,
-            payload: vec![6, 5]
+            payload: [6, 5][..].into()
         },
         "时间戳从头开始"
     );
@@ -4026,7 +4050,7 @@ fn where_the_phone_names_the_frames_in_a_packet_the_uncompressed_voice_goes_in_p
 ) {
     let packet = |timestamp, payload: &[u8]| audio::Packet {
         timestamp,
-        payload: payload.to_vec(),
+        payload: payload.into(),
     };
     // 手机以两种写法之一指定每包 4 个采样帧：16 千赫、单声道、16 位，每包 8 字节。
     for key in ["spf", "framesPerPacket"] {
@@ -4036,7 +4060,9 @@ fn where_the_phone_names_the_frames_in_a_packet_the_uncompressed_voice_goes_in_p
         let mut listener = phone.listener(9);
         let mut heard = |driven: &mut Driven| -> Vec<audio::Packet> {
             let packets = spoken(driven, PHONE_VOICE);
-            let opened = packets.iter().map(|packet| listener.open(packet));
+            let opened = packets
+                .iter()
+                .map(|packet| listener.open(packet[..].into()));
             opened.map(|packet| packet.expect("可以打开")).collect()
         };
 
@@ -4078,7 +4104,10 @@ fn where_the_phone_names_the_frames_in_a_packet_the_uncompressed_voice_goes_in_p
         phone.ask_about(&mut driven, "SETUP", "rtsp://box/1", &asked);
         driven.command(voice(&[1, 2]));
         let packets = spoken(&mut driven, PHONE_VOICE);
-        let heard = phone.listener(9).open(&packets[0]).expect("可以打开");
+        let heard = phone
+            .listener(9)
+            .open(packets[0][..].into())
+            .expect("可以打开");
         assert_eq!(heard, packet(0, &[2, 1]), "{frames}");
     }
 
@@ -4316,7 +4345,7 @@ fn voice_heard(
     let each = usize::try_from(sample_rate / 50).expect("在范围之内");
     let (mut stamps, mut heard) = (Vec::new(), Vec::new());
     for packet in packets {
-        let packet = listener.open(packet).expect("手机可以解密");
+        let packet = listener.open(packet[..].into()).expect("手机可以解密");
         stamps.push(packet.timestamp);
         assert_eq!(decoder.decode(&packet.payload, &mut heard), Ok(each));
     }
@@ -4484,8 +4513,11 @@ fn the_microphone_of_an_opus_stream_is_closed_and_reopened_like_that_of_an_uncom
     assert_eq!(driven.reported(), []);
     driven.command(voice(&[1, 2]));
     let packets = spoken(&mut driven, PHONE_VOICE);
-    let heard = phone.listener(10).open(&packets[0]).expect("按新的编号");
-    assert_eq!(heard.payload, [2, 1]);
+    let heard = phone
+        .listener(10)
+        .open(packets[0][..].into())
+        .expect("按新的编号");
+    assert_eq!(heard.payload[..], [2, 1]);
 
     // 再更换为 Opus，其后关闭该路：报告停止使用。
     phone.open_microphone(&mut driven, "telephony", OPUS[2].0, 11, PHONE_VOICE);
@@ -5357,6 +5389,136 @@ fn a_projection_that_is_showing_and_has_nothing_to_do_allocates_nothing() {
     });
 
     assert_eq!(usage.allocations, 0);
+}
+
+/// 把 `next` 给出的各项输入依次交给状态机，取走它的各项输出并随即释放；给出向上层交付的与向手机发送的
+/// 声音的字节数。前 `warm` 项不计入，其后 `count` 项处理期间的内存用量一并给出。
+fn churned(
+    driven: &mut Driven,
+    mut next: impl FnMut() -> InputOf<Receiver>,
+    warm: usize,
+    count: usize,
+) -> (usize, box_budget::Usage) {
+    let now = driven.now;
+    let mut run = |count: usize| {
+        let mut bytes = 0;
+        for _ in 0..count {
+            driven.receiver.handle(now, next());
+            while let Some(output) = driven.receiver.poll_output(now) {
+                bytes += match output {
+                    Output::Above(SourceNotice::Content(Content::Audio(frame))) => frame.data.len(),
+                    Output::Below(Either::Left(Either::Right(datagram::Request::Send {
+                        payload,
+                        ..
+                    }))) => payload.len(),
+                    _ => 0,
+                };
+            }
+        }
+        bytes
+    };
+    assert!(run(warm) > 0);
+    box_budget::measure(|| run(count))
+}
+
+/// 声音的数据端口上依次到达 `packets` 中的各个数据报：与读取套接字相同，每个数据报读入池中的缓冲区。
+fn arriving(port: u16, mut packets: Vec<BytesMut>) -> impl FnMut() -> InputOf<Receiver> {
+    let mut pool = Pool::new(64 * 1024);
+    packets.reverse();
+    move || {
+        let packet = packets.pop().expect("数据报的数量足够");
+        let buffer = pool.reserve(packet.len());
+        buffer.put_slice(&packet);
+        Input::Below(Either::Left(Either::Right(datagram::Notice::Received {
+            port,
+            from: SocketAddr::new(PHONE, 60_000),
+            payload: buffer.split(),
+        })))
+    }
+}
+
+#[test]
+fn uncompressed_sound_reaches_the_layer_above_without_allocating_once_under_way() {
+    let (mut driven, mut phone) = sounding();
+    let _ = phone.open_sound(&mut driven, Kind::Main, "media", STEREO_BIT, 9);
+    let mut sender = audio::Sender::phone(&phone.shared, 9);
+    let port = sound_ports(Kind::Main).0;
+    let samples = tone(48_000, 0, 2 * 960);
+    let packets = (0..300).map(|_| {
+        let sealed = sender.seal(&samples, 960, &mut BytesMut::new());
+        sealed.expect("可以封装")
+    });
+
+    let (bytes, usage) = churned(&mut driven, arriving(port, packets.collect()), 50, 250);
+
+    assert_eq!(bytes, 250 * samples.len());
+    assert_eq!(usage.allocations, 0);
+}
+
+#[test]
+fn uncompressed_sound_is_handed_up_where_its_datagram_lies() {
+    let (mut driven, mut phone) = sounding();
+    let _ = phone.open_sound(&mut driven, Kind::Main, "media", STEREO_BIT, 9);
+    let mut sender = audio::Sender::phone(&phone.shared, 9);
+    let sealed = sender.seal(WIRE, 2, &mut BytesMut::new());
+    let sealed = sealed.expect("可以封装");
+    let lies = sealed.as_ptr() as usize;
+    let received = datagram::Notice::Received {
+        port: sound_ports(Kind::Main).0,
+        from: SocketAddr::new(PHONE, 60_000),
+        payload: sealed,
+    };
+
+    driven.feed(Input::Below(Either::Left(Either::Right(received))));
+
+    let reported = driven.reported();
+    let [_, SourceNotice::Content(Content::Audio(frame))] = reported.as_slice() else {
+        panic!("应当交付一段声音：{reported:?}");
+    };
+    assert_eq!(frame.data, HEARD);
+    assert_eq!(frame.data.as_ptr() as usize, lies + 12);
+}
+
+#[test]
+fn sound_in_opus_reaches_the_layer_above_without_allocating_once_under_way() {
+    let (mut driven, mut phone) = sounding();
+    let (bit, sample_rate) = OPUS[0];
+    let _ = phone.open_sound(&mut driven, Kind::Main, "telephony", bit, 3);
+    let mut sender = audio::Sender::phone(&phone.shared, 3);
+    let port = sound_ports(Kind::Main).0;
+    let packets = in_opus(sample_rate, 300).into_iter().map(|packet| {
+        let sealed = sender.seal(&packet, sample_rate / 50, &mut BytesMut::new());
+        sealed.expect("可以封装")
+    });
+
+    let (bytes, usage) = churned(&mut driven, arriving(port, packets.collect()), 50, 250);
+
+    assert_eq!(bytes, 250 * 320 * 2);
+    assert_eq!(usage.allocations, 0);
+}
+
+#[test]
+fn the_car_s_voice_goes_to_the_phone_without_allocating_once_under_way() {
+    let whole = microphone_asked("telephony", SPEECH_BIT, 9, PHONE_VOICE);
+    let whole = Value::dict([("streams", Value::Array(vec![whole]))]);
+    let in_packets = microphone_asked_in_packets(SPEECH_BIT, 9, "spf", 320);
+    let in_opus = microphone_asked("telephony", OPUS[0].0, 9, PHONE_VOICE);
+    let in_opus = Value::dict([("streams", Value::Array(vec![in_opus]))]);
+    // 车机的声音每段 7 毫秒：整段封装为一包时每段一包，否则每满 20 毫秒一包。
+    let pieces = 600;
+    let piece = tone(16_000, 0, 112);
+    for (asked, packets) in [(whole, pieces), (in_packets, 210), (in_opus, 210)] {
+        let (mut driven, mut phone) = sounding();
+        phone.ask_about(&mut driven, "SETUP", "rtsp://box/1", &asked);
+        driven.reported();
+        let mut inputs: Vec<_> = (0..pieces).map(|_| Input::Above(voice(&piece))).collect();
+        let next = || inputs.pop().expect("各段的数量足够");
+
+        let (bytes, usage) = churned(&mut driven, next, 100, pieces - 100);
+
+        assert!(bytes > (packets - 40) * audio::SMALLEST, "{asked:?}");
+        assert_eq!(usage.allocations, 0, "{asked:?}");
+    }
 }
 
 /// 手机在一次配件认证中的临时私钥。

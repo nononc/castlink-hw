@@ -153,7 +153,7 @@ impl Counted {
 }
 
 /// 随机数：4 个零字节后接这 8 个字节。
-fn nonce(tail: [u8; 8]) -> [u8; 12] {
+pub(crate) fn nonce(tail: [u8; 8]) -> [u8; 12] {
     let [t0, t1, t2, t3, t4, t5, t6, t7] = tail;
     [0, 0, 0, 0, t0, t1, t2, t3, t4, t5, t6, t7]
 }

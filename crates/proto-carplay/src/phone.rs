@@ -346,8 +346,7 @@ impl Phone {
         self.outputs.push_back(Output::Below(Either::Left(request)));
     }
 
-    fn send(&mut self, port: u16, to: SocketAddr, payload: Vec<u8>) {
-        let payload = Bytes::from(payload);
+    fn send(&mut self, port: u16, to: SocketAddr, payload: Bytes) {
         let request = datagram::Request::Send { port, to, payload };
         self.outputs
             .push_back(Output::Below(Either::Right(request)));
@@ -696,8 +695,9 @@ impl Phone {
                 let mut sounds = self.line.sounds.iter_mut();
                 let speaking = sounds.find(|speaking| speaking.kind == kind);
                 let packet = speaking.and_then(|speaking| {
-                    let packet = speaking.sender.seal(&samples, frames)?;
-                    Some((speaking.to, packet))
+                    let mut out = BytesMut::new();
+                    let packet = speaking.sender.seal(&samples, frames, &mut out)?;
+                    Some((speaking.to, packet.freeze()))
                 });
                 if let Some((to, packet)) = packet {
                     self.send(SOUND, SocketAddr::new(self.boxed, to), packet);
@@ -719,13 +719,13 @@ impl Phone {
     }
 
     /// 某个端口上收到一份数据报。
-    fn datagram(&mut self, now: Instant, port: u16, from: SocketAddr, payload: &[u8]) {
+    fn datagram(&mut self, now: Instant, port: u16, from: SocketAddr, payload: BytesMut) {
         if from.ip() != self.boxed {
             return;
         }
         if port == TIMING {
-            if let Some(answer) = self.clock.receive(now, payload) {
-                self.send(TIMING, from, answer.to_vec());
+            if let Some(answer) = self.clock.receive(now, &payload) {
+                self.send(TIMING, from, Bytes::copy_from_slice(&answer));
             }
         }
         if port == VOICE {
@@ -820,7 +820,7 @@ impl Machine for Phone {
                 from,
                 payload,
             })) => {
-                self.datagram(now, port, from, &payload);
+                self.datagram(now, port, from, payload);
                 Some(())
             }
             Input::Tick => Some(()),

@@ -574,12 +574,12 @@ impl Receiver {
     }
 
     /// 某个数据报端口上收到一份数据报：属于时间同步，或属于某一种声音流。其他端口上收到的不作处理。
-    fn received(&mut self, now: Instant, port: u16, from: SocketAddr, payload: &[u8]) {
+    fn received(&mut self, now: Instant, port: u16, from: SocketAddr, payload: BytesMut) {
         let Some(call) = &mut self.desk.call else {
             return;
         };
         if port == TIMING {
-            if let Some(reply) = call.timed(now, from, payload) {
+            if let Some(reply) = call.timed(now, from, &payload) {
                 self.datagram(reply);
             }
             return;
@@ -1003,7 +1003,7 @@ impl Machine for Receiver {
                 port,
                 from,
                 payload,
-            }))) => self.received(now, port, from, &payload),
+            }))) => self.received(now, port, from, payload),
             Input::Above(SourceRequest::Start(plan)) => self.start(now, &plan),
             Input::Above(SourceRequest::Stop(_)) => self.reset(false),
             Input::Done(Finished { conn, worked }) => {

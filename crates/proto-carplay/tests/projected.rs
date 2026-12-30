@@ -536,7 +536,7 @@ fn a_call_s_sound_goes_up_and_the_car_s_voice_comes_back() {
     assert_eq!(others, [started()], "第一段之前报告该路开始");
     let heard = audio::Packet {
         timestamp: 0,
-        payload: vec![0x12, 0x34, 0xAB, 0xCD],
+        payload: [0x12, 0x34, 0xAB, 0xCD][..].into(),
     };
     assert_eq!(seen(&mut scene).0, [Event::Voice(heard)]);
 

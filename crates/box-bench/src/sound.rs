@@ -8,7 +8,9 @@ use std::time::{Duration, Instant};
 
 use audio_coding::{frames_per_packet, Decoder, Encoder, FRAME};
 use box_budget::measure;
-use proto_carplay::audio::{opus_bitrate, Receiver, Sender};
+use box_types::Pool;
+use bytes::{BufMut, BytesMut};
+use proto_carplay::audio::{opus_bitrate, Receiver, Sender, SMALLEST};
 
 /// 基准所度量的各种采样率：通话与语音助手所用的两种，以及提示音所用的一种。
 pub const RATES: [u32; 3] = [16_000, 24_000, 48_000];
@@ -16,6 +18,8 @@ pub const RATES: [u32; 3] = [16_000, 24_000, 48_000];
 /// 派生密钥所用的共享值与流的编号：只用于基准。
 const SHARED: &[u8] = b"box-bench";
 const CONNECTION: u64 = 2;
+/// 存放数据报的池中每个块的容量。
+const BLOCK: usize = 64 * 1024;
 
 /// 合成的语音（16 位、低字节在前、单声道）：若干个谐波叠加，基频与响度缓慢起伏，另有少量噪声。
 /// `packets` 是包数，每包 20 毫秒。
@@ -100,16 +104,20 @@ pub fn sound(sample_rate: u32, seconds: u64, warm_up: u64) -> Vec<String> {
     let mut arriving = |piece: &&[u8]| {
         packet.clear();
         phone.encode(piece, &mut packet).expect("恰为一包的采样");
-        sealer.seal(&packet, step).expect("可以封装")
+        let sealed = sealer.seal(&packet, step, &mut BytesMut::new());
+        sealed.expect("可以封装")
     };
-    let arrived: Vec<Vec<u8>> = pieces.iter().map(&mut arriving).collect();
+    let arrived: Vec<BytesMut> = pieces.iter().map(&mut arriving).collect();
 
-    // 配件一侧的两个方向。
+    // 配件一侧的两个方向。与设备上相同，数据报读入池中的缓冲区，发出的包同样取自池中。
+    let (mut read, mut written) = (Pool::new(BLOCK), Pool::new(BLOCK));
     let mut opener = Receiver::new(SHARED, CONNECTION);
     let mut decoder = Decoder::new(sample_rate, 1).expect("有给出该采样率的解码器");
     let mut heard = Vec::with_capacity(phone.frame_bytes());
-    let mut hear = |datagram: &Vec<u8>| {
-        let opened = opener.open(datagram).expect("可以解密");
+    let mut hear = |datagram: &BytesMut| {
+        let buffer = read.reserve(datagram.len());
+        buffer.put_slice(datagram);
+        let opened = opener.open(buffer.split()).expect("可以解密");
         heard.clear();
         decoder
             .decode(&opened.payload, &mut heard)
@@ -120,7 +128,8 @@ pub fn sound(sample_rate: u32, seconds: u64, warm_up: u64) -> Vec<String> {
     let mut speak = |piece: &&[u8]| {
         coded.clear();
         encoder.encode(piece, &mut coded).expect("恰为一包的采样");
-        microphone.seal(&coded, step).expect("可以封装");
+        let out = written.reserve(SMALLEST + coded.len());
+        microphone.seal(&coded, step, out).expect("可以封装");
     };
     arrived[..warming].iter().for_each(&mut hear);
     pieces[..warming].iter().for_each(&mut speak);
@@ -128,7 +137,7 @@ pub fn sound(sample_rate: u32, seconds: u64, warm_up: u64) -> Vec<String> {
     let hearing = Measured::of(&arrived[warming..], hear);
     let speaking = Measured::of(&pieces[warming..], speak);
 
-    let bytes: usize = arrived[warming..].iter().map(Vec::len).sum();
+    let bytes: usize = arrived[warming..].iter().map(BytesMut::len).sum();
     vec![
         format!(
             "声音：Opus，{sample_rate} Hz 单声道，每包 {} 毫秒，计入 {packets} 包，数据报平均 {} 字节",

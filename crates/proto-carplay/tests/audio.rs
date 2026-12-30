@@ -4,6 +4,7 @@
 
 mod support;
 
+use bytes::BytesMut;
 use proto_carplay::audio::{
     opus_bitrate, swap_byte_order, Codec, Error, Format, Packet, Receiver, Sender, LARGEST,
     MOST_PAYLOAD, SMALLEST,
@@ -17,7 +18,7 @@ fn secret() -> Vec<u8> {
 fn packet(timestamp: u32, payload: &str) -> Result<Packet, Error> {
     Ok(Packet {
         timestamp,
-        payload: hex(payload),
+        payload: BytesMut::from(&hex(payload)[..]),
     })
 }
 
@@ -45,21 +46,27 @@ fn packets_computed_elsewhere_are_opened() {
     let wire = hex(
         "806000010000040011223344374b146082b98f2a2e80f6affd8dfb0c496dbe01b52c2edb0200000000000000",
     );
-    assert_eq!(stereo.open(&wire), packet(1024, "1234ffff80007fff"));
-    assert_eq!(stereo.open(&wire), Err(Error::Stale));
+    assert_eq!(
+        stereo.open(BytesMut::from(&wire[..])),
+        packet(1024, "1234ffff80007fff")
+    );
+    assert_eq!(stereo.open(BytesMut::from(&wire[..])), Err(Error::Stale));
 
     // 连接编号与计数的最高位均为一，载荷的长度是奇数。
     let mut high = Receiver::new(&secret(), 0x8000_0000_0000_0001);
     let wire = hex(
         "8060abcddeadbeefcafebabef65896f26988acbb021ed62be57a119976d68680d637c1f6e40807060504030201",
     );
-    assert_eq!(high.open(&wire), packet(0xDEAD_BEEF, "210a00112233445566"));
+    assert_eq!(
+        high.open(BytesMut::from(&wire[..])),
+        packet(0xDEAD_BEEF, "210a00112233445566")
+    );
 
     // 最短的一包：没有载荷。
     let mut empty = Receiver::new(&secret(), 42);
     let wire = hex("8060000000000000000000006e9faa3ba7b60c667983a406d91da7850000000000000000");
     assert_eq!(wire.len(), SMALLEST);
-    assert_eq!(empty.open(&wire), packet(0, ""));
+    assert_eq!(empty.open(BytesMut::from(&wire[..])), packet(0, ""));
 }
 
 #[test]
@@ -69,11 +76,11 @@ fn a_packet_for_another_stream_or_another_secret_is_not_opened() {
     );
 
     assert_eq!(
-        Receiver::new(&secret(), 1235).open(&wire),
+        Receiver::new(&secret(), 1235).open(BytesMut::from(&wire[..])),
         Err(Error::Authentication)
     );
     assert_eq!(
-        Receiver::new(b"another secret", 1234).open(&wire),
+        Receiver::new(b"another secret", 1234).open(BytesMut::from(&wire[..])),
         Err(Error::Authentication)
     );
 }
@@ -90,7 +97,7 @@ fn a_packet_altered_anywhere_but_its_first_four_bytes_is_refused_and_does_not_co
         let mut altered = wire.clone();
         altered[at] ^= 0x01;
         assert_eq!(
-            receiver.open(&altered),
+            receiver.open(BytesMut::from(&altered[..])),
             Err(Error::Authentication),
             "第 {at} 个字节"
         );
@@ -100,11 +107,14 @@ fn a_packet_altered_anywhere_but_its_first_four_bytes_is_refused_and_does_not_co
         let mut altered = wire.clone();
         altered[at] ^= 0x01;
         let mut fresh = Receiver::new(&secret(), 0x8000_0000_0000_0001);
-        assert!(fresh.open(&altered).is_ok(), "第 {at} 个字节");
+        assert!(
+            fresh.open(BytesMut::from(&altered[..])).is_ok(),
+            "第 {at} 个字节"
+        );
     }
 
     assert_eq!(
-        receiver.open(&wire),
+        receiver.open(BytesMut::from(&wire[..])),
         packet(0xDEAD_BEEF, "210a00112233445566")
     );
 }
@@ -118,14 +128,35 @@ fn what_is_not_a_sound_packet_is_refused() {
     let mut other_first_byte = wire.clone();
     other_first_byte[0] = 0x81;
 
-    assert_eq!(receiver.open(&other_first_byte), Err(Error::Malformed));
-    assert_eq!(receiver.open(&wire[..SMALLEST - 1]), Err(Error::Malformed));
-    assert_eq!(receiver.open(&[]), Err(Error::Malformed));
-    assert_eq!(receiver.open(&[0x80; LARGEST + 1]), Err(Error::Malformed));
-    assert_eq!(receiver.open(&[0x80; LARGEST]), Err(Error::Authentication));
-    assert_eq!(receiver.open(&[0x80; SMALLEST]), Err(Error::Authentication));
+    assert_eq!(
+        receiver.open(BytesMut::from(&other_first_byte[..])),
+        Err(Error::Malformed)
+    );
+    assert_eq!(
+        receiver.open(BytesMut::from(&wire[..SMALLEST - 1][..])),
+        Err(Error::Malformed)
+    );
+    assert_eq!(
+        receiver.open(BytesMut::from(&[][..])),
+        Err(Error::Malformed)
+    );
+    assert_eq!(
+        receiver.open(BytesMut::from(&[0x80; LARGEST + 1][..])),
+        Err(Error::Malformed)
+    );
+    assert_eq!(
+        receiver.open(BytesMut::from(&[0x80; LARGEST][..])),
+        Err(Error::Authentication)
+    );
+    assert_eq!(
+        receiver.open(BytesMut::from(&[0x80; SMALLEST][..])),
+        Err(Error::Authentication)
+    );
 
-    assert_eq!(receiver.open(&wire), packet(1024, "1234ffff80007fff"));
+    assert_eq!(
+        receiver.open(BytesMut::from(&wire[..])),
+        packet(1024, "1234ffff80007fff")
+    );
 }
 
 /// 手机一侧按格式封装的一包：此处用麦克风一侧的方式封装，并换用手机发来方向的密钥。
@@ -150,10 +181,10 @@ fn the_key_for_packets_from_the_phone_is_the_one_computed_elsewhere() {
     let mut receiver = Receiver::new(&secret(), 1234);
 
     assert_eq!(
-        receiver.open(&sent(7, b"sound")),
+        receiver.open(BytesMut::from(&sent(7, b"sound")[..])),
         Ok(Packet {
             timestamp: 7,
-            payload: b"sound".to_vec()
+            payload: BytesMut::from(&b"sound"[..])
         })
     );
 }
@@ -161,8 +192,11 @@ fn the_key_for_packets_from_the_phone_is_the_one_computed_elsewhere() {
 #[test]
 fn packets_out_of_order_are_taken_once_each_within_the_last_sixty_four() {
     let mut receiver = Receiver::new(&secret(), 1234);
-    let taken =
-        |receiver: &mut Receiver, counter: u64| receiver.open(&sent(counter, b"x")).map(drop);
+    let taken = |receiver: &mut Receiver, counter: u64| {
+        receiver
+            .open(BytesMut::from(&sent(counter, b"x")[..]))
+            .map(drop)
+    };
 
     for counter in [10, 12, 11, 9] {
         assert_eq!(taken(&mut receiver, counter), Ok(()), "计数 {counter}");
@@ -190,8 +224,11 @@ fn packets_out_of_order_are_taken_once_each_within_the_last_sixty_four() {
 #[test]
 fn after_a_jump_of_sixty_four_or_more_nothing_earlier_is_remembered_as_seen() {
     let mut receiver = Receiver::new(&secret(), 1234);
-    let taken =
-        |receiver: &mut Receiver, counter: u64| receiver.open(&sent(counter, b"x")).map(drop);
+    let taken = |receiver: &mut Receiver, counter: u64| {
+        receiver
+            .open(BytesMut::from(&sent(counter, b"x")[..]))
+            .map(drop)
+    };
 
     assert_eq!(taken(&mut receiver, 5), Ok(()));
     assert_eq!(taken(&mut receiver, 69), Ok(()));
@@ -212,10 +249,15 @@ fn the_first_packet_may_carry_any_count() {
     for counter in [0, 1, u64::MAX] {
         let mut receiver = Receiver::new(&secret(), 1234);
         assert!(
-            receiver.open(&sent(counter, b"x")).is_ok(),
+            receiver
+                .open(BytesMut::from(&sent(counter, b"x")[..]))
+                .is_ok(),
             "计数 {counter}"
         );
-        assert_eq!(receiver.open(&sent(counter, b"x")), Err(Error::Stale));
+        assert_eq!(
+            receiver.open(BytesMut::from(&sent(counter, b"x")[..])),
+            Err(Error::Stale)
+        );
     }
 }
 
@@ -225,16 +267,20 @@ fn microphone_packets_are_the_bytes_computed_elsewhere() {
     let sound = hex("7fff80000001fffe");
 
     assert_eq!(
-        microphone.seal(&sound, 960),
-        Some(hex(
+        microphone
+            .seal(&sound, 960, &mut BytesMut::new())
+            .as_deref(),
+        Some(&hex(
             "806400000000000000000000eb74b6e3a198c842f197b393768844eebde6d80054b4d2ad0000000000000000"
-        ))
+        )[..])
     );
     assert_eq!(
-        microphone.seal(&sound, 960),
-        Some(hex(
+        microphone
+            .seal(&sound, 960, &mut BytesMut::new())
+            .as_deref(),
+        Some(&hex(
             "80640001000003c0000000004a8493db15af3eac5baf194e6c121a7b6d830e01a625ec1e0100000000000000"
-        ))
+        )[..])
     );
 }
 
@@ -243,13 +289,20 @@ fn a_microphone_packet_that_is_empty_too_long_or_takes_no_time_is_not_sealed_and
     let mut microphone = Sender::microphone(&secret(), 42);
     let sound = hex("7fff80000001fffe");
 
-    assert_eq!(microphone.seal(&[], 960), None);
-    assert_eq!(microphone.seal(&sound, 0), None);
-    assert_eq!(microphone.seal(&vec![0; MOST_PAYLOAD + 1], 960), None);
-    assert!(microphone.seal(&vec![0; MOST_PAYLOAD], 960).is_some());
+    assert_eq!(microphone.seal(&[], 960, &mut BytesMut::new()), None);
+    assert_eq!(microphone.seal(&sound, 0, &mut BytesMut::new()), None);
+    assert_eq!(
+        microphone.seal(&vec![0; MOST_PAYLOAD + 1], 960, &mut BytesMut::new()),
+        None
+    );
+    assert!(microphone
+        .seal(&vec![0; MOST_PAYLOAD], 960, &mut BytesMut::new())
+        .is_some());
 
     // 第二包的序号是 1，时间戳递增 960，计数是 1。
-    let second = microphone.seal(&sound, 960).expect("可以封装");
+    let second = microphone
+        .seal(&sound, 960, &mut BytesMut::new())
+        .expect("可以封装");
     assert_eq!(second[..12], hex("80640001000003c000000000"));
     assert_eq!(second[second.len() - 8..], hex("0100000000000000"));
 }
@@ -258,28 +311,43 @@ fn a_microphone_packet_that_is_empty_too_long_or_takes_no_time_is_not_sealed_and
 fn what_the_phone_s_side_seals_the_accessory_opens_and_the_other_way_round() {
     let mut phone = Sender::phone(&secret(), 42);
     let mut accessory = Receiver::new(&secret(), 42);
-    let first = phone.seal(b"sound", 480).expect("可以封装");
-    let second = phone.seal(b"more", 480).expect("可以封装");
+    let first = phone
+        .seal(b"sound", 480, &mut BytesMut::new())
+        .expect("可以封装");
+    let second = phone
+        .seal(b"more", 480, &mut BytesMut::new())
+        .expect("可以封装");
 
     assert_eq!(first[..2], [0x80, 96], "手机发来的声音的载荷类型");
-    assert_eq!(accessory.open(&first), packet(0, "736f756e64"));
-    assert_eq!(accessory.open(&second), packet(480, "6d6f7265"));
+    assert_eq!(
+        accessory.open(BytesMut::from(&first[..])),
+        packet(0, "736f756e64")
+    );
+    assert_eq!(
+        accessory.open(BytesMut::from(&second[..])),
+        packet(480, "6d6f7265")
+    );
 
     let mut microphone = Sender::microphone(&secret(), 42);
     let mut listening = Receiver::phone(&secret(), 42);
-    let spoken = microphone.seal(b"voice", 320).expect("可以封装");
-    assert_eq!(listening.open(&spoken), packet(0, "766f696365"));
+    let spoken = microphone
+        .seal(b"voice", 320, &mut BytesMut::new())
+        .expect("可以封装");
+    assert_eq!(
+        listening.open(BytesMut::from(&spoken[..])),
+        packet(0, "766f696365")
+    );
 
     // 两个方向的密钥不同：各自的包无法由另一方向的一对解密。
     let again = Sender::phone(&secret(), 42)
-        .seal(b"sound", 480)
+        .seal(b"sound", 480, &mut BytesMut::new())
         .expect("可以封装");
     assert_eq!(
-        Receiver::phone(&secret(), 42).open(&again),
+        Receiver::phone(&secret(), 42).open(BytesMut::from(&again[..])),
         Err(Error::Authentication)
     );
     assert_eq!(
-        Receiver::new(&secret(), 42).open(&spoken),
+        Receiver::new(&secret(), 42).open(BytesMut::from(&spoken[..])),
         Err(Error::Authentication)
     );
 }
@@ -288,23 +356,39 @@ fn what_the_phone_s_side_seals_the_accessory_opens_and_the_other_way_round() {
 fn a_packet_may_be_sealed_at_a_time_stamp_of_the_caller_s_choosing() {
     let mut phone = Sender::phone(&secret(), 42);
     let mut accessory = Receiver::new(&secret(), 42);
-    phone.seal(b"first", 480).expect("可以封装");
+    phone
+        .seal(b"first", 480, &mut BytesMut::new())
+        .expect("可以封装");
 
-    let chosen = phone.seal_at(7, b"again").expect("可以封装");
-    let empty = phone.seal_at(7, b"").expect("空包同样可以封装");
-    let next = phone.seal(b"next", 480).expect("可以封装");
+    let chosen = phone
+        .seal_at(7, b"again", &mut BytesMut::new())
+        .expect("可以封装");
+    let empty = phone
+        .seal_at(7, b"", &mut BytesMut::new())
+        .expect("空包同样可以封装");
+    let next = phone
+        .seal(b"next", 480, &mut BytesMut::new())
+        .expect("可以封装");
 
     assert_eq!(chosen[2..8], [0, 1, 0, 0, 0, 7], "序号仍然递增");
     assert_eq!(empty[2..8], [0, 2, 0, 0, 0, 7]);
-    assert_eq!(accessory.open(&chosen), packet(7, "616761696e"));
-    assert_eq!(accessory.open(&empty), packet(7, ""));
     assert_eq!(
-        accessory.open(&next),
+        accessory.open(BytesMut::from(&chosen[..])),
+        packet(7, "616761696e")
+    );
+    assert_eq!(accessory.open(BytesMut::from(&empty[..])), packet(7, ""));
+    assert_eq!(
+        accessory.open(BytesMut::from(&next[..])),
         packet(480, "6e657874"),
         "所维护的时间戳未被改动"
     );
-    assert_eq!(phone.seal_at(0, &vec![0; MOST_PAYLOAD + 1]), None);
-    assert!(phone.seal_at(0, &vec![0; MOST_PAYLOAD]).is_some());
+    assert_eq!(
+        phone.seal_at(0, &vec![0; MOST_PAYLOAD + 1], &mut BytesMut::new()),
+        None
+    );
+    assert!(phone
+        .seal_at(0, &vec![0; MOST_PAYLOAD], &mut BytesMut::new())
+        .is_some());
 }
 
 #[test]
@@ -403,4 +487,85 @@ fn sound_that_is_not_whole_sample_frames_is_left_alone() {
         );
         assert_eq!(sound, hex(bytes));
     }
+}
+
+#[test]
+fn an_opened_packet_is_deciphered_where_the_datagram_lies() {
+    let mut phone = Sender::phone(&secret(), 42);
+    let mut accessory = Receiver::new(&secret(), 42);
+    let datagram = phone
+        .seal(&[0x5A; 960], 240, &mut BytesMut::new())
+        .expect("可以封装");
+    let lies = datagram.as_ptr() as usize..datagram.as_ptr() as usize + datagram.len();
+
+    let opened = accessory.open(datagram).expect("可以解密");
+
+    assert_eq!(opened.payload[..], [0x5A; 960]);
+    assert_eq!(opened.payload.as_ptr() as usize, lies.start + 12);
+    assert!(opened.payload.as_ptr() as usize + opened.payload.len() <= lies.end);
+}
+
+#[test]
+fn a_packet_is_sealed_at_the_end_of_the_buffer_it_is_given_and_cut_off_from_it() {
+    let mut microphone = Sender::microphone(&secret(), 42);
+    let mut alone = Sender::microphone(&secret(), 42);
+    let mut out = BytesMut::with_capacity(4096);
+    out.extend_from_slice(b"kept");
+    let spare = out.as_ptr() as usize + out.len();
+
+    let packet = microphone.seal(b"voice", 320, &mut out).expect("可以封装");
+
+    assert_eq!(out[..], *b"kept");
+    assert_eq!(packet.as_ptr() as usize, spare, "缓冲区可以容纳时写在其中");
+    assert_eq!(
+        Some(packet),
+        alone.seal(b"voice", 320, &mut BytesMut::new())
+    );
+    // 未能封装时缓冲区不变，也不占用计数。
+    assert_eq!(microphone.seal(&[], 320, &mut out), None);
+    assert_eq!(
+        microphone.seal_at(0, &[0; MOST_PAYLOAD + 1], &mut out),
+        None
+    );
+    assert_eq!(microphone.seal_samples(&[1, 2, 3], 1, &mut out), None);
+    assert_eq!(out[..], *b"kept");
+    assert_eq!(
+        microphone.seal(b"voice", 320, &mut out),
+        alone.seal(b"voice", 320, &mut BytesMut::new())
+    );
+}
+
+#[test]
+fn samples_are_sealed_in_the_byte_order_of_the_wire_and_take_the_time_their_length_says() {
+    let mut samples = Sender::microphone(&secret(), 42);
+    let mut bytes = Sender::microphone(&secret(), 42);
+    let mut listening = Receiver::phone(&secret(), 42);
+    let mut out = BytesMut::new();
+    // 双声道的三个采样帧，低字节在前。
+    let sound = hex("3412ffff0080ff7f01000200");
+
+    let first = samples.seal_samples(&sound, 2, &mut out);
+    assert_eq!(
+        first,
+        bytes.seal(&hex("1234ffff80007fff00010002"), 3, &mut out)
+    );
+    let second = samples.seal_samples(&sound, 2, &mut out);
+    assert_eq!(
+        second,
+        bytes.seal(&hex("1234ffff80007fff00010002"), 3, &mut out)
+    );
+    let second = listening.open(second.expect("可以封装"));
+    assert_eq!(second, packet(3, "1234ffff80007fff00010002"));
+
+    for (unfit, channels) in [(&sound[..0], 2), (&sound[..6], 2), (&sound[..], 0)] {
+        assert_eq!(samples.seal_samples(unfit, channels, &mut out), None);
+    }
+    assert_eq!(
+        samples.seal_samples(&vec![0; MOST_PAYLOAD + 2], 1, &mut out),
+        None
+    );
+    // 未能封装的各段不占时长。
+    let third = samples.seal_samples(&sound[..4], 2, &mut out);
+    let third = listening.open(third.expect("可以封装"));
+    assert_eq!(third, packet(6, "1234ffff"));
 }

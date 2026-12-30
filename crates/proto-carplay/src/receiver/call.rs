@@ -14,7 +14,7 @@ use box_model::input::{Input as Entered, Key, Ratio, Touch};
 use box_model::video::{Codec, Size};
 use box_types::datagram;
 use box_types::stream::ConnId;
-use box_types::{Instant, Segments};
+use box_types::{Instant, Pool, Segments};
 use bytes::{Bytes, BytesMut};
 
 use crate::audio;
@@ -32,6 +32,9 @@ use crate::touch::Contacts;
 
 use super::viewing::{Broken, Viewing};
 use super::{sound_ports, EVENTS, SCREEN, TIMING};
+
+/// 存放声音的池中每个块的容量：可以容纳若干包解码之后的声音与麦克风声音的包。
+const SOUND_BLOCK: usize = 64 * 1024;
 
 /// 事件端口上已建立的连接。
 pub(super) struct Channel {
@@ -87,6 +90,10 @@ pub(super) struct Call {
     pub(super) listening: Option<Format>,
     /// 当前呼叫中已向手机发送过接管主声音的命令。
     pub(super) took: bool,
+    /// 解码所得的一包采样的存放处，每包重复使用。
+    decoded: Vec<u8>,
+    /// 解码之后向上层交付的声音与发送给手机的麦克风声音的包取自其中。
+    pool: Pool,
 }
 
 /// 手机已打开的一路声音。
@@ -128,8 +135,6 @@ pub(super) struct Uplink {
 
 /// 把未压缩的麦克风声音按手机指定的每包采样帧数分包：上层交来的声音长短不一，每满一包发送一次。
 pub(super) struct Packing {
-    /// 一包的采样帧数。
-    frames: u32,
     /// 一包的字节数。
     each: usize,
     /// 尚不足一包的采样。
@@ -143,7 +148,6 @@ impl Packing {
         let each = usize::try_from(frames).ok()?.checked_mul(frame)?;
         let fits = (1..=audio::MOST_PAYLOAD).contains(&each);
         fits.then(|| Packing {
-            frames,
             each,
             pending: Vec::with_capacity(each),
         })
@@ -229,6 +233,8 @@ impl Call {
             uplink: None,
             listening: None,
             took: false,
+            decoded: Vec::new(),
+            pool: Pool::new(SOUND_BLOCK),
         }
     }
 
@@ -378,33 +384,27 @@ impl Call {
             sent,
             ..
         } = uplink;
-        let mut sealed = |payload: &[u8], frames: u32| {
-            if let Some(packet) = sender.seal(payload, frames) {
-                let payload = Bytes::from(packet);
+        let pool = &mut self.pool;
+        let mut packed = |packet: Option<BytesMut>| {
+            if let Some(packet) = packet {
+                let payload = packet.freeze();
                 send(datagram::Request::Send { port, to, payload });
                 *sent = true;
             }
         };
         let Some(coding) = coding else {
-            let Some(packing) = packing else {
-                let mut samples = voice.to_vec();
-                audio::swap_byte_order(&mut samples, format.channels);
-                let frames = u32::try_from(samples.len() / whole).unwrap_or(0);
-                return sealed(&samples, frames);
+            let mut sealed = |samples: &[u8]| {
+                let out = pool.reserve(audio::SMALLEST + samples.len());
+                packed(sender.seal_samples(samples, format.channels, out));
             };
-            let Packing {
-                frames,
-                each,
-                pending,
-            } = packing;
+            let Some(packing) = packing else {
+                return sealed(voice);
+            };
+            let Packing { each, pending } = packing;
             pending.extend_from_slice(voice);
-            let mut packets = pending.chunks_exact_mut(*each);
-            for samples in &mut packets {
-                audio::swap_byte_order(samples, format.channels);
-                sealed(samples, *frames);
-            }
-            let kept = packets.into_remainder().len();
-            let packed = pending.len() - kept;
+            let mut packets = pending.chunks_exact(*each);
+            (&mut packets).for_each(&mut sealed);
+            let packed = pending.len() - packets.remainder().len();
             pending.drain(..packed);
             return;
         };
@@ -420,7 +420,8 @@ impl Call {
         for samples in &mut packets {
             packet.clear();
             if encoder.encode(samples, packet).is_some() {
-                sealed(packet, *step);
+                let out = pool.reserve(audio::SMALLEST + packet.len());
+                packed(sender.seal(packet, *step, out));
             }
         }
         let coded = pending.len() - packets.remainder().len();
@@ -428,12 +429,15 @@ impl Call {
     }
 
     /// 一种声音流的数据端口上收到一包：解密，需要向上层交付的交给 `report`。
+    ///
+    /// 未压缩的声音在数据报所在的内存中原地解密、原地转换字节序，交付的是其中的一段；
+    /// Opus 的声音解码之后复制到池中交付。
     pub(super) fn sounded(
         &mut self,
         now: Instant,
         kind: Kind,
         from: SocketAddr,
-        datagram: &[u8],
+        datagram: BytesMut,
         mut report: impl FnMut(Content),
     ) {
         let sound = self.sounds.iter_mut().find(|sound| sound.kind == kind);
@@ -456,20 +460,20 @@ impl Call {
         if owner.is_some_and(|owner| owner != kind) {
             return;
         }
-        let samples = match &mut sound.decoder {
+        let data = match &mut sound.decoder {
             Some(decoder) => {
-                let mut samples = Vec::new();
-                if decoder.decode(&packet.payload, &mut samples).is_err() {
+                self.decoded.clear();
+                if decoder.decode(&packet.payload, &mut self.decoded).is_err() {
                     return;
                 }
-                samples
+                self.pool.copy(&self.decoded)
             }
             None => {
                 let mut samples = packet.payload;
                 if !audio::swap_byte_order(&mut samples, format.channels) {
                     return;
                 }
-                samples
+                samples.freeze()
             }
         };
         if owner.replace(kind).is_none() {
@@ -477,7 +481,7 @@ impl Call {
         }
         report(Content::Audio(AudioFrame {
             lane,
-            data: Bytes::from(samples),
+            data,
             received: now,
         }));
     }

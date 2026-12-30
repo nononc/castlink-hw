@@ -7,7 +7,7 @@ use box_model::capability::Plan;
 use box_model::input::{Key, Phase, Ratio, Turn};
 use box_model::peer::{PhoneCommand, PhoneEvent};
 use box_types::{Input, InputOf, Instant, Machine, Output, Strict};
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
 use proto_carplay::audio;
 use proto_carplay::modes;
 use proto_carplay::phone::{Command, Event, Interpreter, Sound};
@@ -284,7 +284,7 @@ fn the_microphone_is_asked_for_on_a_call_stream_and_its_sound_is_reported_low_by
     assert_eq!(driven.event(Event::SoundOpened(Kind::Main)), []);
     let packet = audio::Packet {
         timestamp: 0,
-        payload: vec![0x12, 0x34, 0xAB, 0xCD],
+        payload: [0x12, 0x34, 0xAB, 0xCD][..].into(),
     };
     assert_eq!(
         driven.event(Event::Voice(packet)),
@@ -309,7 +309,7 @@ fn on_a_call_stream_in_opus_the_voice_of_the_car_is_decoded_before_it_is_reporte
             .expect("可以编码");
         let packet = audio::Packet {
             timestamp: 0,
-            payload,
+            payload: payload[..].into(),
         };
         let reported = driven.event(Event::Voice(packet));
         let [PhoneEvent::Voice(voice)] = reported.as_slice() else {
@@ -323,7 +323,7 @@ fn on_a_call_stream_in_opus_the_voice_of_the_car_is_decoded_before_it_is_reporte
     // 无法解码的包不上报。
     let broken = audio::Packet {
         timestamp: 0,
-        payload: Vec::new(),
+        payload: BytesMut::new(),
     };
     assert_eq!(driven.event(Event::Voice(broken)), []);
 }

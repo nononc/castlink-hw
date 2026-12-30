@@ -117,10 +117,10 @@ fn the_result_for_sound_names_the_format_what_was_counted_and_both_directions() 
     }
     // 解码远比编码省时。
     assert!(numbers(&lines[1])[0] < numbers(&lines[2])[0], "{lines:?}");
-    // 解密给出载荷时分配一次；加密复制载荷、给出密文、拼成一包，共三次。编码与解码本身不分配。
+    // 解密在数据报所在的内存中进行，加密在取自池中的缓冲区中进行；编码与解码本身不分配。
     assert_eq!(
         lines[3],
-        "每包分配内存：解密并解码 1.000 次，编码并加密 3.000 次"
+        "每包分配内存：解密并解码 0.000 次，编码并加密 0.000 次"
     );
 }
 

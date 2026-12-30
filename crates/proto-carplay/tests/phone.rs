@@ -860,7 +860,7 @@ fn after_hanging_up_the_next_call_starts_from_scratch() {
         samples: Bytes::from_static(&[1, 2]),
         frames: 1,
     });
-    let packet = audio::Sender::microphone(&shared, 9).seal(&[7, 8], 1);
+    let packet = audio::Sender::microphone(&shared, 9).seal(&[7, 8], 1, &mut BytesMut::new());
     driven.datagram(VOICE, BOX, &packet.expect("可以封装"));
     assert_eq!((driven.datagrams(), driven.events()), (vec![], vec![]));
 }
@@ -968,9 +968,9 @@ fn a_sound_the_box_grants_is_played_to_the_port_it_named_and_one_it_leaves_out_i
     let mut box_side = audio::Receiver::new(&accessory.shared, 9);
     let heard = audio::Packet {
         timestamp: 0,
-        payload: vec![1, 2, 3, 4],
+        payload: [1, 2, 3, 4][..].into(),
     };
-    assert_eq!(box_side.open(payload), Ok(heard));
+    assert_eq!(box_side.open(payload[..].into()), Ok(heard));
     assert_eq!(play(&mut driven, Kind::Alternate), [], "另一种流尚未打开");
 
     // 配件的应答中没有该路。
@@ -1008,7 +1008,9 @@ fn the_car_s_voice_is_heard_only_on_the_stream_it_was_asked_on_and_only_from_the
     let (mut driven, mut accessory, [control, ..]) = linked();
     let mut box_side = audio::Sender::microphone(&accessory.shared, 9);
     let mut voice = |driven: &mut Driven, from| {
-        let packet = box_side.seal(&[7, 8], 1).expect("可以封装");
+        let packet = box_side
+            .seal(&[7, 8], 1, &mut BytesMut::new())
+            .expect("可以封装");
         driven.datagram(VOICE, from, &packet);
         driven.events()
     };
@@ -1038,7 +1040,7 @@ fn the_car_s_voice_is_heard_only_on_the_stream_it_was_asked_on_and_only_from_the
     assert_eq!(voice(&mut driven, BYSTANDER), [], "不是来自转接盒");
     let heard = audio::Packet {
         timestamp: 2,
-        payload: vec![7, 8],
+        payload: [7, 8][..].into(),
     };
     assert_eq!(voice(&mut driven, BOX), [Event::Voice(heard)]);
 
@@ -1048,7 +1050,7 @@ fn the_car_s_voice_is_heard_only_on_the_stream_it_was_asked_on_and_only_from_the
 
     // 其他端口上收到的、无法解密的均被丢弃。
     let packet = audio::Sender::microphone(&accessory.shared, 9)
-        .seal(&[7, 8], 1)
+        .seal(&[7, 8], 1, &mut BytesMut::new())
         .expect("可以封装");
     driven.datagram(SOUND, BOX, &packet);
     driven.datagram(VOICE, BOX, &packet[..packet.len() - 1]);

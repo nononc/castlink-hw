@@ -239,6 +239,11 @@ tools/toolchain.sh cargo build --release --package box-bench --target aarch64-un
 `box-bench` 以合成的语音度量这两个方向在 16、24、48 kHz 之下每包的耗时、按实际速率运行时占用一个核的比例，
 以及每包分配内存的次数。编码的耗时随语音的内容而不同；合成的语音始终有声，所得的数值接近上限。
 
+声音在两个方向上稳定之后均不分配内存：手机发来的包在数据报所在的内存中原地解密，未压缩的声音原地转换字节序，
+向上层交付的是其中的一段；Opus 的声音解码之后复制到池中。发送给手机的麦克风声音在取自池中的缓冲区中封包，
+载荷只复制一次。`crates/proto-carplay/tests/receiver.rs` 以整台状态机核对这两个方向的三种情形
+（未压缩、按手机指定的帧数分包、Opus），`crates/box-bench/tests/report.rs` 核对基准报告的分配次数为零。
+
 画面通路的预算由 `crates/box-bench/tests/` 中的用例在门禁中核对：
 
 | 预算 | 核对的内容 |

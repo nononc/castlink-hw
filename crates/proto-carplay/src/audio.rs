@@ -18,9 +18,11 @@
 //! `Sources/Experimental/CarPlaySameDeviceApple/AppleCarPlayAudioEncoder.swift`。出处见仓库根目录的
 //! `THIRD_PARTY_NOTICES.md`。
 
-use alloc::vec::Vec;
+use bytes::{BufMut, BytesMut};
+use chacha20poly1305::aead::AeadInOut;
+use chacha20poly1305::ChaCha20Poly1305;
 
-use crate::crypt::{Key, FROM_PHONE, TAG, TO_PHONE};
+use crate::crypt::{nonce, Key, FROM_PHONE, TAG, TO_PHONE};
 
 const HEADER: usize = 12;
 const COUNT: usize = 8;
@@ -138,12 +140,13 @@ pub enum Error {
 pub struct Packet {
     /// 该包第一个采样的时间戳，以采样帧计。
     pub timestamp: u32,
-    pub payload: Vec<u8>,
+    /// 载荷：位于收到的数据报所在的内存中。
+    pub payload: BytesMut,
 }
 
 /// 接收一侧：手机发来的一路声音。
 pub struct Receiver {
-    key: Key,
+    cipher: ChaCha20Poly1305,
     /// 已见到的最大计数。
     newest: Option<u64>,
     /// 第 n 位为 1：计数比 `newest` 小 n 的包已见到。
@@ -153,43 +156,49 @@ pub struct Receiver {
 impl Receiver {
     /// 配件一侧：接收手机发来的一路声音。
     pub fn new(shared: &[u8], connection: u64) -> Self {
-        Receiver::keyed(Key::of_stream(shared, connection, FROM_PHONE))
+        Receiver::keyed(&Key::of_stream(shared, connection, FROM_PHONE))
     }
 
     /// 手机一侧：接收配件发来的麦克风声音。供仿真与用例使用。
     pub fn phone(shared: &[u8], connection: u64) -> Self {
-        Receiver::keyed(Key::of_stream(shared, connection, TO_PHONE))
+        Receiver::keyed(&Key::of_stream(shared, connection, TO_PHONE))
     }
 
-    fn keyed(key: Key) -> Self {
+    fn keyed(key: &Key) -> Self {
         Receiver {
-            key,
+            cipher: key.cipher(),
             newest: None,
             seen: 0,
         }
     }
 
-    /// 解密一个数据报。无法解密的包不记为已见到。
-    pub fn open(&mut self, datagram: &[u8]) -> Result<Packet, Error> {
+    /// 解密一个数据报：密文在数据报所在的内存中原地解密，载荷不复制。无法解密的包不记为已见到。
+    pub fn open(&mut self, mut datagram: BytesMut) -> Result<Packet, Error> {
         if !(SMALLEST..=LARGEST).contains(&datagram.len()) || !datagram.starts_with(&[0x80]) {
             return Err(Error::Malformed);
         }
-        let (rest, count) = datagram
-            .split_last_chunk::<COUNT>()
-            .ok_or(Error::Malformed)?;
-        let (header, sealed) = rest.split_first_chunk::<HEADER>().ok_or(Error::Malformed)?;
-        let [_, _, _, _, associated @ ..] = header;
-        let [t0, t1, t2, t3, ..] = *associated;
+        let mut body = datagram.split_off(HEADER);
+        let header = datagram.first_chunk::<HEADER>().ok_or(Error::Malformed)?;
+        let [_, _, _, _, associated @ ..] = *header;
+        let [t0, t1, t2, t3, ..] = associated;
+        let (sealed, count) = body.split_last_chunk::<COUNT>().ok_or(Error::Malformed)?;
+        let (_, tag) = sealed.split_last_chunk::<TAG>().ok_or(Error::Malformed)?;
+        let (count, tag) = (*count, *tag);
+        body.truncate(body.len() - COUNT - TAG);
 
-        let number = u64::from_le_bytes(*count);
+        let number = u64::from_le_bytes(count);
         let behind = self.newest.and_then(|newest| newest.checked_sub(number));
         if behind.is_some_and(|behind| behind >= WINDOW || self.seen & (1 << behind) != 0) {
             return Err(Error::Stale);
         }
-        let payload = self
-            .key
-            .open(count, associated, sealed)
-            .ok_or(Error::Authentication)?;
+        self.cipher
+            .decrypt_inout_detached(
+                &nonce(count).into(),
+                &associated,
+                body.as_mut().into(),
+                &tag.into(),
+            )
+            .map_err(|_| Error::Authentication)?;
         match behind {
             Some(behind) => self.seen |= 1 << behind,
             None => {
@@ -205,14 +214,17 @@ impl Receiver {
         }
         Ok(Packet {
             timestamp: u32::from_be_bytes([t0, t1, t2, t3]),
-            payload,
+            payload: body,
         })
     }
 }
 
 /// 发送一侧：把各段声音分别封装为一包。
+///
+/// 各个封装的方法把一包写在 `out` 的末尾并切出：载荷复制一次，在 `out` 中原地加密。`out` 的末尾可以容纳
+/// 一包（[`SMALLEST`] 加载荷的长度）时不分配内存。
 pub struct Sender {
-    key: Key,
+    cipher: ChaCha20Poly1305,
     /// 写入头部的载荷类型。
     kind: u8,
     sequence: u16,
@@ -223,17 +235,17 @@ pub struct Sender {
 impl Sender {
     /// 配件一侧：发送给手机的麦克风声音。
     pub fn microphone(shared: &[u8], connection: u64) -> Self {
-        Sender::keyed(Key::of_stream(shared, connection, TO_PHONE), MICROPHONE)
+        Sender::keyed(&Key::of_stream(shared, connection, TO_PHONE), MICROPHONE)
     }
 
     /// 手机一侧：发送给配件的一路声音。供仿真与用例使用。
     pub fn phone(shared: &[u8], connection: u64) -> Self {
-        Sender::keyed(Key::of_stream(shared, connection, FROM_PHONE), SOUND)
+        Sender::keyed(&Key::of_stream(shared, connection, FROM_PHONE), SOUND)
     }
 
-    fn keyed(key: Key, kind: u8) -> Self {
+    fn keyed(key: &Key, kind: u8) -> Self {
         Sender {
-            key,
+            cipher: key.cipher(),
             kind,
             sequence: 0,
             timestamp: 0,
@@ -244,11 +256,34 @@ impl Sender {
     /// 把一段声音封装为一包。`frames` 是该段的采样帧数，下一包的时间戳据此递增。
     ///
     /// 空的、长度超过 [`MOST_PAYLOAD`] 的、不占时长的声音不封装；计数耗尽之后同样不再封装。
-    pub fn seal(&mut self, payload: &[u8], frames: u32) -> Option<Vec<u8>> {
+    pub fn seal(&mut self, payload: &[u8], frames: u32, out: &mut BytesMut) -> Option<BytesMut> {
         if payload.is_empty() || frames == 0 {
             return None;
         }
-        let packet = self.seal_at(self.timestamp, payload)?;
+        let packet = self.seal_at(self.timestamp, payload, out)?;
+        self.timestamp = self.timestamp.wrapping_add(frames);
+        Some(packet)
+    }
+
+    /// 把一段未压缩的声音封装为一包：`samples` 是低字节在前、`channels` 个声道交错的采样，写入包中时转换为
+    /// 线上的字节序。该段的采样帧数由其长度得出。
+    ///
+    /// 长度不是整数个采样帧的不封装，其余与 [`seal`](Sender::seal) 相同。
+    pub fn seal_samples(
+        &mut self,
+        samples: &[u8],
+        channels: u8,
+        out: &mut BytesMut,
+    ) -> Option<BytesMut> {
+        let frame = 2 * usize::from(channels);
+        if frame == 0 || samples.is_empty() || !samples.len().is_multiple_of(frame) {
+            return None;
+        }
+        let frames = u32::try_from(samples.len() / frame).ok()?;
+        let packet = self.pack(self.timestamp, samples.len(), out, |body| {
+            body.copy_from_slice(samples);
+            swap_byte_order(body, channels);
+        })?;
         self.timestamp = self.timestamp.wrapping_add(frames);
         Some(packet)
     }
@@ -257,8 +292,26 @@ impl Sender {
     /// 用于构造时间戳不递增的包与空包。
     ///
     /// 长度超过 [`MOST_PAYLOAD`] 的不封装；计数耗尽之后同样不再封装。
-    pub fn seal_at(&mut self, timestamp: u32, payload: &[u8]) -> Option<Vec<u8>> {
-        if payload.len() > MOST_PAYLOAD {
+    pub fn seal_at(
+        &mut self,
+        timestamp: u32,
+        payload: &[u8],
+        out: &mut BytesMut,
+    ) -> Option<BytesMut> {
+        self.pack(timestamp, payload.len(), out, |body| {
+            body.copy_from_slice(payload);
+        })
+    }
+
+    /// 在 `out` 的末尾写出一包并切出：载荷占 `len` 个字节，由 `fill` 填入。
+    fn pack(
+        &mut self,
+        timestamp: u32,
+        len: usize,
+        out: &mut BytesMut,
+        fill: impl FnOnce(&mut [u8]),
+    ) -> Option<BytesMut> {
+        if len > MOST_PAYLOAD {
             return None;
         }
         let next = self.counter.checked_add(1)?;
@@ -266,18 +319,25 @@ impl Sender {
         let [t0, t1, t2, t3] = timestamp.to_be_bytes();
         let associated = [t0, t1, t2, t3, 0, 0, 0, 0];
         let count = self.counter.to_le_bytes();
-        let sealed = self.key.seal(&count, &associated, payload.to_vec())?;
+        let kept = out.len();
+        out.reserve(SMALLEST + len);
+        out.put_slice(&[0x80, self.kind, s0, s1]);
+        out.put_slice(&associated);
+        out.put_bytes(0, len);
+        let body = out.get_mut(kept + HEADER..)?;
+        fill(body);
+        let sealed =
+            self.cipher
+                .encrypt_inout_detached(&nonce(count).into(), &associated, body.into());
+        let Ok(tag) = sealed else {
+            out.truncate(kept);
+            return None;
+        };
+        out.put_slice(&tag);
+        out.put_slice(&count);
         self.counter = next;
         self.sequence = self.sequence.wrapping_add(1);
-        Some(
-            [
-                &[0x80, self.kind, s0, s1],
-                associated.as_slice(),
-                &sealed,
-                &count,
-            ]
-            .concat(),
-        )
+        Some(out.split_off(kept))
     }
 }
 
@@ -290,8 +350,10 @@ mod tests {
         let mut microphone = Sender::microphone(b"shared", 1);
         microphone.counter = u64::MAX - 1;
 
-        assert!(microphone.seal(&[1, 2], 1).is_some());
-        assert_eq!(microphone.seal(&[1, 2], 1), None);
+        let mut out = BytesMut::new();
+        assert!(microphone.seal(&[1, 2], 1, &mut out).is_some());
+        assert_eq!(microphone.seal(&[1, 2], 1, &mut out), None);
+        assert!(out.is_empty());
     }
 
     #[test]
@@ -300,8 +362,9 @@ mod tests {
         microphone.sequence = u16::MAX;
         microphone.timestamp = u32::MAX - 1;
 
-        let last = microphone.seal(&[1, 2], 5).expect("可以封装");
-        let next = microphone.seal(&[1, 2], 5).expect("可以封装");
+        let mut out = BytesMut::new();
+        let last = microphone.seal(&[1, 2], 5, &mut out).expect("可以封装");
+        let next = microphone.seal(&[1, 2], 5, &mut out).expect("可以封装");
 
         assert_eq!(last[..8], [0x80, 100, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFE]);
         assert_eq!(next[..8], [0x80, 100, 0, 0, 0, 0, 0, 3]);

@@ -443,7 +443,7 @@ impl Visit {
             Event::SoundRefused(_) => self.main = None,
             Event::Voice(packet) => {
                 let main = self.main.as_mut();
-                let heard = main.and_then(|main| main.heard(packet.payload));
+                let heard = main.and_then(|main| main.heard(packet.payload.to_vec()));
                 seen.extend(heard.map(PhoneEvent::Voice));
             }
             Event::Paired(_) | Event::Heard(_) | Event::Ended => {}
