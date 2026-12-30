@@ -32,9 +32,9 @@ use proto_carplay::modes::{self, Entity};
 use proto_carplay::pairing::{phone, Identity, Phones};
 use proto_carplay::plist::{self, Value};
 use proto_carplay::receiver::{
-    sound_ports, Receiver, Task, ALIVE, BRIEF, CONTROL, EVENTS, MOST_ATTESTING, MOST_LEAVERS,
-    MOST_SETUPS, MOST_UNSENT, MOST_UNVERIFIED, QUIET_LIMIT, RECORD_LIMIT, RETURN_AFTER,
-    RETURN_LIMIT, SCREEN, SCREEN_LIMIT, SETUP_WINDOW, TENURE, TIMING,
+    sound_ports, Receiver, Task, ALIVE, ATTEST_WINDOW, BRIEF, CONTROL, EVENTS, MOST_ATTESTING,
+    MOST_ATTESTS, MOST_LEAVERS, MOST_SETUPS, MOST_UNSENT, MOST_UNVERIFIED, QUIET_LIMIT,
+    RECORD_LIMIT, RETURN_AFTER, RETURN_LIMIT, SCREEN, SCREEN_LIMIT, SETUP_WINDOW, TENURE, TIMING,
 };
 use proto_carplay::rtsp::{self, Response, Version};
 use proto_carplay::screen::{self, Writer};
@@ -5703,4 +5703,49 @@ fn no_more_attestations_wait_for_the_accessory_identity_than_the_limit() {
     assert_eq!(others[0].replies(&mut driven)[0].status, 200);
     owner.send(&mut driven, "POST", "/auth-setup", &attest_request());
     assert_eq!(driven.attests().len(), 2);
+}
+
+/// 一条新的连接要求一次配件认证，配件身份随即答复。给出应答的状态。
+fn attesting_once(driven: &mut Driven) -> u16 {
+    let mut other = Phone::connect(driven, passenger());
+    other.send(driven, "POST", "/auth-setup", &attest_request());
+    if !driven.attests().is_empty() {
+        driven.identified(identity::Notice::Certificate(Bytes::from_static(b"chain")));
+        driven.identified(identity::Notice::Signature(Bytes::from_static(b"signed")));
+    }
+    let replies = other.replies(driven);
+    assert_eq!(replies.len(), 1);
+    driven.hang_up(other.conn);
+    replies[0].status
+}
+
+#[test]
+fn attestation_is_admitted_only_so_many_times_in_a_while_across_connections() {
+    let mut driven = Driven::new(knowing(&[owner()]));
+
+    // 相隔 2 秒的八次均得到认证。
+    for _ in 0..MOST_ATTESTS {
+        assert_eq!(attesting_once(&mut driven), 200);
+        driven.pass(Duration::from_secs(2));
+    }
+
+    // 第一次受理之后不足 `ATTEST_WINDOW`：不向配件身份提出要求，按无法认证应答，连接不被关闭。
+    driven.pass(ATTEST_WINDOW - Duration::from_secs(16) - Duration::from_millis(1));
+    let mut late = Phone::connect(&mut driven, passenger());
+    late.send(&mut driven, "POST", "/auth-setup", &attest_request());
+    assert_eq!(driven.attests(), []);
+    assert_eq!(late.replies(&mut driven)[0].status, 501);
+    assert_eq!(late.ask(&mut driven, "OPTIONS", "*", b"").status, 200);
+    driven.hang_up(late.conn);
+    // 未受理的一次不计入。
+    assert_eq!(attesting_once(&mut driven), 501);
+
+    // 满 `ATTEST_WINDOW`：最早的一次不再计入，可以再受理一次；其后的一次仍不受理。
+    driven.pass(Duration::from_millis(1));
+    assert_eq!(attesting_once(&mut driven), 200);
+    assert_eq!(attesting_once(&mut driven), 501);
+
+    assert_eq!(MOST_ATTESTS, 8);
+    assert_eq!(ATTEST_WINDOW, Duration::from_secs(20));
+    assert_eq!(driven.reported(), []);
 }

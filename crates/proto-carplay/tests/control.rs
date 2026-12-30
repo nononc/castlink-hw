@@ -74,6 +74,8 @@ struct Receiver {
     attests: Vec<[u8; 32]>,
     /// 配件身份的答复：证书与签名；无法给出时为空；暂不答复时没有。
     proof: Option<Option<(Vec<u8>, Vec<u8>)>>,
+    /// 此刻是否受理配件认证。
+    admitting: bool,
 }
 
 /// 用例中配件身份给出的证书与签名：虚构的取值，与对照值所用的相同。
@@ -102,6 +104,7 @@ impl Receiver {
             silent: false,
             attests: Vec::new(),
             proof: Some(Some(proof())),
+            admitting: true,
         }
     }
 
@@ -112,6 +115,7 @@ impl Receiver {
                 identity: &self.identity,
                 pin: "3939",
                 known: &self.known,
+                attesting: self.admitting,
             };
             let Some(event) = self.control.poll(&keys, &mut self.random) else {
                 return;
@@ -989,6 +993,28 @@ fn without_an_accessory_identity_the_attestation_is_answered_as_unsupported() {
     assert!(receiver
         .receive_text(&request("OPTIONS", "*", 2))
         .starts_with("RTSP/1.0 200 OK\r\n"));
+}
+
+#[test]
+fn an_attestation_that_is_not_admitted_is_answered_as_unsupported_whatever_its_body() {
+    let asked = hex(ATTEST);
+    for body in [&asked[..], &asked[..32], &[]] {
+        let mut receiver = Receiver::new();
+        receiver.admitting = false;
+        let reply = response(&receiver.receive(&posted("/auth-setup", 1, body)));
+        assert_eq!(reply.status, 501);
+        assert_eq!(reply.headers.get("CSeq"), Some("1"));
+        assert!(reply.body.is_empty());
+        // 没有向配件身份提出要求，正文不合格式也不结束该连接。
+        assert_eq!(receiver.attests, [] as [[u8; 32]; 0]);
+        assert_eq!(receiver.failed, []);
+
+        // 该连接此后继续使用；受理时同一请求得到认证。
+        receiver.admitting = true;
+        receiver.random = Counting(0x40);
+        let reply = response(&receiver.receive(&posted("/auth-setup", 2, &asked)));
+        assert_eq!(reply.body.to_vec(), hex(ATTESTED));
+    }
 }
 
 #[test]

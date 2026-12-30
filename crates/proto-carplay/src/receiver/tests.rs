@@ -153,6 +153,33 @@ fn more_unverified_connections_than_allowed_do_not_pass() {
 }
 
 #[test]
+fn more_attestations_admitted_or_waiting_than_allowed_do_not_pass() {
+    let admitted = broken(idle(), |receiver| {
+        let times = (0..=MOST_ATTESTS).map(|_| Instant::ORIGIN);
+        receiver.attests.extend(times);
+    });
+    assert_eq!(
+        admitted,
+        Err(String::from("记录的受理配件认证的时刻超过了上限"))
+    );
+
+    let waiting = |count: usize| {
+        broken(idle(), |receiver| {
+            let attesting = (0..count).map(|_| Attesting {
+                conn: ConnId(9),
+                certificate: None,
+            });
+            receiver.attesting.extend(attesting);
+        })
+    };
+    assert_eq!(waiting(MOST_ATTESTING), Ok(()));
+    assert_eq!(
+        waiting(MOST_ATTESTING + 1),
+        Err(String::from("等待配件身份答复的认证超过了上限"))
+    );
+}
+
+#[test]
 fn a_call_whose_control_connection_is_not_kept_does_not_pass() {
     assert_eq!(
         broken(projecting(), |receiver| receiver.desk.links.clear()),

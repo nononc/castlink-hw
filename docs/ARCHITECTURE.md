@@ -274,7 +274,10 @@
 `box_runtime::carplay_easyconn::converter` 以此组装 CarPlay 接入、亿连接出的转接盒：它的下方自左至右依次是朝手机的字节流、
 朝手机的数据报、配对记录的存放处、配件身份、朝车机的字节流。手机在控制连接上要求配件认证时，CarPlay 扮演车机的
 状态机向配件身份请求证书与签名；没有配件身份时该处是 `box_ports::Unidentified`，对每一项请求答复无法完成，
-手机的认证请求随之被告知不支持。
+手机的认证请求随之被告知不支持。有配件身份时该处是 `mfi_identity::Attestor`：签名在端口自身的线程上计算，
+答复就绪时唤醒反应器，驱动所在的线程不因签名而停顿。配件认证不需要验证即可提出：`receiver::ATTEST_WINDOW`
+之内各条连接合计至多受理 `receiver::MOST_ATTESTS` 次，同时等待配件身份答复的至多 `receiver::MOST_ATTESTING` 次；
+不受理时不作任何计算，应答与没有配件身份时相同。
 
 `box_runtime::carplay_carlife::converter` 以同样的方式组装 CarPlay 接入、CarLife 接出的转接盒：内容源、会话与
 中间模型同前者所用的是同一份，只有接收端不同（见 4.11）。`box_runtime::androidauto_easyconn` 与

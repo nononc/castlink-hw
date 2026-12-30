@@ -308,13 +308,13 @@ pub fn serve(
     }
 }
 
-/// 自 `directory` 读取配件身份，构成提供配件身份的端口。无法读取时返回错误。
-fn attestor(directory: &Path) -> io::Result<Attestor> {
+/// 自 `directory` 读取配件身份，构成提供配件身份的端口：答复就绪时唤醒 `reactor`。无法读取时返回错误。
+fn attestor(directory: &Path, reactor: &Reactor) -> io::Result<Attestor> {
     let signer = Signer::from_directory(directory).map_err(|error| {
         let directory = directory.display();
         io::Error::other(format!("配件身份无法读取（{directory}）：{error}"))
     })?;
-    Ok(Attestor::new(signer))
+    Attestor::new(signer, box_ports::Reactor::waker(reactor))
 }
 
 /// 一次组装中与手机一侧的协议、与设备所具备的硬件均无关的部分。
@@ -620,7 +620,7 @@ fn assemble(
         let (bonding, pairing) = (Missing::<Bonding>::new(), Absent);
         return match &carplay.identity {
             Some(directory) => {
-                let identity = attestor(directory)?;
+                let identity = attestor(directory, &assembly.reactor)?;
                 assembly.say(&[format!("{IDENTIFIED}{}", directory.display())]);
                 assembly.run(Equipment {
                     source,
@@ -642,7 +642,8 @@ fn assemble(
         .identity
         .as_deref()
         .ok_or(io::Error::other("设备具备蓝牙时须给出配件身份所在的目录"))?;
-    let (for_phone, for_channel) = (attestor(directory)?, attestor(directory)?);
+    let identity = || attestor(directory, &assembly.reactor);
+    let (for_phone, for_channel) = (identity()?, identity()?);
     assembly.say(&[format!("{IDENTIFIED}{}", directory.display())]);
     let hotspot = &bluetooth.hotspot;
     let wireless = hotspot.for_phone(CHANNEL);

@@ -8,7 +8,7 @@
 //! | `OPTIONS` | 任何时候 | 应答此处支持的各种方法 |
 //! | `POST /pair-setup` | 加密之前 | 配对的一步 |
 //! | `POST /pair-verify` | 加密之前 | 验证的一步 |
-//! | `POST /auth-setup` | 任何时候 | 会话内的配件认证（见 [`crate::attest`]）：交给上层向配件身份取证书与签名 |
+//! | `POST /auth-setup` | 任何时候 | 会话内的配件认证（见 [`crate::attest`]）：交给上层向配件身份取证书与签名；上层此刻不受理时应答 501 |
 //! | `GET /info`、`POST /info` | 任何时候 | 交给上层：能力表 |
 //! | `SETUP` | 加密之后 | 交给上层：建立会话或打开若干路流 |
 //! | `RECORD` | 加密之后 | 交给上层：开始 |
@@ -60,6 +60,9 @@ pub struct Keys<'a> {
     pub pin: &'a str,
     /// 已配对的手机。
     pub known: &'a Phones,
+    /// 此刻是否受理会话内的配件认证。不受理时应答 501，与配件身份无法给出答复时相同，
+    /// 不为该请求做任何计算，也不读取它的正文。
+    pub attesting: bool,
 }
 
 /// 手机的一条请求，须由上层答复。
@@ -375,6 +378,9 @@ impl Control {
                     .verify
                     .request(&request.body, keys.identity, keys.known, fresh);
                 return self.paired(step, reply, Waiting::Verify);
+            }
+            ("POST", "/auth-setup") if !keys.attesting => {
+                return self.send(&reply, 501, "Not Implemented", None);
             }
             ("POST", "/auth-setup") => {
                 let mut secret = [0; attest::KEY];

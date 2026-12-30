@@ -4,6 +4,9 @@
 //! 请求签名时以私钥对挑战做 ECDSA（P-256）签名。签名是确定性的（RFC 6979），不需要随机数；
 //! 输出为裸的 `r‖s`（RFC 4754，各 32 字节，共 64 字节），挑战即待签名的摘要，不再另行散列。
 //!
+//! 签名不在提出要求的线程上计算：[`Signer`] 作为状态机时把每项要求作为一项计算交给运行环境；
+//! [`Attestor`] 作为端口时把要求交给它自身的线程，答复就绪时唤醒反应器。
+//!
 //! 私钥与证书不在本机生成：由运行环境自认证芯片或文件给出。真机上尚未验证。
 //!
 //! [`Signer::from_directory`] 自一个目录中的两份文件构造：证书链 `certificate.p7b` 与私钥 `private.x963`。
@@ -12,7 +15,11 @@
 use std::collections::VecDeque;
 use std::fmt;
 use std::fs;
+use std::io;
 use std::path::Path;
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::task::Waker;
+use std::thread::{self, JoinHandle};
 
 use bytes::Bytes;
 use p256::ecdsa::signature::hazmat::PrehashSigner;
@@ -81,48 +88,14 @@ impl fmt::Display for Load {
 
 impl std::error::Error for Load {}
 
-/// 配件身份：以一把 P-256 私钥与一份证书链回答证书与签名的请求。
-///
-/// 每项请求都交给运行环境计算（emit 一项计算），结果经 [`Input::Done`] 送回后才上报，与认证芯片、
-/// 远程签名服务的答复可能很慢相符。请求证书给出证书链；请求签名以私钥对挑战做 ECDSA（P-256）签名。
-pub struct Signer {
+/// 证书链与私钥：答复各项要求所需的全部内容。
+#[derive(Clone)]
+struct Held {
     certificate: Bytes,
     key: SigningKey,
-    outputs: VecDeque<OutputOf<Signer>>,
 }
 
-impl Signer {
-    /// 以证书链 `certificate` 与 X9.63 表示的私钥 `x963` 构造。
-    ///
-    /// `x963` 是 97 字节：未压缩的公钥点（65 字节）其后是 32 字节的私钥标量。其中的公钥点须与私钥标量相符，
-    /// 否则证书与私钥不是一套，握手时车机一侧验签必然失败，此处即拒绝。
-    pub fn from_x963(certificate: impl Into<Bytes>, x963: &[u8]) -> Result<Self, Invalid> {
-        if x963.len() != X963_LEN {
-            return Err(Invalid::KeyLength);
-        }
-        let (point, scalar) = x963.split_at(1 + 32 + 32);
-        let key = SigningKey::from_slice(scalar).map_err(|_| Invalid::Key)?;
-        let derived = VerifyingKey::from(&key).to_sec1_point(false);
-        if derived.as_bytes() != point {
-            return Err(Invalid::Mismatch);
-        }
-        Ok(Signer {
-            certificate: certificate.into(),
-            key,
-            outputs: VecDeque::new(),
-        })
-    }
-
-    /// 自 `directory` 中的两份文件构造：证书链 `certificate.p7b` 与 X9.63 表示的私钥 `private.x963`。
-    ///
-    /// 两份文件须存在、可读且不过大（各不超过 64 KiB）；证书与私钥须是一套（见 [`Signer::from_x963`]）。
-    pub fn from_directory(directory: impl AsRef<Path>) -> Result<Self, Load> {
-        let directory = directory.as_ref();
-        let certificate = read(directory, CERTIFICATE)?;
-        let key = read(directory, PRIVATE_KEY)?;
-        Signer::from_x963(certificate, &key).map_err(Load::Invalid)
-    }
-
+impl Held {
     /// 对挑战做签名；挑战不是 [`CHALLENGE_LEN`] 字节时没有。
     fn sign(&self, challenge: &[u8]) -> Option<Bytes> {
         if challenge.len() != CHALLENGE_LEN {
@@ -144,29 +117,105 @@ impl Signer {
     }
 }
 
-/// 提供配件身份边界的端口，供经端口驱动的状态机使用：每项要求当即算出答复，按要求提出的先后给出。
+/// 配件身份：以一把 P-256 私钥与一份证书链回答证书与签名的请求。
+///
+/// 每项请求都交给运行环境计算（emit 一项计算），签名在该项计算执行时进行，结果经 [`Input::Done`] 送回后才上报，
+/// 与认证芯片、远程签名服务的答复可能很慢相符。请求证书给出证书链；请求签名以私钥对挑战做 ECDSA（P-256）签名。
+pub struct Signer {
+    held: Held,
+    outputs: VecDeque<OutputOf<Signer>>,
+}
+
+impl Signer {
+    /// 以证书链 `certificate` 与 X9.63 表示的私钥 `x963` 构造。
+    ///
+    /// `x963` 是 97 字节：未压缩的公钥点（65 字节）其后是 32 字节的私钥标量。其中的公钥点须与私钥标量相符，
+    /// 否则证书与私钥不是一套，握手时车机一侧验签必然失败，此处即拒绝。
+    pub fn from_x963(certificate: impl Into<Bytes>, x963: &[u8]) -> Result<Self, Invalid> {
+        if x963.len() != X963_LEN {
+            return Err(Invalid::KeyLength);
+        }
+        let (point, scalar) = x963.split_at(1 + 32 + 32);
+        let key = SigningKey::from_slice(scalar).map_err(|_| Invalid::Key)?;
+        let derived = VerifyingKey::from(&key).to_sec1_point(false);
+        if derived.as_bytes() != point {
+            return Err(Invalid::Mismatch);
+        }
+        Ok(Signer {
+            held: Held {
+                certificate: certificate.into(),
+                key,
+            },
+            outputs: VecDeque::new(),
+        })
+    }
+
+    /// 自 `directory` 中的两份文件构造：证书链 `certificate.p7b` 与 X9.63 表示的私钥 `private.x963`。
+    ///
+    /// 两份文件须存在、可读且不过大（各不超过 64 KiB）；证书与私钥须是一套（见 [`Signer::from_x963`]）。
+    pub fn from_directory(directory: impl AsRef<Path>) -> Result<Self, Load> {
+        let directory = directory.as_ref();
+        let certificate = read(directory, CERTIFICATE)?;
+        let key = read(directory, PRIVATE_KEY)?;
+        Signer::from_x963(certificate, &key).map_err(Load::Invalid)
+    }
+}
+
+/// 提供配件身份边界的端口，供经端口驱动的状态机使用。
+///
+/// 各项要求交给端口自身的线程计算，按要求提出的先后答复：提出要求的线程不因签名而停顿。
+/// 每有一项答复就绪，即唤醒反应器。尚未答复的要求的项数由提出要求的状态机限制。
+/// 不再使用端口时，计算线程在完成已提出的各项之后结束。
 pub struct Attestor {
-    signer: Signer,
-    notices: VecDeque<Notice>,
+    /// 交给计算线程的要求。不再使用端口时先行移除，计算线程随之结束。
+    requests: Option<Sender<Request>>,
+    answers: Receiver<Notice>,
+    worker: Option<JoinHandle<()>>,
 }
 
 impl Attestor {
-    /// 以 `signer` 持有的证书与私钥答复。
-    pub fn new(signer: Signer) -> Self {
-        Attestor {
-            signer,
-            notices: VecDeque::new(),
+    /// 以 `signer` 持有的证书与私钥答复；答复就绪时以 `waker` 唤醒反应器。计算线程无法创建时返回错误。
+    pub fn new(signer: Signer, waker: Waker) -> io::Result<Self> {
+        let (requests, asked) = mpsc::channel::<Request>();
+        let (answered, answers) = mpsc::channel();
+        let held = signer.held;
+        let work = move || {
+            for request in asked {
+                if answered.send(held.answer(request)).is_err() {
+                    break;
+                }
+                waker.wake_by_ref();
+            }
+        };
+        let worker = thread::Builder::new().name("identity".into()).spawn(work)?;
+        Ok(Attestor {
+            requests: Some(requests),
+            answers,
+            worker: Some(worker),
+        })
+    }
+}
+
+impl Drop for Attestor {
+    fn drop(&mut self) {
+        self.requests = None;
+        if let Some(worker) = self.worker.take() {
+            // 计算线程只在通道关闭时结束；它的结束没有可供处理的结果。
+            let _ = worker.join();
         }
     }
 }
 
 impl Port<Identity> for Attestor {
     fn request(&mut self, request: Request) {
-        self.notices.push_back(self.signer.answer(request));
+        if let Some(requests) = &self.requests {
+            // 计算线程在端口存在期间始终接收：发送不会失败。
+            let _ = requests.send(request);
+        }
     }
 
     fn poll(&mut self) -> Option<Notice> {
-        self.notices.pop_front()
+        self.answers.try_recv().ok()
     }
 
     fn pull(&mut self, _supply: &mut dyn Supply<<Identity as Boundary>::Lane>) -> bool {
@@ -186,14 +235,17 @@ fn read(directory: &Path, name: &'static str) -> Result<Vec<u8>, Load> {
     fs::read(&path).map_err(|_| Load::Unreadable(name))
 }
 
-/// 一项请求的答复，由运行环境送回。
-pub struct Answer(Notice);
+/// 一项请求的计算：由运行环境执行，答复由它送回。
+pub struct Answer {
+    held: Held,
+    request: Request,
+}
 
 impl Job for Answer {
     type Done = Notice;
 
     fn run(self) -> Notice {
-        self.0
+        self.held.answer(self.request)
     }
 }
 
@@ -204,7 +256,10 @@ impl Machine for Signer {
 
     fn handle(&mut self, _now: Instant, input: InputOf<Self>) {
         let output = match input {
-            Input::Above(request) => Output::Job(Answer(self.answer(request))),
+            Input::Above(request) => Output::Job(Answer {
+                held: self.held.clone(),
+                request,
+            }),
             Input::Done(notice) => Output::Above(notice),
             Input::Tick => return,
             Input::Below(never) => match never {},
@@ -407,6 +462,93 @@ mod tests {
         fs::remove_dir_all(bad).expect("可以删除");
     }
 
+    /// 记录各次唤醒所在的线程的唤醒句柄。
+    struct Roused(mpsc::Sender<thread::ThreadId>);
+
+    impl std::task::Wake for Roused {
+        fn wake(self: std::sync::Arc<Self>) {
+            self.0.send(thread::current().id()).expect("用例仍在等待");
+        }
+    }
+
+    /// 由固定的测试身份构成的端口，以及各次唤醒所在的线程。
+    fn port() -> (
+        Attestor,
+        mpsc::Receiver<thread::ThreadId>,
+        std::sync::Weak<Roused>,
+    ) {
+        let signer = Signer::from_x963(CERTIFICATE_BYTES, &x963()).expect("证书与私钥是一套");
+        let (roused, wakes) = mpsc::channel();
+        let roused = std::sync::Arc::new(Roused(roused));
+        let kept = std::sync::Arc::downgrade(&roused);
+        let attestor = Attestor::new(signer, Waker::from(roused)).expect("可以创建线程");
+        (attestor, wakes, kept)
+    }
+
+    #[test]
+    fn the_port_answers_in_order_from_a_thread_of_its_own_and_rouses_the_reactor_for_each() {
+        let (mut attestor, wakes, _) = port();
+        assert_eq!(attestor.poll(), None);
+
+        let challenge = Bytes::from_static(&[0x5a; CHALLENGE_LEN]);
+        let short = Bytes::from_static(&[0; CHALLENGE_LEN - 1]);
+        attestor.request(Request::Certificate);
+        attestor.request(Request::Sign {
+            challenge: challenge.clone(),
+        });
+        attestor.request(Request::Sign { challenge: short });
+
+        // 每项答复各唤醒一次，均不在提出要求的线程上。
+        let here = thread::current().id();
+        for _ in 0..3 {
+            let woken = wakes.recv_timeout(std::time::Duration::from_secs(30));
+            assert_ne!(woken.expect("每项答复就绪时唤醒一次"), here);
+        }
+        assert_eq!(
+            attestor.poll(),
+            Some(Notice::Certificate(Bytes::from_static(CERTIFICATE_BYTES)))
+        );
+        let Some(Notice::Signature(signature)) = attestor.poll() else {
+            panic!("请求签名应当得到签名");
+        };
+        let parsed = Signature::from_slice(&signature).expect("是一个签名");
+        verifying_key()
+            .verify_prehash(&challenge, &parsed)
+            .expect("签名由对应的公钥验证通过");
+        assert_eq!(attestor.poll(), Some(Notice::Unavailable));
+        assert_eq!(attestor.poll(), None);
+        assert!(wakes.try_recv().is_err(), "没有多余的唤醒");
+
+        let mut nothing =
+            |lane: std::convert::Infallible, _: usize, _: &mut box_types::Segments| match lane {};
+        assert!(!attestor.pull(&mut nothing));
+    }
+
+    #[test]
+    fn a_port_no_longer_used_ends_its_thread() {
+        let (mut attestor, _wakes, kept) = port();
+        attestor.request(Request::Certificate);
+        assert!(kept.upgrade().is_some());
+
+        drop(attestor);
+        // 计算线程持有唤醒句柄：线程结束之后句柄不再被任何一方持有。
+        assert!(kept.upgrade().is_none());
+    }
+
+    #[test]
+    fn the_signature_is_computed_when_the_job_runs_on_whichever_thread_runs_it() {
+        let mut signer = ready();
+        let now = Instant::ORIGIN;
+        let challenge = Bytes::from_static(&[7; CHALLENGE_LEN]);
+        signer.handle(now, Input::Above(Request::Sign { challenge }));
+        let Some(Output::Job(job)) = signer.poll_output(now) else {
+            panic!("每项要求都应当交给运行环境计算");
+        };
+        let elsewhere = thread::spawn(move || job.run());
+        let done = elsewhere.join().expect("计算不致崩溃");
+        assert!(matches!(done, Notice::Signature(_)));
+    }
+
     #[test]
     fn the_errors_describe_themselves() {
         // 说明文字覆盖各个分支，不含证书或私钥的内容。
@@ -418,38 +560,5 @@ mod tests {
         write!(buffer, "{}", Load::Unreadable(CERTIFICATE)).expect("可以写出");
         write!(buffer, "{}", Load::TooLarge(PRIVATE_KEY)).expect("可以写出");
         assert!(!buffer.is_empty());
-    }
-
-    #[test]
-    fn as_a_port_it_answers_each_request_at_once_and_in_the_order_asked() {
-        let signer = Signer::from_x963(CERTIFICATE_BYTES, &x963()).expect("证书与私钥是一套");
-        let mut port = Attestor::new(signer);
-        assert_eq!(port.poll(), None);
-
-        let challenge = Bytes::from_static(&[0x5a; CHALLENGE_LEN]);
-        port.request(Request::Sign {
-            challenge: challenge.clone(),
-        });
-        port.request(Request::Certificate);
-        // 长度不符的挑战无法签名：该项的答复是无法完成，其后的各项不受影响。
-        port.request(Request::Sign {
-            challenge: Bytes::from_static(b"short"),
-        });
-        port.request(Request::Certificate);
-
-        // 与经状态机提出同一项要求得到的答复相同。
-        let mut machine = ready();
-        let signed = answer(&mut machine, Request::Sign { challenge });
-        assert!(matches!(signed, Notice::Signature(_)));
-        let certificate = Notice::Certificate(Bytes::from_static(CERTIFICATE_BYTES));
-        assert_eq!(port.poll(), Some(signed));
-        assert_eq!(port.poll(), Some(certificate.clone()));
-        assert_eq!(port.poll(), Some(Notice::Unavailable));
-        assert_eq!(port.poll(), Some(certificate));
-        assert_eq!(port.poll(), None);
-
-        let mut nothing =
-            |lane: std::convert::Infallible, _: usize, _: &mut box_types::Segments| match lane {};
-        assert!(!port.pull(&mut nothing));
     }
 }

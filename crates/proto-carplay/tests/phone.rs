@@ -229,6 +229,7 @@ impl Accessory {
                 identity: &identity,
                 pin: PIN,
                 known: &self.known,
+                attesting: true,
             };
             let Some(event) = self.control.poll(&keys, &mut self.random) else {
                 return;

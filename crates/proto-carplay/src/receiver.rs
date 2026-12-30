@@ -23,6 +23,9 @@
 //!    逐次加长。来自该地址的呼叫存续满 [`BRIEF`] 之后，不论它如何结束，推迟的时长从头算起。
 //!    配对的第 1 步不需要口令即可提出，却要配件作两次大数的幂运算：[`SETUP_WINDOW`] 之内至多开始
 //!    [`MOST_SETUPS`] 次配对，超出时关闭提出配对的连接。验证不受此限。
+//!    会话内的配件认证同样不需要验证即可提出，每次要配件作一次密钥协商、要配件身份作一次签名：
+//!    [`ATTEST_WINDOW`] 之内各条连接合计至多受理 [`MOST_ATTESTS`] 次，同时等待配件身份答复的至多
+//!    [`MOST_ATTESTING`] 次；不受理时不作任何计算，按配件身份无法给出答复应答，连接不被关闭。
 //! 2. 事件端口（[`EVENTS`]）：呼叫建立会话（不带流的 `SETUP`）时，配件在应答中给出该端口；手机随后建立连接，
 //!    配件在该连接上发送命令（见 [`crate::events`]）。
 //! 3. 画面端口（[`SCREEN`]）：手机在带流的 `SETUP` 中请求打开画面流，配件在应答中给出该端口；手机随后建立
@@ -208,8 +211,15 @@ pub const MOST_LEAVERS: usize = 8;
 pub const MOST_SETUPS: usize = 4;
 /// 计算配对次数的时间范围。
 pub const SETUP_WINDOW: Duration = Duration::from_secs(20);
-/// 同时等待配件身份答复的认证的个数上限。超出时不再向配件身份提出要求，按配件身份无法给出答复处理。
+/// 同时等待配件身份答复的认证的个数上限。已达上限时不受理新的认证，按配件身份无法给出答复应答。
 pub const MOST_ATTESTING: usize = 4;
+/// [`ATTEST_WINDOW`] 之内受理的配件认证的次数上限，各条连接合计。已达上限时同样不受理。
+///
+/// 手机每次接入要求一次认证；它接连重新接入时，各次之间的间隔逐次加倍（见 [`RETURN_AFTER`]），
+/// 在该时间范围之内不超过五次。
+pub const MOST_ATTESTS: usize = 8;
+/// 计算配件认证次数的时间范围。
+pub const ATTEST_WINDOW: Duration = Duration::from_secs(20);
 /// 计划变更、当前呼叫被关闭之后，等待手机重新接入并构成新的呼叫的最长时间。
 pub const RETURN_LIMIT: Duration = Duration::from_secs(15);
 /// 画面流中的一条记录自开始到达至到齐的最长时间。手机的一条记录是一次写入，应当随即到齐。
@@ -365,6 +375,8 @@ pub struct Receiver {
     attesting: VecDeque<Attesting>,
     /// 最近几次配对开始的时刻，至多 [`MOST_SETUPS`] 个，早的在前。
     setups: VecDeque<Instant>,
+    /// 最近几次受理配件认证的时刻，至多 [`MOST_ATTESTS`] 个，早的在前。
+    attests: VecDeque<Instant>,
     /// 推迟验证的各个地址，至多 [`MOST_LEAVERS`] 个。
     leavers: Vec<Leaver>,
     /// 本次调用中结束的呼叫，调用结束之前计入 `leavers`。
@@ -395,6 +407,7 @@ impl Receiver {
             desk: Desk::default(),
             attesting: VecDeque::new(),
             setups: VecDeque::new(),
+            attests: VecDeque::new(),
             leavers: Vec::new(),
             gone: None,
         };
@@ -735,6 +748,7 @@ impl Receiver {
     /// 处理一条控制连接上当前可以处理的全部事项。
     fn serve(&mut self, now: Instant, conn: ConnId) {
         loop {
+            let may_attest = self.may_attest(now);
             let Some(link) = self.desk.link_mut(conn) else {
                 return;
             };
@@ -742,6 +756,7 @@ impl Receiver {
                 identity: &self.settings.identity,
                 pin: &self.settings.pin,
                 known: &self.phones,
+                attesting: may_attest,
             };
             let Some(event) = link.control.poll(&keys, &mut self.entropy) else {
                 return;
@@ -779,11 +794,20 @@ impl Receiver {
         }
     }
 
-    /// 一条控制连接上的手机要求会话内的配件认证：向配件身份先后要求证书与对 `challenge` 的签名。
-    fn attest(&mut self, now: Instant, conn: ConnId, challenge: &[u8]) {
-        if self.attesting.len() >= MOST_ATTESTING {
-            return self.proved(now, conn, None);
+    /// 此刻可否受理一次配件认证：等待配件身份答复的认证未达 [`MOST_ATTESTING`]，
+    /// 且 [`ATTEST_WINDOW`] 之内受理的次数未达 [`MOST_ATTESTS`]。
+    fn may_attest(&mut self, now: Instant) -> bool {
+        let lapsed = |earliest: &Instant| now >= *earliest + ATTEST_WINDOW;
+        while self.attests.front().is_some_and(lapsed) {
+            self.attests.pop_front();
         }
+        self.attesting.len() < MOST_ATTESTING && self.attests.len() < MOST_ATTESTS
+    }
+
+    /// 一条控制连接上的手机要求会话内的配件认证，且已受理：把此刻计入，向配件身份先后要求证书与对
+    /// `challenge` 的签名。
+    fn attest(&mut self, now: Instant, conn: ConnId, challenge: &[u8]) {
+        self.attests.push_back(now);
         let challenge = Bytes::copy_from_slice(challenge);
         for request in [
             identity::Request::Certificate,
@@ -1061,6 +1085,12 @@ impl Machine for Receiver {
         }
         if self.setups.len() > MOST_SETUPS {
             return Err(String::from("记录的配对开始的时刻超过了上限"));
+        }
+        if self.attests.len() > MOST_ATTESTS {
+            return Err(String::from("记录的受理配件认证的时刻超过了上限"));
+        }
+        if self.attesting.len() > MOST_ATTESTING {
+            return Err(String::from("等待配件身份答复的认证超过了上限"));
         }
         if self.gone.is_some() {
             return Err(String::from("结束的呼叫尚未计入推迟验证的各个地址"));
