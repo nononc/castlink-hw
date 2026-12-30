@@ -33,8 +33,11 @@
 //! | `hotspot-name` | 转接盒自设的热点的名称：经配件通道告知手机。热点由操作系统提供 | `bluetooth` 为 `yes` 时必须给出 |
 //! | `hotspot-password` | 该热点的密码 | `bluetooth` 为 `yes` 时必须给出 |
 //! | `hotspot-channel` | 该热点所在的信道 | `bluetooth` 为 `yes` 时必须给出 |
+//! | `bluetooth-while-casting` | 投屏期间蓝牙的策略：`quiet` 或 `keep`。`quiet`：画面在送达期间停止进行中的查找，并使各条经典蓝牙连接处于 sniff，投屏结束时恢复；`keep`：不改变蓝牙 | `quiet` |
+//! | `bluetooth-sniff-interval` | sniff 的间隔，单位为毫秒，100 至 1280 的整数 | 500 |
 //!
-//! `bus` 与热点的三项只在 `bluetooth` 为 `yes` 时使用，否则不得给出。`package` 只在车机一侧的协议是亿连时使用，
+//! `bus`、热点的三项与 `bluetooth-while-casting` 只在 `bluetooth` 为 `yes` 时使用，否则不得给出；
+//! `bluetooth-sniff-interval` 只在 `bluetooth-while-casting` 为 `quiet` 时使用。`package` 只在车机一侧的协议是亿连时使用，
 //! 否则不得给出；协议是 CarLife 时须给出 `car` 与 `neighbours` 之一。`car-usb` 只在车机一侧的协议是亿连时使用，
 //! 给出时不得给出 `car` 与 `neighbours`；`car-usb-attachment` 与 `car-usb-controller` 只与 `car-usb` 一并给出。
 //!
@@ -46,6 +49,7 @@
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 
+use ble_bluez::radio::Interval;
 use box_runtime::carplay::{hardware, Preferences};
 use box_runtime::hotspot::Hotspot;
 
@@ -56,6 +60,15 @@ pub const HOST: &str = "castlink";
 /// 未给出时系统总线的套接字。
 pub const BUS: &str = "/run/dbus/system_bus_socket";
 
+/// 投屏期间蓝牙的策略。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Casting {
+    /// 不改变蓝牙。
+    Keep,
+    /// 画面在送达期间停止进行中的查找，并使各条经典连接处于 sniff：其中是 sniff 的间隔。
+    Quiet(Interval),
+}
+
 /// 设备具备蓝牙时的各项设定。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Bluetooth {
@@ -63,6 +76,8 @@ pub struct Bluetooth {
     pub bus: PathBuf,
     /// 转接盒自设的热点，其中的地址即 `announce`：经配件通道告知手机。
     pub hotspot: Hotspot,
+    /// 投屏期间蓝牙的策略。
+    pub casting: Casting,
 }
 
 /// 手机一侧的协议，连同只为该协议所用的各项设定。
@@ -190,7 +205,7 @@ impl CarPlay {
 }
 
 /// 各项的名称，按说明中的次序。
-const NAMES: [&str; 29] = [
+const NAMES: [&str; 31] = [
     "name",
     "phone-protocol",
     "device-id",
@@ -220,10 +235,19 @@ const NAMES: [&str; 29] = [
     "hotspot-name",
     "hotspot-password",
     "hotspot-channel",
+    "bluetooth-while-casting",
+    "bluetooth-sniff-interval",
 ];
 
 /// 只在设备具备蓝牙时使用的各项。
-const WITH_BLUETOOTH: [&str; 4] = ["bus", "hotspot-name", "hotspot-password", "hotspot-channel"];
+const WITH_BLUETOOTH: [&str; 6] = [
+    "bus",
+    "hotspot-name",
+    "hotspot-password",
+    "hotspot-channel",
+    "bluetooth-while-casting",
+    "bluetooth-sniff-interval",
+];
 /// 只在手机一侧的协议是 CarPlay 时使用的各项。
 const WITH_CARPLAY: [&str; 5] = ["device-id", "pin", "announce", "identity", "bluetooth"];
 /// 只在手机一侧的协议是 Android Auto 时使用的各项。
@@ -521,9 +545,29 @@ impl Bluetooth {
         if bus.is_empty() {
             return Err("bus 应当是一个套接字的路径".to_string());
         }
+        let interval = match given.take("bluetooth-sniff-interval") {
+            Some(millis) => Some(millis.parse().ok().and_then(Interval::from_millis).ok_or(
+                format!(
+                    "bluetooth-sniff-interval 应当是 {} 至 {} 的整数",
+                    Interval::SHORTEST,
+                    Interval::LONGEST
+                ),
+            )?),
+            None => None,
+        };
+        let casting = match (given.take("bluetooth-while-casting").as_deref(), interval) {
+            (None | Some("quiet"), interval) => Casting::Quiet(interval.unwrap_or_default()),
+            (Some("keep"), None) => Casting::Keep,
+            (Some("keep"), Some(_)) => {
+                let only = "bluetooth-sniff-interval 只在 bluetooth-while-casting 为 quiet 时使用";
+                return Err(only.to_string());
+            }
+            (Some(_), _) => return Err("bluetooth-while-casting 应当是 quiet 或 keep".to_string()),
+        };
         Ok(Bluetooth {
             bus: bus.into(),
             hotspot,
+            casting,
         })
     }
 }

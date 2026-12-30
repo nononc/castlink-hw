@@ -1092,6 +1092,12 @@ BlueZ 上的后端在 `ble-bluez` 中，经 D-Bus 与本机的 `bluetoothd` 往�
 手机要求的配件认证所需的证书与签名取自配置给出的目录（`mfi_identity`），没有给出时答复无法认证；
 配件通道上的认证使用同一份配件身份。
 
+四种朝车机的组合均在监督器之上加有决定其他无线电何时安静的一层（`box_runtime::radio::hushed`，见 4.1）。
+设备具备蓝牙、且配置要求投屏期间使蓝牙安静时（`bluetooth-while-casting`，默认如此），管理其他无线电的一层
+原样通过，其下是射频的端口（`ble_bluez::radio::Sniffer`，见 6.2），它所处的环境
+（`castlink_box::bluetooth::Controllers`）经 `hci-socket` 打开套接字并登记到反应器的等待中；
+否则该层缺席，相应的一处没有边界。端口给出的结果在每一轮驱动之间取走，写入运行日志（`Troubles::aired`）。
+
 车机一侧的协议由配置给出（`car-protocol`）。CarLife 的车机由转接盒发出的数据报找到转接盒
 （`box_runtime::carlife::wireless`，见 4.11）：配置给出了车机的地址时发往该地址，
 没有给出时发往邻居表中的各台主机。

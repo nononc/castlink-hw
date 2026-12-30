@@ -285,6 +285,7 @@ dependencies = [
  "box-ports",
  "box-runtime",
  "box-types",
+ "hci-socket",
  "mfi-identity",
  "mio",
  "rustix",

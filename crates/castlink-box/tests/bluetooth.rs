@@ -19,10 +19,13 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
+use ble_bluez::radio::Interval;
 use box_runtime::hotspot::Hotspot;
 use box_runtime::journal::{lines, Seen};
-use castlink_box::config::{Bluetooth, CarPlay, CarProtocol, Common, Phone, HOST, PACKAGE};
-use castlink_box::{serve, Config, IDENTIFIED, INVITING};
+use castlink_box::config::{
+    Bluetooth, CarPlay, CarProtocol, Casting, Common, Phone, HOST, PACKAGE,
+};
+use castlink_box::{serve, Config, HUSHING, IDENTIFIED, INVITING, UNHUSHED};
 use support::{bus, target, Bus, GUID};
 use zbus::message::Message;
 use zbus::{OwnedObjectPath, OwnedVariant, Variant};
@@ -328,6 +331,7 @@ fn the_identity_is_read_from_its_directory_and_bluetooth_is_used_through_bluetoo
     let bluetooth = Some(Bluetooth {
         bus: socket.clone(),
         hotspot,
+        casting: Casting::Quiet(Interval::default()),
     });
     let paged = Common {
         page: Some(PAGE),
@@ -363,10 +367,29 @@ fn the_identity_is_read_from_its_directory_and_bluetooth_is_used_through_bluetoo
         [
             from.clone(),
             inviting.clone(),
+            format!("{HUSHING}500 毫秒"),
             "配置页：端口 18475".to_string(),
             "状态：等待车机与手机".to_string(),
         ]
     );
+    // 配置要求投屏期间不改变蓝牙时，说明的是该项。
+    let Phone::CarPlay(kept) = wireless.phone.clone() else {
+        unreachable!("手机一侧的协议是 CarPlay");
+    };
+    let keeping = kept.bluetooth.map(|bluetooth| Bluetooth {
+        casting: Casting::Keep,
+        ..bluetooth
+    });
+    let untouched = Config {
+        phone: Phone::CarPlay(CarPlay {
+            bluetooth: keeping,
+            ..kept
+        }),
+        common: wireless.common.clone(),
+    };
+    let said = told_for(&untouched, Duration::from_millis(600)).expect("可以运行");
+    assert_eq!(said[4], UNHUSHED);
+    assert_eq!(said.len(), 7);
     // 热点的密码不写入日志。
     assert!(
         said.iter().all(|line| !line.contains("box-secret-1")),

@@ -23,6 +23,9 @@
 //! 配置说明设备具备蓝牙时（蓝牙经系统的 `bluetoothd` 使用，见 `ble_bluez`），手机经蓝牙上的配件通道被邀请：
 //! 邀请中有转接盒自设的热点与转接盒在其上的地址，手机连接该热点之后接入；只接纳应邀而来的手机。
 //! 配置页上可以开启配对窗口，窗口开启期间附近的设备可以与转接盒配对。
+//! 蓝牙与投屏所用的无线网络共用射频：画面在送达期间，转接盒按配置使蓝牙安静（停止进行中的查找，
+//! 各条经典连接处于 sniff），投屏结束时恢复；每次进入安静与恢复的结果各说明一行。无法执行时
+//! （例如没有所需的权限）说明原因，投屏不受影响。
 //!
 //! 使用者可以在配置页上更改名称与配对口令、忘记已配对的手机。这些内容在组装时给出：
 //! 使用者提出更改时，把更改之后的内容保存到同一目录中，然后重新读回、重新组装（[`serve`]）。
@@ -50,6 +53,7 @@ use adapters_linux::storage::Folder;
 use adapters_linux::{entropy, Arp, Reactor, Tcp, Udp};
 use ble_bluez::bonding::Agent;
 use ble_bluez::channel::Channel;
+use ble_bluez::radio::{self, Sniffer};
 use box_model::endpoint::SourceEnd;
 use box_ports::storage::Keeper;
 use box_ports::{Absent, Port, Unidentified};
@@ -66,14 +70,16 @@ use box_runtime::discovery::{discoverable, Command, Discoverable, Event, Host, S
 use box_runtime::driver::Driver;
 use box_runtime::easyconn::{self, Invited, Sought, Wired};
 use box_runtime::journal::{lines, watch_with, Seen, Watched};
+use box_runtime::radio::{hushed, Hushed};
 use box_runtime::supervisor::{supervise, Policy, Supervised};
 use box_types::bonding::Bonding;
+use box_types::radio::Radio;
 use box_types::{Both, Control, Either, Machine, Missing, Passthrough};
 use mfi_identity::{Attestor, Signer};
 
-use bluetooth::SystemBus;
+use bluetooth::{Controllers, SystemBus};
 pub use config::Config;
-use config::{CarPlay, CarProtocol, Common, Phone};
+use config::{CarPlay, CarProtocol, Casting, Common, Phone};
 
 /// 命令行的用法。
 pub const USAGE: &str = "用法：castlink-box <配置文件>";
@@ -93,6 +99,10 @@ pub const CABLED: &str = "车机经 USB 线缆接入：复用通道的接口由�
 pub const IDENTIFIED: &str = "配件身份：取自 ";
 /// 配置说明设备具备蓝牙时说明的一行的开头，其后是热点的名称与转接盒在其上的地址。
 pub const INVITING: &str = "蓝牙：手机经配件通道邀请，连接热点 ";
+/// 投屏期间使蓝牙安静时说明的一行的开头，其后是 sniff 的间隔。
+pub const HUSHING: &str = "投屏期间蓝牙安静：停止查找，经典连接处于 sniff，间隔 ";
+/// 投屏期间不改变蓝牙时说明的一行。
+pub const UNHUSHED: &str = "投屏期间不改变蓝牙";
 /// 手机一侧的协议是 Android Auto 时说明的一行的开头，其后是证书与私钥所在的目录。
 pub const HOSTING: &str = "手机一侧的协议是 Android Auto：握手所用的证书与私钥取自 ";
 /// 手机一侧的协议是 CarLife 时说明的一行的开头，其后是转接盒等待手机发来数据报的端口，
@@ -139,16 +149,37 @@ type Network<I> = ((Tcp, Udp), (Keeper<Records, Folder>, I));
 type Wireless = (Network<Attestor>, (Channel<SystemBus>, Attestor));
 /// 配置页的各个端口：配置页所用的字节流，以及提供配对的一层的端口 `G`；设备不具备相应的硬件时该处没有边界。
 type Console<G> = (Tcp, G);
-/// 转接盒的全部端口：朝手机的各个端口 `P`、朝车机的各个端口 `Q` 与浏览器接收端的字节流、配置页的各个端口，
-/// 以及公布服务所用的数据报。
-type Ports<P, Q, G> = (((P, (Q, Tcp)), Console<G>), Udp);
+/// 转接盒的全部端口：朝手机的各个端口 `P`、朝车机的各个端口 `Q` 与浏览器接收端的字节流、
+/// 管理其他无线电的一层的端口 `A`（设备不具备这样的无线电、或配置要求不改变它时该处没有边界）、
+/// 配置页的各个端口，以及公布服务所用的数据报。
+type Ports<P, Q, A, G> = ((((P, (Q, Tcp)), A), Console<G>), Udp);
 /// 车机由转接盒查找时朝车机的各个端口：朝车机的字节流，两处没有边界（设备不具备的低功耗蓝牙与无线网络的
 /// 客户端一侧），邀请所用的字节流，以及查找车机所用的各个端口（多播 DNS 所用的数据报、试探邻居所用的字节流、邻居表）。
 type Seeking = (Tcp, (Absent, (Absent, (Tcp, (Udp, (Tcp, Arp))))));
 /// 车机一侧的协议是 CarLife 时朝车机的各个端口：朝车机的字节流，寻找车机所用的数据报与邻居表。
 type Calling = (Tcp, (Udp, Arp));
-/// 受监督、带有配置页并在网络上公布服务的转接盒：内容源是 `S`，朝车机的一侧是 `K`，提供配对的一层是 `B`。
-type Boxed<S, K, B> = Discoverable<Consoled<Supervised<S, Shared<K>>, B>>;
+/// 受监督、带有配置页并在网络上公布服务的转接盒：内容源是 `S`，朝车机的一侧是 `K`，
+/// 管理其他无线电的一层是 `R`，提供配对的一层是 `B`。
+type Boxed<S, K, R, B> = Discoverable<Consoled<Hushed<Supervised<S, Shared<K>>, R>, B>>;
+
+/// 管理其他无线电的一层的端口：其中可以有进入安静与恢复的结果。
+trait Airwaves {
+    /// 尚未说明过的各项结果，逐行说明；`troubles` 记录已经说明到何处。
+    fn aired(&self, troubles: &mut Troubles) -> Vec<String>;
+}
+
+/// 该处没有边界时没有结果。
+impl Airwaves for Absent {
+    fn aired(&self, _troubles: &mut Troubles) -> Vec<String> {
+        Vec::new()
+    }
+}
+
+impl<H: radio::Host> Airwaves for Sniffer<H> {
+    fn aired(&self, troubles: &mut Troubles) -> Vec<String> {
+        troubles.aired(self)
+    }
+}
 
 /// 朝手机的各个端口：其中可以有配对记录的存放处。
 trait TowardPhone {
@@ -182,8 +213,8 @@ impl TowardPhone for (Tcp, Udp) {
     }
 }
 
-/// 随设备所具备的硬件而不同的部分：朝手机的一侧，以及提供配对的一层。
-struct Equipment<S, P, B, G> {
+/// 随设备所具备的硬件而不同的部分：朝手机的一侧、提供配对的一层，以及管理其他无线电的一层。
+struct Equipment<S, P, B, G, R, A> {
     /// 朝手机的一侧。
     source: S,
     /// 它下方的各个端口。
@@ -192,6 +223,25 @@ struct Equipment<S, P, B, G> {
     bonding: B,
     /// 该层下方的端口。
     pairing: G,
+    /// 管理其他无线电的一层。设备不具备这样的无线电、或配置要求不改变它时是缺席的一层。
+    radio: R,
+    /// 该层下方的端口。
+    airwaves: A,
+}
+
+impl<S, P> Equipment<S, P, Missing<Bonding>, Absent, Missing<Radio>, Absent> {
+    /// 设备不具备蓝牙时的部分：朝手机的一侧是 `source`，它下方的各个端口是 `toward_phone`；
+    /// 提供配对的一层与管理其他无线电的一层缺席。
+    fn plain(source: S, toward_phone: P) -> Self {
+        Equipment {
+            source,
+            toward_phone,
+            bonding: Missing::new(),
+            pairing: Absent,
+            radio: Missing::new(),
+            airwaves: Absent,
+        }
+    }
 }
 
 /// 端口的故障中已经说明过的部分：每一次故障只说明一次。
@@ -203,6 +253,8 @@ pub struct Troubles {
     unheard: usize,
     /// 浏览器接收端未能监听的端口数。
     unwatched: usize,
+    /// 管理其他无线电的一层已经说明过的结果的项数。
+    aired: u64,
 }
 
 impl Troubles {
@@ -239,6 +291,14 @@ impl Troubles {
         self.unwatched = refused.len();
         news
     }
+
+    /// 上一次调用以来蓝牙进入安静与恢复的各项结果，逐行说明。它们不是故障，经同一途径说明：
+    /// 射频的边界没有报告。没有新的结果时不占用堆。
+    pub fn aired<H: radio::Host>(&mut self, radio: &Sniffer<H>) -> Vec<String> {
+        let news = radio.since(self.aired).map(str::to_string).collect();
+        self.aired = radio.said();
+        news
+    }
 }
 
 /// 驱动组装好的转接盒 `machine`：`ports` 自左至右是朝手机的各个端口、朝车机的各个端口、
@@ -246,9 +306,9 @@ impl Troubles {
 /// 给出 `publish` 时先下达该命令；`preface` 是组装期间已经交给 `report` 的各行，记入运行日志；
 /// 运行到 `limit`，没有时一直运行；其间得知的每一件事交给 `report`。
 /// 使用者在配置页上提出更改时不再运行，返回该项更改。
-fn attend<M, P, Q, G>(
+fn attend<M, P, Q, A, G>(
     machine: M,
-    ports: Ports<P, Q, G>,
+    ports: Ports<P, Q, A, G>,
     reactor: Reactor,
     publish: Option<Command>,
     limit: Option<Duration>,
@@ -258,7 +318,8 @@ fn attend<M, P, Q, G>(
 where
     M: Watched<Up = Both<Managed, Control<Command, Event>>>,
     P: TowardPhone,
-    Ports<P, Q, G>: Port<M::Down>,
+    A: Airwaves,
+    Ports<P, Q, A, G>: Port<M::Down>,
 {
     let mut driver = Driver::new(machine, ports, reactor);
     if let Some(publish) = publish {
@@ -269,10 +330,11 @@ where
     }
     let until = limit.map(|limit| driver.now() + limit);
     let mut troubles = Troubles::default();
-    let inspect = |ports: &Ports<P, Q, G>| {
-        let (((toward_phone, (_, viewers)), (page, _)), _) = ports;
+    let inspect = |ports: &Ports<P, Q, A, G>| {
+        let ((((toward_phone, (_, viewers)), airwaves), (page, _)), _) = ports;
         let mut news = troubles.news(toward_phone.records(), page);
         news.append(&mut troubles.unwatched(viewers));
+        news.append(&mut airwaves.aired(&mut troubles));
         news
     };
     watch_with(&mut driver, until, inspect, &mut *report)
@@ -342,19 +404,24 @@ impl Assembly<'_> {
     }
 
     /// 以 `equipment` 组装并运行，至 `limit` 为止；使用者在配置页上提出更改时不再运行，返回该项更改。
-    fn run<S, P, B, G>(mut self, equipment: Equipment<S, P, B, G>) -> io::Result<Option<Change>>
+    fn run<S, P, B, G, R, A>(
+        mut self,
+        equipment: Equipment<S, P, B, G, R, A>,
+    ) -> io::Result<Option<Change>>
     where
         S: Machine<Up = SourceEnd>,
         P: TowardPhone,
         B: Machine<Up = Bonding>,
-        Boxed<S, Invited, B>: Watched<Up = Both<Managed, Control<Command, Event>>>,
-        Ports<P, (Tcp, Tcp), G>: Port<<Boxed<S, Invited, B> as Machine>::Down>,
-        Boxed<S, Sought, B>: Watched<Up = Both<Managed, Control<Command, Event>>>,
-        Ports<P, Seeking, G>: Port<<Boxed<S, Sought, B> as Machine>::Down>,
-        Boxed<S, Wired, B>: Watched<Up = Both<Managed, Control<Command, Event>>>,
-        Ports<P, Gadget, G>: Port<<Boxed<S, Wired, B> as Machine>::Down>,
-        Boxed<S, carlife::Wireless, B>: Watched<Up = Both<Managed, Control<Command, Event>>>,
-        Ports<P, Calling, G>: Port<<Boxed<S, carlife::Wireless, B> as Machine>::Down>,
+        R: Machine<Up = Radio>,
+        A: Airwaves,
+        Boxed<S, Invited, R, B>: Watched<Up = Both<Managed, Control<Command, Event>>>,
+        Ports<P, (Tcp, Tcp), A, G>: Port<<Boxed<S, Invited, R, B> as Machine>::Down>,
+        Boxed<S, Sought, R, B>: Watched<Up = Both<Managed, Control<Command, Event>>>,
+        Ports<P, Seeking, A, G>: Port<<Boxed<S, Sought, R, B> as Machine>::Down>,
+        Boxed<S, Wired, R, B>: Watched<Up = Both<Managed, Control<Command, Event>>>,
+        Ports<P, Gadget, A, G>: Port<<Boxed<S, Wired, R, B> as Machine>::Down>,
+        Boxed<S, carlife::Wireless, R, B>: Watched<Up = Both<Managed, Control<Command, Event>>>,
+        Ports<P, Calling, A, G>: Port<<Boxed<S, carlife::Wireless, R, B> as Machine>::Down>,
     {
         let config = self.common;
         if let Some(address) = config.multicast {
@@ -392,6 +459,7 @@ impl Assembly<'_> {
         let seed = u64::from_le_bytes(entropy()?);
         let found = self.reactor.datagrams();
         let (source, bonding) = (equipment.source, equipment.bonding);
+        let (radio, airwaves) = (equipment.radio, equipment.airwaves);
         if config.car_protocol == CarProtocol::CarLife {
             let calling = match (config.car, &config.neighbours) {
                 (Some(car), _) => format!("{CALLING}{car}"),
@@ -402,14 +470,15 @@ impl Assembly<'_> {
             let toward_car = carlife::Settings::new(entropy()?);
             let toward_car = carlife::wireless(config.car, toward_car);
             let converting = sharing(source, toward_car, watched);
-            let supervised = supervise(converting, Policy::default());
+            let supervised = hushed(supervise(converting, Policy::default()), radio);
             let machine = discoverable(consoled(supervised, shown, config.page, bonding), seed);
             let neighbours = Arp::new(config.neighbours.clone());
             let car: Calling = (
                 self.reactor.streams()?,
                 (self.reactor.datagrams(), neighbours),
             );
-            let ports = (((equipment.toward_phone, (car, viewers)), console), found);
+            let toward = ((equipment.toward_phone, (car, viewers)), airwaves);
+            let ports = ((toward, console), found);
             let (reactor, preface) = (self.reactor, &self.preface);
             let told = attend(
                 machine,
@@ -436,9 +505,10 @@ impl Assembly<'_> {
             )?;
             let toward_car = easyconn::wired(entropy()?, toward_car);
             let converting = sharing(source, toward_car, watched);
-            let supervised = supervise(converting, Policy::default());
+            let supervised = hushed(supervise(converting, Policy::default()), radio);
             let machine = discoverable(consoled(supervised, shown, config.page, bonding), seed);
-            let ports = (((equipment.toward_phone, (cable, viewers)), console), found);
+            let toward = ((equipment.toward_phone, (cable, viewers)), airwaves);
+            let ports = ((toward, console), found);
             let (reactor, preface) = (self.reactor, &self.preface);
             let told = attend(
                 machine,
@@ -456,10 +526,11 @@ impl Assembly<'_> {
             Some(car) => {
                 let toward_car = easyconn::invited(car, &config.package, toward_car);
                 let converting = sharing(source, toward_car, watched);
-                let supervised = supervise(converting, Policy::default());
+                let supervised = hushed(supervise(converting, Policy::default()), radio);
                 let machine = discoverable(consoled(supervised, shown, config.page, bonding), seed);
                 let toward_car = ((sink, invites), viewers);
-                let ports = (((equipment.toward_phone, toward_car), console), found);
+                let toward = ((equipment.toward_phone, toward_car), airwaves);
+                let ports = ((toward, console), found);
                 let (reactor, preface) = (self.reactor, &self.preface);
                 attend(
                     machine,
@@ -478,7 +549,7 @@ impl Assembly<'_> {
                 }
                 let toward_car = easyconn::sought(&config.package, toward_car);
                 let converting = sharing(source, toward_car, watched);
-                let supervised = supervise(converting, Policy::default());
+                let supervised = hushed(supervise(converting, Policy::default()), radio);
                 let machine = discoverable(consoled(supervised, shown, config.page, bonding), seed);
                 // 查找车机所用的各个端口：多播 DNS 所用的数据报、试探邻居所用的字节流、邻居表。
                 let neighbours = Arp::new(config.neighbours.clone());
@@ -488,7 +559,8 @@ impl Assembly<'_> {
                 );
                 // 设备不具备低功耗蓝牙与无线网络的客户端一侧：相应的两处没有端口。
                 let car: Seeking = (sink, (Absent, (Absent, (invites, finding))));
-                let ports = (((equipment.toward_phone, (car, viewers)), console), found);
+                let toward = ((equipment.toward_phone, (car, viewers)), airwaves);
+                let ports = ((toward, console), found);
                 let (reactor, preface) = (self.reactor, &self.preface);
                 attend(
                     machine,
@@ -554,12 +626,10 @@ fn assemble(
             let hosting = format!("{HOSTING}{}", android.identity.display());
             assembly.say(&[hosting, reaching]);
             let toward_phone = assembly.reactor.streams()?;
-            return assembly.run(Equipment {
-                source: androidauto::Source::new(settings),
+            return assembly.run(Equipment::plain(
+                androidauto::Source::new(settings),
                 toward_phone,
-                bonding: Missing::<Bonding>::new(),
-                pairing: Absent,
-            });
+            ));
         }
         Phone::CarLife(carlife) => {
             // 同样没有配件的身份与已配对的手机：须保留的只有使用者更改过的名称。
@@ -589,12 +659,10 @@ fn assemble(
             let awaiting = format!("{AWAITING_CALL}{}{sealing}", carlife_host::PORT);
             assembly.say(&[awaiting]);
             let toward_phone = (assembly.reactor.streams()?, assembly.reactor.datagrams());
-            return assembly.run(Equipment {
-                source: carlife_host::Source::new(settings, private),
+            return assembly.run(Equipment::plain(
+                carlife_host::Source::new(settings, private),
                 toward_phone,
-                bonding: Missing::<Bonding>::new(),
-                pairing: Absent,
-            });
+            ));
         }
     };
     let restored = restore(&mut folder, || Ok((entropy()?, entropy()?)))?;
@@ -624,24 +692,16 @@ fn assemble(
     let Some(bluetooth) = &carplay.bluetooth else {
         // 设备不具备蓝牙：手机经网络自行接入，提供配对的一层缺席。
         let source = direct(settings, phones);
-        let (bonding, pairing) = (Missing::<Bonding>::new(), Absent);
         return match &carplay.identity {
             Some(directory) => {
                 let identity = attestor(directory, &assembly.reactor)?;
                 assembly.say(&[format!("{IDENTIFIED}{}", directory.display())]);
-                assembly.run(Equipment {
-                    source,
-                    toward_phone: (network, (records, identity)),
-                    bonding,
-                    pairing,
-                })
+                assembly.run(Equipment::plain(source, (network, (records, identity))))
             }
-            None => assembly.run(Equipment {
-                source,
-                toward_phone: (network, (records, Unidentified::default())),
-                bonding,
-                pairing,
-            }),
+            None => {
+                let toward_phone = (network, (records, Unidentified::default()));
+                assembly.run(Equipment::plain(source, toward_phone))
+            }
         };
     };
     // 设备具备蓝牙：手机经配件通道邀请，配件通道与朝手机的一侧各用一份配件身份。
@@ -667,12 +727,33 @@ fn assemble(
     let channel = Channel::new(bus(&assembly.reactor)?, true);
     // 使用者在手机上按转接盒的名称找到它：适配器在蓝牙上显示的名称取同一个名称。
     let pairing = Agent::new(bus(&assembly.reactor)?).named(&common.name);
-    assembly.run(Equipment {
-        source,
-        toward_phone: ((network, (records, for_phone)), (channel, for_channel)),
-        bonding: Passthrough::<Bonding>::new(),
-        pairing,
-    })
+    let toward_phone = ((network, (records, for_phone)), (channel, for_channel));
+    let bonding = Passthrough::<Bonding>::new();
+    match bluetooth.casting {
+        Casting::Quiet(interval) => {
+            assembly.say(&[format!("{HUSHING}{} 毫秒", interval.millis())]);
+            let airwaves = Sniffer::new(Controllers::new(assembly.reactor.outlet()?), interval);
+            assembly.run(Equipment {
+                source,
+                toward_phone,
+                bonding,
+                pairing,
+                radio: Passthrough::<Radio>::new(),
+                airwaves,
+            })
+        }
+        Casting::Keep => {
+            assembly.say(&[UNHUSHED.to_string()]);
+            assembly.run(Equipment {
+                source,
+                toward_phone,
+                bonding,
+                pairing,
+                radio: Missing::<Radio>::new(),
+                airwaves: Absent,
+            })
+        }
+    }
 }
 
 /// 可执行文件的全部过程：`words`（不含程序名）给出配置文件的路径；按其中的设定一直运行，

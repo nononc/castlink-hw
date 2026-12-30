@@ -4,11 +4,13 @@ use std::net::{IpAddr, Ipv4Addr};
 use std::path::PathBuf;
 use std::time::{Duration, UNIX_EPOCH};
 
+use ble_bluez::radio::Interval;
 use box_runtime::carplay::Preferences;
 use box_runtime::carplay::{epoch, Identity};
 use box_runtime::hotspot::Hotspot;
 use castlink_box::config::{
-    AndroidAuto, Bluetooth, CarLife, CarPlay, CarProtocol, Common, Phone, Usb, BUS, HOST, PACKAGE,
+    AndroidAuto, Bluetooth, CarLife, CarPlay, CarProtocol, Casting, Common, Phone, Usb, BUS, HOST,
+    PACKAGE,
 };
 use castlink_box::{settings, Config};
 
@@ -196,6 +198,7 @@ fn a_device_with_bluetooth_is_given_its_identity_its_address_and_its_hotspot() {
         Some(Bluetooth {
             bus: PathBuf::from(BUS),
             hotspot,
+            casting: Casting::Quiet(Interval::default()),
         })
     );
     assert_eq!(
@@ -257,12 +260,49 @@ fn a_device_with_bluetooth_that_lacks_one_of_these_items_is_told_which() {
 }
 
 #[test]
+fn bluetooth_is_quiet_while_casting_unless_the_configuration_keeps_it() {
+    let casting = |lines: &str| {
+        let config = with(&format!("{WIRELESS}{lines}")).map(carplay);
+        config.map(|config| config.bluetooth.expect("设备具备蓝牙").casting)
+    };
+    let quiet = |millis: u16| Casting::Quiet(Interval::from_millis(millis).expect("在范围之内"));
+    // 没有给出时安静，间隔 500 毫秒。
+    assert_eq!(casting(""), Ok(quiet(500)));
+    assert_eq!(Interval::default().millis(), 500);
+    assert_eq!(casting("bluetooth-while-casting = quiet\n"), Ok(quiet(500)));
+    assert_eq!(
+        casting("bluetooth-while-casting = keep\n"),
+        Ok(Casting::Keep)
+    );
+    assert_eq!(casting("bluetooth-sniff-interval = 100\n"), Ok(quiet(100)));
+    let both = "bluetooth-while-casting = quiet\nbluetooth-sniff-interval = 1280\n";
+    assert_eq!(casting(both), Ok(quiet(1280)));
+
+    let range = "bluetooth-sniff-interval 应当是 100 至 1280 的整数";
+    for value in ["99", "1281", "0", "-500", "500ms", "", "65536"] {
+        let line = format!("bluetooth-sniff-interval = {value}\n");
+        assert_eq!(casting(&line), Err(range.to_string()), "{value}");
+    }
+    for value in ["", "off", "Quiet", "yes"] {
+        let line = format!("bluetooth-while-casting = {value}\n");
+        let said = "bluetooth-while-casting 应当是 quiet 或 keep";
+        assert_eq!(casting(&line), Err(said.to_string()), "{value}");
+    }
+    // 不改变蓝牙时间隔没有用处。
+    let unused = "bluetooth-while-casting = keep\nbluetooth-sniff-interval = 500\n";
+    let said = "bluetooth-sniff-interval 只在 bluetooth-while-casting 为 quiet 时使用";
+    assert_eq!(casting(unused), Err(said.to_string()));
+}
+
+#[test]
 fn the_items_used_only_with_bluetooth_are_refused_without_it() {
     for line in [
         "bus = /tmp/bus",
         "hotspot-name = CastLink",
         "hotspot-password = box-secret-1",
         "hotspot-channel = 36",
+        "bluetooth-while-casting = keep",
+        "bluetooth-sniff-interval = 500",
     ] {
         let name = line.split(' ').next().expect("有名称");
         let said = format!("{name} 只在 bluetooth 为 yes 时使用");

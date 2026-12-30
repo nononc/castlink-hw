@@ -14,6 +14,7 @@
 | 存储 | 一个断电之后仍然保留的目录，运行 `castlink-box` 的用户可以读写 |
 | 端口 | 第 3 节所列的各个端口没有被其他进程占用 |
 | 蓝牙（选配） | 系统的 `bluetoothd`（BlueZ）在运行，适配器已接入；运行 `castlink-box` 的用户可以经系统总线使用它 |
+| 投屏期间使蓝牙安静（选配） | `castlink-box` 的进程具有 `CAP_NET_RAW`（使蓝牙连接进入与退出 sniff）与 `CAP_NET_ADMIN`（停止查找）。以 systemd 运行时在单元中写明 `AmbientCapabilities=CAP_NET_RAW CAP_NET_ADMIN`。没有这两项能力时转接盒仍然运行，只是蓝牙不安静 |
 | 配件身份（选配） | 一个目录，其中是证书链与私钥；运行 `castlink-box` 的用户可以读取 |
 | Android Auto 的证书（手机一侧是 Android Auto 时） | 一个目录，其中是握手时出示的证书与私钥；运行 `castlink-box` 的用户可以读取 |
 
@@ -73,10 +74,13 @@ castlink-box <配置文件>
 | `hotspot-name` | 转接盒所在热点的名称，至多 32 字节 | `bluetooth` 为 `yes` 时必须给出 |
 | `hotspot-password` | 该热点的密码，8 至 63 字节 | `bluetooth` 为 `yes` 时必须给出 |
 | `hotspot-channel` | 该热点所在的信道 | `bluetooth` 为 `yes` 时必须给出 |
+| `bluetooth-while-casting` | 投屏期间蓝牙的策略：`quiet` 或 `keep`。`quiet`：画面在送达期间停止进行中的查找，并使各条经典蓝牙连接处于 sniff，投屏结束时恢复；`keep`：不改变蓝牙 | `quiet` |
+| `bluetooth-sniff-interval` | sniff 的间隔，单位为毫秒，100 至 1280 的整数 | 500 |
 
 使用者在配置页上更改过名称或配对口令之后，以更改的为准，配置文件中的 `name` 与 `pin` 不再采用。
 
-`bluetooth` 为 `yes` 时须同时给出 `identity`、`announce` 与热点的三项；`bus` 与热点的三项只在此时使用，否则不得给出。
+`bluetooth` 为 `yes` 时须同时给出 `identity`、`announce` 与热点的三项；`bus`、热点的三项与
+`bluetooth-while-casting` 只在此时使用，否则不得给出；`bluetooth-sniff-interval` 只在 `bluetooth-while-casting` 为 `quiet` 时使用。
 `package` 只在 `car-protocol` 为 `easyconn` 时使用，否则不得给出；`car-protocol` 为 `carlife` 时须给出 `car` 与
 `neighbours` 之一。`car-usb` 只在 `car-protocol` 为 `easyconn` 时使用，给出时不得给出 `car` 与 `neighbours`；
 `car-usb-attachment` 与 `car-usb-controller` 只与 `car-usb` 一并给出。
@@ -310,6 +314,10 @@ page = 80
   留待下一次邀请。没有车机、也没有浏览器观看期间，手机约每分钟重新接入一次。
 - **蓝牙由系统的 `bluetoothd` 提供。** 它没有运行、适配器不存在或没有上电时，手机不会被邀请，
   配置页上无法配对；恢复之后转接盒自行继续，无须重新启动。转接盒把适配器在蓝牙上显示的名称设为自身的名称。
+- **蓝牙与无线网络共用射频。** 蓝牙上的查找、处于活动模式的经典连接使画面的延迟增大。设备具备蓝牙时，
+  转接盒在画面送达期间使蓝牙安静（`bluetooth-while-casting = quiet`，默认如此）：停止进行中的查找，
+  使各条经典连接处于 sniff，投屏结束时退出。它不改变适配器可否被发现、可否被连接。进程没有所需的能力、
+  没有适配器时，运行日志中说明原因，投屏不受影响。其他程序在投屏期间发起的查找不被阻止。
 - **可以随时断电。** 没有停止运行的步骤：须保留的内容在变化时即已写入存储，写入的每一步之后断电，
   读回的或是原有的内容，或是新的内容。
 - **正在投屏的手机不被另一部手机打断。** 一部手机正在投屏时，另一部已配对的手机接入的连接被关闭；

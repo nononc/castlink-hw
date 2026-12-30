@@ -3,6 +3,9 @@
 //! 蓝牙经系统的 `bluetoothd` 使用，与它的往来经系统总线进行（见 `ble_bluez`）。配件通道的端口与蓝牙配对的端口
 //! 各自与总线建立连接，各有一份 [`SystemBus`]：连接的套接字、`bluetoothd` 交来的套接字均登记到反应器的等待中，
 //! 时刻与按时结束等待取自同一个反应器。
+//!
+//! 射频的端口不经 `bluetoothd`，直接与蓝牙控制器往来（[`Controllers`]）：它的两种套接字取自 `hci_socket`，
+//! 同样登记到反应器的等待中。
 
 use std::io;
 use std::os::fd::{AsFd, OwnedFd};
@@ -11,7 +14,7 @@ use std::path::{Path, PathBuf};
 
 use adapters_linux::Outlet;
 use ble_bluez::dbus::Dbus;
-use ble_bluez::{bonding, channel};
+use ble_bluez::{bonding, channel, radio};
 use box_types::Instant;
 
 /// 系统总线，以及反应器交给蓝牙端口的能力。
@@ -62,6 +65,75 @@ impl channel::Host for SystemBus {
 impl bonding::Host for SystemBus {
     fn connect(&mut self) -> io::Result<Dbus> {
         SystemBus::connect(self)
+    }
+
+    fn now(&mut self) -> Instant {
+        self.outlet.now()
+    }
+
+    fn recall(&mut self, at: Instant) {
+        self.outlet.recall(at);
+    }
+}
+
+/// 直接与蓝牙控制器往来的套接字，以及反应器交给射频端口的能力。
+pub struct Controllers {
+    outlet: Outlet,
+}
+
+impl Controllers {
+    /// 等待与时刻取自 `outlet`。
+    pub fn new(outlet: Outlet) -> Self {
+        Controllers { outlet }
+    }
+}
+
+/// 一个控制器的原始套接字。
+pub struct Raw(hci_socket::Raw);
+
+impl radio::Packets for Raw {
+    fn recv(&mut self, packet: &mut [u8]) -> io::Result<usize> {
+        self.0.recv(packet)
+    }
+
+    fn send(&mut self, packet: &[u8]) -> io::Result<()> {
+        self.0.send(packet)
+    }
+}
+
+impl radio::Controller for Raw {
+    fn links(&mut self) -> io::Result<Vec<u16>> {
+        self.0.links()
+    }
+}
+
+/// 内核的蓝牙管理接口的套接字。
+pub struct Management(hci_socket::Management);
+
+impl radio::Packets for Management {
+    fn recv(&mut self, packet: &mut [u8]) -> io::Result<usize> {
+        self.0.recv(packet)
+    }
+
+    fn send(&mut self, packet: &[u8]) -> io::Result<()> {
+        self.0.send(packet)
+    }
+}
+
+impl radio::Host for Controllers {
+    type Controller = Raw;
+    type Management = Management;
+
+    fn controller(&mut self, adapter: u16, events: &[u8]) -> io::Result<Raw> {
+        let socket = hci_socket::Raw::open(adapter, events)?;
+        self.outlet.watch(socket.as_fd())?;
+        Ok(Raw(socket))
+    }
+
+    fn management(&mut self) -> io::Result<Management> {
+        let socket = hci_socket::Management::open()?;
+        self.outlet.watch(socket.as_fd())?;
+        Ok(Management(socket))
     }
 
     fn now(&mut self) -> Instant {

@@ -114,6 +114,13 @@ impl Interval {
     }
 }
 
+impl Default for Interval {
+    /// 500 毫秒。
+    fn default() -> Self {
+        Interval { slots: 800 }
+    }
+}
+
 /// 逐包收发的套接字，不阻塞。
 pub trait Packets {
     /// 读取一个包，写入 `packet` 的开头，返回它的长度。此刻没有包时以 [`ErrorKind::WouldBlock`] 出错。
