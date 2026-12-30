@@ -6,18 +6,28 @@
 //! 网页不依赖脚本：操作以表单提交；浏览器不运行脚本时，状态页与运行日志页每隔 [`REFRESH`] 秒由浏览器
 //! 重新打开一次。设定页供使用者填写内容，不自动重新打开：重新打开会清除尚未提交的内容。
 //!
+//! 浏览器运行脚本时（[`SCRIPT`]，同样另行取得），页面不再整页重新打开：
+//!
+//! - 状态页定时取得一份数据（[`state`]），其中是状态一栏与配对一栏写成的网页片段，脚本只替换有变化的一栏；
+//!   配对窗口剩余的时长由脚本逐秒更新；开始与结束配对由脚本提交；前后两份数据的差别写成一行提示。
+//! - 运行日志页定时取得此后新增的各行（[`lines`]），逐行加入，可以暂停。
+//! - 设定页在填写时核对内容，不可用时说明并禁用提交的按钮。
+//!
+//! 片段由同一组函数写出，脚本不自行拼写网页：运行日志的各行由脚本作为文字加入，不作为网页解析。
+//!
 //! 写入网页的文字一律转义（[`escape`]）：转接盒的名称由使用者设定，对端的名称来自对端，
-//! 运行日志中有对端报告的内容。
+//! 运行日志中有对端报告的内容。写入数据的文字另按数据的写法转义（[`quote`]）。
 
 use alloc::collections::VecDeque;
 use alloc::format;
 use alloc::string::String;
+use core::fmt::Write;
 
 use box_types::Instant;
 
 use crate::page::{
     Flaw, Glyph, Pairing, Summary, Tone, View, FORGET, HOME, JOURNAL, MOST_JOURNAL,
-    MOST_NAME_BYTES, NAME, PAIR, PIN, PIN_DIGITS, SETTINGS, SHEET, UNPAIR,
+    MOST_NAME_BYTES, NAME, PAIR, PIN, PIN_DIGITS, PROGRAM, SETTINGS, SHEET, UNPAIR,
 };
 
 /// 浏览器不运行脚本时重新打开页面的间隔，以秒计。
@@ -25,6 +35,9 @@ pub const REFRESH: u32 = 5;
 
 /// 页面的样式。
 pub const STYLE: &str = include_str!("style.css");
+
+/// 页面的脚本。
+pub const SCRIPT: &str = include_str!("script.js");
 
 const BOX: &str =
     "<rect x=\"3\" y=\"7\" width=\"18\" height=\"10\" rx=\"3\"/><path d=\"M7 12h.01M11 12h6\"/>";
@@ -119,20 +132,24 @@ fn head(name: &str, here: &str, refresh: bool, layout: &str) -> String {
             "<a href=\"{path}\"{current}>{shape}<span>{label}</span></a>"
         ));
     }
-    let emblem = icon(BOX);
+    let (emblem, alert) = (icon(BOX), icon(ALERT));
     format!(
         "<!DOCTYPE html>\n<html lang=\"zh-CN\">\n<head>\n<meta charset=\"utf-8\">\n\
          <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n\
          <meta name=\"color-scheme\" content=\"light dark\">\n\
          {refresh}<title>{name}</title>\n\
-         <link rel=\"stylesheet\" href=\"{SHEET}\">\n</head>\n<body>\n\
+         <link rel=\"stylesheet\" href=\"{SHEET}\">\n\
+         <script src=\"{PROGRAM}\" defer></script>\n</head>\n<body>\n\
          <header class=\"top\"><div class=\"wrap\"><div class=\"brand\">{emblem}<h1>{name}</h1></div>\
-         <nav aria-label=\"页面\">{links}</nav></div></header>\n<main class=\"wrap {layout}\">\n"
+         <nav aria-label=\"页面\">{links}</nav></div></header>\n<main class=\"wrap {layout}\">\n\
+         <p class=\"callout t-warn wide\" id=\"lost\" role=\"alert\">{alert}\
+         <span>与转接盒的连接中断，正在重试。</span></p>\n"
     )
 }
 
-/// 网页的结尾。
-const FOOT: &str = "</main>\n</body>\n</html>\n";
+/// 网页的结尾。其中是脚本写出提示的一处。
+const FOOT: &str =
+    "</main>\n<div id=\"toast\" role=\"status\" aria-live=\"polite\"></div>\n</body>\n</html>\n";
 
 /// 状态一栏：以一句话说明的状态，各方各自的指示，成组的各项，最近一次结束的原因。
 fn status(status: &Summary) -> String {
@@ -256,6 +273,76 @@ pub fn home(view: &View, now: Instant) -> String {
     )
 }
 
+/// 把文字写成数据中的一段文字，连同两端的引号。
+///
+/// 引号、反斜线与控制字符按数据的写法转义；尖括号、`&` 与两种行分隔符同样以编号写出，
+/// 数据即使被当作网页或脚本解析，其中也没有标记。
+pub fn quote(text: &str) -> String {
+    let mut quoted = String::with_capacity(text.len() + 2);
+    quoted.push('"');
+    for character in text.chars() {
+        match character {
+            '"' => quoted.push_str("\\\""),
+            '\\' => quoted.push_str("\\\\"),
+            '<' | '>' | '&' | '\u{2028}' | '\u{2029}' => {
+                let _ = write!(quoted, "\\u{:04x}", u32::from(character));
+            }
+            control if control.is_control() => {
+                let _ = write!(quoted, "\\u{:04x}", u32::from(control));
+            }
+            other => quoted.push(other),
+        }
+    }
+    quoted.push('"');
+    quoted
+}
+
+/// 把 `view` 写成供脚本读取的数据：转接盒的名称，是否有更改在办理，配对一栏的情形
+/// （`none`、`closed` 或 `open`）与配对窗口剩余的秒数，最近一次完成配对的对端的名称，
+/// 以及状态页中随状态变化的两个部分（[`parts`]）。
+pub fn state(view: &View, now: Instant) -> String {
+    let (pairing, left) = match view.pairing {
+        Pairing::Unavailable => ("none", 0),
+        Pairing::Closed => ("closed", 0),
+        Pairing::Open { until } => ("open", until.saturating_duration_since(now).as_secs()),
+    };
+    let bonded = match &view.bonded {
+        Some(peer) => quote(peer),
+        None => String::from("null"),
+    };
+    let (status, pair) = parts(view, now);
+    format!(
+        "{{\"name\":{},\"applying\":{},\"pairing\":\"{pairing}\",\"left\":{left},\
+         \"bonded\":{bonded},\"status\":{},\"pair\":{}}}",
+        quote(&view.name),
+        view.applying,
+        quote(&status),
+        quote(&pair)
+    )
+}
+
+/// 把运行日志中序号不小于 `after` 的各行写成供脚本读取的数据：`lines` 是最近的各行与各自给出的时刻，
+/// 最早的在前；`next` 是此后新增的第一行的序号。数据中依次是给出的第一行的序号、`next`，
+/// 以及各行的时刻（见 [`tenths`]）与文字，最早的在前。
+///
+/// `after` 大于 `next` 时给出全部各行：转接盒重新组装之后序号重新计起，浏览器持有的序号属于此前的运行日志。
+pub fn lines(lines: &VecDeque<(Instant, String)>, next: u64, after: u64) -> String {
+    let oldest = next.saturating_sub(lines.len() as u64);
+    let from = match after > next {
+        true => oldest,
+        false => after.max(oldest),
+    };
+    let skipped = usize::try_from(from - oldest).unwrap_or(usize::MAX);
+    let mut listed = String::new();
+    for (at, line) in lines.iter().skip(skipped) {
+        if !listed.is_empty() {
+            listed.push(',');
+        }
+        let _ = write!(listed, "[{},{}]", tenths(*at), quote(line));
+    }
+    format!("{{\"from\":{from},\"next\":{next},\"lines\":[{listed}]}}")
+}
+
 /// 运行日志中的一行给出的时刻，自转接盒本次启动起以十分之一秒计。
 pub fn tenths(at: Instant) -> u64 {
     let at = at.since_origin();
@@ -277,7 +364,7 @@ pub fn journal(name: &str, lines: &VecDeque<(Instant, String)>, next: u64) -> St
         ));
     }
     let empty = match lines.is_empty() {
-        true => "<p class=\"empty\">尚无内容。</p>\n",
+        true => "<p class=\"empty\" id=\"empty\">尚无内容。</p>\n",
         false => "",
     };
     let (title, count) = (icon(LIST), lines.len());

@@ -117,8 +117,9 @@ font-variant-numeric:tabular-nums}
 border-radius:50%;animation:spin .8s linear infinite}
 #toast{position:fixed;left:50%;bottom:24px;z-index:3;max-width:calc(100% - 32px);padding:10px 18px;
 border-radius:999px;font-size:14px;font-weight:600;color:var(--card);background:var(--ink);
-box-shadow:0 6px 20px rgba(0,0,0,.25);transform:translate(-50%,200%);transition:transform .25s}
-#toast.on{transform:translate(-50%,0)}
+box-shadow:0 6px 20px rgba(0,0,0,.25);visibility:hidden;opacity:0;
+transform:translate(-50%,12px);transition:transform .2s,opacity .2s,visibility .2s}
+#toast.on{visibility:visible;opacity:1;transform:translate(-50%,0)}
 #lost,.js-only{display:none}
 .lost #lost{display:flex}
 .js button.js-only{display:flex}

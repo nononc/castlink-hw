@@ -3,7 +3,10 @@
 //! 下方是问答的边界；上方是命令与事件：上层给出页面此刻显示的内容（[`Command::Show`]）
 //! 与运行日志新增的各行（[`Command::Note`]），配置页上报使用者在页面上提出的操作（[`Event`]）。
 //!
-//! - 打开首页（[`HOME`]）：应答按此刻显示的内容写成的网页；网页的样式另行取得（[`SHEET`]）。
+//! - 打开首页（[`HOME`]）：应答按此刻显示的内容写成的网页；网页的样式与脚本另行取得（[`SHEET`]、[`PROGRAM`]）。
+//! - 脚本定时取得供它读取的数据：首页上随状态变化的部分（[`STATE`]）；运行日志中此后新增的各行
+//!   （[`LINES`]，查询中的一项 `after` 是浏览器已有的各行之后的序号，没有给出时为零，不是数字时应答「请求有误」）。
+//!   数据与网页受同样的限制：须以本机的地址打开，只显示上层给出的内容。
 //! - 提交一项操作（[`PAIR`]、[`UNPAIR`]、[`FORGET`]）：该操作此刻可用时上报，随后要求浏览器回到首页，
 //!   刷新页面因此不会重复提交。操作是否生效体现在上层随后给出的内容中。
 //! - 打开设定页（[`SETTINGS`]）：其中是更改名称与配对口令的表单。填写的内容提交到 [`NAME`] 与 [`PIN`]：
@@ -36,12 +39,18 @@ use link_http::request::{Method, Request};
 use link_http::response::{Response, Status};
 use link_http::server::{Answer, Asked, Serving};
 
-use crate::html::{home, journal, settings, STYLE};
+use crate::html::{home, journal, lines, settings, state, SCRIPT, STYLE};
 
 /// 首页的路径。
 pub const HOME: &str = "/";
 /// 样式表的路径。
 pub const SHEET: &str = "/style.css";
+/// 脚本的路径。
+pub const PROGRAM: &str = "/script.js";
+/// 供脚本读取的数据的路径：首页上随状态变化的部分。
+pub const STATE: &str = "/state";
+/// 供脚本读取的数据的路径：运行日志中新增的各行。
+pub const LINES: &str = "/lines";
 /// 提交「开始配对」的路径。
 pub const PAIR: &str = "/pair";
 /// 提交「结束配对」的路径。
@@ -237,6 +246,14 @@ fn own(request: &Request) -> bool {
     here && site.is_none_or(|site| site == "same-origin")
 }
 
+/// 查询中给出的序号：浏览器已有的各行之后的序号。没有给出时为零；不是数字时没有。
+fn after(query: &str) -> Option<u64> {
+    match field(query.as_bytes(), "after") {
+        Some(after) => after.parse().ok(),
+        None => Some(0),
+    }
+}
+
 impl Page {
     /// `view` 是页面起初显示的内容。
     pub fn new(view: View) -> Self {
@@ -309,10 +326,19 @@ impl Page {
         if !addressed(request) {
             return Response::bare(Status::Forbidden);
         }
-        let path = request.target.split('?').next().unwrap_or_default();
+        let (path, query) = match request.target.split_once('?') {
+            Some((path, query)) => (path, query),
+            None => (request.target.as_str(), ""),
+        };
         match (request.method, path) {
             (Method::Get, HOME) => Response::page(home(&self.view, now)),
             (Method::Get, SHEET) => Response::sheet(STYLE),
+            (Method::Get, PROGRAM) => Response::script(SCRIPT),
+            (Method::Get, STATE) => Response::data(state(&self.view, now)),
+            (Method::Get, LINES) => match after(query) {
+                Some(after) => Response::data(lines(&self.journal, self.noted, after)),
+                None => Response::bare(Status::BadRequest),
+            },
             (Method::Post, PAIR) => {
                 let available = self.view.pairing == Pairing::Closed;
                 self.submit(request, Event::Pair, available)
@@ -338,9 +364,11 @@ impl Page {
                 self.fill(request, "pin", read, Flaw::Pin)
             }
             (Method::Post, FORGET) => self.submit(request, Event::Change(Change::Forget), true),
-            (_, HOME | SHEET | PAIR | UNPAIR | SETTINGS | NAME | PIN | FORGET | JOURNAL) => {
-                Response::bare(Status::MethodNotAllowed)
-            }
+            (
+                _,
+                HOME | SHEET | PROGRAM | STATE | LINES | PAIR | UNPAIR | SETTINGS | NAME | PIN
+                | FORGET | JOURNAL,
+            ) => Response::bare(Status::MethodNotAllowed),
             _ => Response::bare(Status::NotFound),
         }
     }

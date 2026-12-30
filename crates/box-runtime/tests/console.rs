@@ -176,6 +176,15 @@ fn the_page_shows_the_state_of_the_box_as_it_changes() {
     assert!(html.contains("<dt>画面</dt><dd>1904 × 672</dd>"), "{html}");
     assert!(html.contains("<dt>帧率</dt><dd>每秒 25 帧</dd>"), "{html}");
     assert!(html.contains("<dt>编码</dt><dd>H.264</dd>"), "{html}");
+    // 供脚本读取的数据出自同一份状态。
+    let host = scene.page.ip().to_string();
+    let (status, state) = scene.visit(get(&host, "/state"));
+    assert_eq!(status, 200);
+    assert!(
+        state.starts_with("{\"name\":\"样机\",\"applying\":false,"),
+        "{state}"
+    );
+    assert!(state.contains("h2\\u003e正在投屏\\u003c/h2"), "{state}");
 
     // 监督器的命令原样通过；状态的变化既上报，也显示在页面上。
     scene.sim.take_events(scene.boxed);

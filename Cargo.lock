@@ -155,6 +155,7 @@ dependencies = [
  "box-types",
  "bytes",
  "link-http",
+ "serde_json",
 ]
 
 [[package]]

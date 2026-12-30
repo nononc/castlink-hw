@@ -5,19 +5,20 @@
 use std::net::SocketAddr;
 use std::time::Duration;
 
-use box_console::html::{escape, remaining, REFRESH, STYLE};
+use box_console::html::{escape, quote, remaining, REFRESH, SCRIPT, STYLE};
 use box_console::page::{
     name, pin, Change, Command, Event, Glyph, Group, Page, Pairing, Party, Summary, Tone, View,
-    FORGET, HOME, JOURNAL, MOST_JOURNAL, MOST_LINE, MOST_NAME_BYTES, NAME, PAIR, PIN, SETTINGS,
-    SHEET, UNPAIR,
+    FORGET, HOME, JOURNAL, LINES, MOST_JOURNAL, MOST_LINE, MOST_NAME_BYTES, NAME, PAIR, PIN,
+    PROGRAM, SETTINGS, SHEET, STATE, UNPAIR,
 };
 use box_sim::{sweep, Sim};
 use box_types::{Input, Instant, Machine, Output, Stack, Strict};
 use link_http::form::encode;
 use link_http::request::{Decoder, Request};
-use link_http::response::{Response, Status, CSS};
+use link_http::response::{Response, Status, CSS, JSON};
 use link_http::server::{Answer, Asked, Exchange, Server};
 use link_http::visitor::{self, get, post, Reply, Visitor};
+use serde_json::{json, Value};
 
 const HOST: &str = "192.0.2.1";
 
@@ -122,6 +123,22 @@ fn listed(html: &str) -> Vec<(&str, &str)> {
             line.split_once("</b><span>").expect("时刻之后是文字")
         })
         .collect()
+}
+
+/// 在时刻 `now` 取得供脚本读取的数据 `target`。
+fn data(page: &mut Strict<Page>, now: Instant, target: &str) -> Value {
+    let (response, events) = ask(page, now, &get(HOST, target));
+    assert_eq!((response.status, response.kind), (Status::Ok, JSON));
+    assert!(events.is_empty());
+    serde_json::from_slice(&response.body).expect("数据应当符合写法")
+}
+
+/// 网页中标识为 `id` 的一个部分之内的内容。
+fn part<'a>(html: &'a str, id: &str) -> &'a str {
+    let opening = format!("<div class=\"part\" id=\"{id}\">\n");
+    let (_, rest) = html.split_once(&opening).expect("应当有该部分");
+    let (part, _) = rest.split_once("</div>\n").expect("该部分应当结束");
+    part
 }
 
 /// 在时刻 `now` 把各行记入运行日志。
@@ -271,6 +288,7 @@ fn the_pages_refer_to_nothing_outside_the_box() {
         settings(&mut page, at(0)),
         journal(&mut page, at(0)),
         STYLE.to_string(),
+        SCRIPT.to_string(),
     ];
     for text in pages {
         assert!(!text.contains("http:") && !text.contains("https:") && !text.contains("//"));
@@ -280,14 +298,21 @@ fn the_pages_refer_to_nothing_outside_the_box() {
 
 #[test]
 fn what_the_browser_fetches_stays_within_its_budget() {
-    // 样式以常量编入可执行文件，设备的闪存有限。
+    // 样式与脚本以常量编入可执行文件，设备的闪存有限。
     assert!(STYLE.len() <= 10 * 1024, "样式 {} 字节", STYLE.len());
+    assert!(SCRIPT.len() <= 6 * 1024, "脚本 {} 字节", SCRIPT.len());
     let mut shown = view(Pairing::Open { until: at(60) });
     shown.bonded = Some("某人的手机".to_string());
     let mut page = page(shown);
     for html in [home(&mut page, at(0)), settings(&mut page, at(0))] {
         assert!(html.len() <= 6 * 1024, "网页 {} 字节", html.len());
     }
+    let (response, _) = ask(&mut page, at(0), &get(HOST, STATE));
+    assert!(
+        response.body.len() <= 6 * 1024,
+        "数据 {} 字节",
+        response.body.len()
+    );
 }
 
 #[test]
@@ -299,6 +324,182 @@ fn the_style_of_the_page_is_fetched_separately() {
     assert_eq!((response.status, response.kind), (Status::Ok, CSS));
     assert_eq!(&response.body[..], STYLE.as_bytes());
     assert!(events.is_empty());
+}
+
+#[test]
+fn the_script_of_the_page_is_fetched_separately_and_every_page_refers_to_it() {
+    let mut page = page(view(Pairing::Closed));
+
+    let (response, events) = ask(&mut page, at(0), &get(HOST, PROGRAM));
+
+    assert_eq!(
+        (response.status, response.kind),
+        (Status::Ok, link_http::response::SCRIPT)
+    );
+    assert_eq!(&response.body[..], SCRIPT.as_bytes());
+    assert!(events.is_empty());
+    // 脚本不写在网页之内；网页中也没有随事件执行的脚本。
+    for html in [
+        home(&mut page, at(0)),
+        settings(&mut page, at(0)),
+        journal(&mut page, at(0)),
+    ] {
+        assert!(html.contains("<script src=\"/script.js\" defer></script>"));
+        assert_eq!(html.matches("<script").count(), 1);
+        assert!(!html.contains("onclick") && !html.contains("onsubmit"));
+    }
+}
+
+#[test]
+fn the_state_for_the_script_carries_the_two_parts_of_the_home_page_as_they_are_now() {
+    let mut shown = view(Pairing::Open { until: at(200) });
+    shown.bonded = Some("某人的手机".to_string());
+    let mut page = page(shown);
+
+    let state = data(&mut page, at(75), STATE);
+    let html = home(&mut page, at(75));
+
+    // 两个部分与此刻的状态页逐字相同：脚本只替换，不自行拼写。
+    let (status, pair) = (part(&html, "status"), part(&html, "pairing"));
+    assert!(status.contains("等待车机与手机") && pair.contains("data-left=\"125\""));
+    assert_eq!(
+        state,
+        json!({
+            "name": "CastLink 样机",
+            "applying": false,
+            "pairing": "open",
+            "left": 125,
+            "bonded": "某人的手机",
+            "status": status,
+            "pair": pair,
+        })
+    );
+
+    // 配对一栏的另两种情形；没有完成过配对时没有对端的名称。
+    for (pairing, told) in [(Pairing::Closed, "closed"), (Pairing::Unavailable, "none")] {
+        show(&mut page, at(80), view(pairing));
+        let state = data(&mut page, at(80), STATE);
+        assert_eq!(
+            (&state["pairing"], &state["left"], &state["bonded"]),
+            (&json!(told), &json!(0), &Value::Null)
+        );
+    }
+    // 查询不影响取得的数据。
+    assert_eq!(
+        data(&mut page, at(80), "/state?x=1"),
+        data(&mut page, at(80), STATE)
+    );
+}
+
+#[test]
+fn text_written_into_the_data_cannot_end_its_string_or_be_read_as_markup() {
+    let hostile = "</script><b>\"'&\\\u{1}\n\u{7f}\u{2028}\u{2029}名称";
+
+    let quoted = quote(hostile);
+
+    // 写出的一段只有两端的引号；没有标记，没有控制字符与行分隔符；读回与原文相同。
+    assert_eq!(
+        quoted,
+        "\"\\u003c/script\\u003e\\u003cb\\u003e\\\"'\\u0026\\\\\\u0001\\u000a\\u007f\\u2028\\u2029名称\""
+    );
+    let read: Value = serde_json::from_str(&quoted).expect("应当符合写法");
+    assert_eq!(read, json!(hostile));
+
+    // 状态与运行日志的数据整份如此。
+    let mut shown = view(Pairing::Open { until: at(60) });
+    shown.name = hostile.to_string();
+    shown.bonded = Some(hostile.to_string());
+    shown.status = saying(hostile);
+    let mut page = page(shown);
+    note(&mut page, at(0), &[hostile]);
+    for target in [STATE, LINES] {
+        let (response, _) = ask(&mut page, at(0), &get(HOST, target));
+        let wire = String::from_utf8(response.body.to_vec()).expect("数据应当是文字");
+        assert!(
+            !wire.contains(['<', '>', '&', '\u{2028}', '\u{2029}']),
+            "{wire}"
+        );
+        assert!(!wire.chars().any(char::is_control), "{wire}");
+    }
+    let state = data(&mut page, at(0), STATE);
+    assert_eq!(
+        (&state["name"], &state["bonded"]),
+        (&json!(hostile), &json!(hostile))
+    );
+    // 片段中的文字已按网页转义：脚本把片段作为网页写入时，其中没有来自外部的标记。
+    let status = state["status"].as_str().expect("应当是文字");
+    assert!(status.contains(&escape(hostile)) && !status.contains("<b>"));
+    // 运行日志的各行是文字本身：脚本把它作为文字加入。
+    assert_eq!(
+        data(&mut page, at(0), LINES)["lines"],
+        json!([[0, hostile]])
+    );
+}
+
+#[test]
+fn the_lines_for_the_script_are_those_noted_since_the_number_it_gives() {
+    let mut page = page(view(Pairing::Closed));
+    assert_eq!(
+        data(&mut page, at(0), LINES),
+        json!({"from": 0, "next": 0, "lines": []})
+    );
+
+    note(&mut page, at(1), &["第 0 行", "第 1 行"]);
+    let later = at(75) + Duration::from_millis(1_260);
+    note(&mut page, later, &["第 2 行"]);
+
+    // 没有给出序号时是全部各行，最早的在前；每行是它给出的时刻（以十分之一秒计）与文字。
+    let all = json!({"from": 0, "next": 3, "lines": [[10, "第 0 行"], [10, "第 1 行"], [762, "第 2 行"]]});
+    assert_eq!(data(&mut page, at(80), LINES), all);
+    assert_eq!(data(&mut page, at(80), "/lines?after=0"), all);
+    // 运行日志页写明此后新增的第一行的序号；以它取得的数据中没有已列出的各行。
+    assert!(
+        journal(&mut page, at(80)).contains("<ol id=\"lines\" data-next=\"3\" data-most=\"100\">")
+    );
+    assert_eq!(
+        data(&mut page, at(80), "/lines?after=2"),
+        json!({"from": 2, "next": 3, "lines": [[762, "第 2 行"]]})
+    );
+    assert_eq!(
+        data(&mut page, at(80), "/lines?after=3"),
+        json!({"from": 3, "next": 3, "lines": []})
+    );
+    // 序号大于已记入的行数：它属于转接盒重新组装之前的运行日志，给出全部各行。
+    assert_eq!(data(&mut page, at(80), "/lines?after=4"), all);
+    assert_eq!(
+        data(&mut page, at(80), "/lines?after=18446744073709551615"),
+        all
+    );
+
+    // 序号不是数字时应答「请求有误」。
+    for target in [
+        "/lines?after=",
+        "/lines?after=-1",
+        "/lines?after=2x",
+        "/lines?after=18446744073709551616",
+    ] {
+        let (response, events) = ask(&mut page, at(80), &get(HOST, target));
+        assert_eq!(response.status, Status::BadRequest, "{target}");
+        assert!(events.is_empty());
+    }
+}
+
+#[test]
+fn the_lines_for_the_script_are_bounded_like_the_journal_page() {
+    let mut page = page(view(Pairing::Closed));
+    let long = "行".repeat(MOST_LINE + 5);
+    for number in 0..MOST_JOURNAL + 3 {
+        note(&mut page, at(number as u64), &[&long]);
+    }
+
+    // 不再保留的各行不在其中；给出的第一行的序号随之靠后。每行只有上限之内的字符。
+    let told = data(&mut page, at(500), "/lines?after=1");
+    assert_eq!((&told["from"], &told["next"]), (&json!(3), &json!(103)));
+    let lines = told["lines"].as_array().expect("应当是各行");
+    assert_eq!(lines.len(), MOST_JOURNAL);
+    assert_eq!(lines[0], json!([30, "行".repeat(MOST_LINE)]));
+    let (response, _) = ask(&mut page, at(500), &get(HOST, LINES));
+    assert!(response.body.len() <= MOST_JOURNAL * (MOST_LINE * 3 + 16) + 64);
 }
 
 #[test]
@@ -387,7 +588,7 @@ fn text_from_outside_is_escaped_wherever_it_is_written() {
 
     let html = home(&mut page, at(0));
 
-    assert!(!html.contains("<script"));
+    assert!(!html.contains("<script>"));
     assert!(!html.contains("alert(1)</"));
     // 标题、名称、配对的说明、对端的名称；状态的一句话、一方的名称与状态、一组的标题、
     // 其中一项的名称与取值、最近一次结束的原因：共十一处。
@@ -399,7 +600,7 @@ fn text_from_outside_is_escaped_wherever_it_is_written() {
     shown.pin = Some(format!("{hostile}pin"));
     show(&mut page, at(0), shown);
     let html = settings(&mut page, at(0));
-    assert!(!html.contains("<script"));
+    assert!(!html.contains("<script>"));
     assert_eq!(html.matches(&escape(hostile)).count(), 4);
     assert!(html.contains(&format!("value=\"{}\"", escape(hostile))));
 }
@@ -457,6 +658,13 @@ fn a_request_that_is_not_opened_by_the_address_of_the_box_is_refused() {
         "GET / HTTP/1.1\r\nHost: 192.0.2.1\r\nHost: 192.0.2.1\r\n\r\n",
         "GET / HTTP/1.1\r\nHost: \r\n\r\n",
         "POST /pair HTTP/1.1\r\nHost: castlink.example\r\nOrigin: http://castlink.example\r\n\r\n",
+        // 供脚本读取的数据、脚本与样式同样如此。
+        "GET /state HTTP/1.1\r\nHost: castlink.example\r\n\r\n",
+        "GET /state HTTP/1.1\r\n\r\n",
+        "GET /lines HTTP/1.1\r\nHost: castlink.example\r\n\r\n",
+        "GET /lines?after=0 HTTP/1.1\r\nHost: 192.0.2.1.example\r\n\r\n",
+        "GET /script.js HTTP/1.1\r\nHost: castlink.example\r\n\r\n",
+        "GET /style.css HTTP/1.1\r\nHost: castlink.example\r\n\r\n",
     ];
     for wire in refused {
         let mut page = page(view(Pairing::Closed));
@@ -552,6 +760,12 @@ fn other_paths_are_not_found_and_other_methods_are_not_allowed() {
         ("GET /pair HTTP/1.1", Status::MethodNotAllowed),
         ("GET /unpair HTTP/1.1", Status::MethodNotAllowed),
         ("POST /style.css HTTP/1.1", Status::MethodNotAllowed),
+        ("POST /script.js HTTP/1.1", Status::MethodNotAllowed),
+        ("POST /state HTTP/1.1", Status::MethodNotAllowed),
+        ("HEAD /state HTTP/1.1", Status::MethodNotAllowed),
+        ("POST /lines HTTP/1.1", Status::MethodNotAllowed),
+        ("GET /state/ HTTP/1.1", Status::NotFound),
+        ("GET /lines/3 HTTP/1.1", Status::NotFound),
         ("POST / HTTP/1.1", Status::MethodNotAllowed),
         ("HEAD / HTTP/1.1", Status::MethodNotAllowed),
         ("DELETE /pair HTTP/1.1", Status::MethodNotAllowed),
@@ -765,6 +979,13 @@ fn while_a_change_is_being_applied_the_page_only_says_so_and_takes_no_action() {
     );
     assert!(!html.contains("<form"));
     assert!(!html.contains("等待车机与手机") && !html.contains("蓝牙配对"));
+    // 供脚本读取的数据同样只说明此事，配对一栏为空。
+    let state = data(&mut page, at(0), STATE);
+    assert_eq!(
+        (&state["applying"], &state["pair"]),
+        (&json!(true), &json!(""))
+    );
+    assert_eq!(state["status"], json!(part(&html, "status")));
 
     // 各项操作均不上报；设定页回到首页；填写的内容不可用时同样回到首页。
     let mut open = applying.clone();

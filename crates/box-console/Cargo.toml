@@ -12,6 +12,7 @@ link-http.workspace = true
 box-budget.workspace = true
 box-sim.workspace = true
 bytes.workspace = true
+serde_json.workspace = true
 
 [lints]
 workspace = true

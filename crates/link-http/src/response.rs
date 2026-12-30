@@ -1,7 +1,7 @@
 //! 应答的写出：状态行、正文的种类与长度，以及正文。
 //!
 //! 每个应答均附带几项固定的要求（[`STANDING`]）：应答之后关闭连接；浏览器不缓存，不猜测正文的种类；
-//! 页面不得被其他页面嵌入，不使用脚本，样式只取自本机，表单只提交给本机。
+//! 页面不得被其他页面嵌入，样式与脚本只取自本机，脚本只与本机往来，表单只提交给本机。
 
 use alloc::format;
 use alloc::string::String;
@@ -75,14 +75,18 @@ pub const HTML: &str = "text/html; charset=utf-8";
 pub const CSS: &str = "text/css; charset=utf-8";
 /// 纯文本。
 pub const TEXT: &str = "text/plain; charset=utf-8";
+/// 脚本。
+pub const SCRIPT: &str = "text/javascript; charset=utf-8";
+/// JSON 的写法的数据。
+pub const JSON: &str = "application/json";
 
 /// 每个应答均附带的几个头。
 pub const STANDING: &str = "Connection: close\r\n\
      Cache-Control: no-store\r\n\
      X-Content-Type-Options: nosniff\r\n\
      X-Frame-Options: DENY\r\n\
-     Content-Security-Policy: default-src 'none'; style-src 'self'; \
-     form-action 'self'; frame-ancestors 'none'\r\n";
+     Content-Security-Policy: default-src 'none'; style-src 'self'; script-src 'self'; \
+     connect-src 'self'; form-action 'self'; frame-ancestors 'none'\r\n";
 
 /// 一个应答。
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -122,6 +126,26 @@ impl Response {
             status: Status::Ok,
             kind: CSS,
             body: Bytes::from_static(css.as_bytes()),
+            location: None,
+        }
+    }
+
+    /// 一段脚本。
+    pub fn script(script: &'static str) -> Response {
+        Response {
+            status: Status::Ok,
+            kind: SCRIPT,
+            body: Bytes::from_static(script.as_bytes()),
+            location: None,
+        }
+    }
+
+    /// 一份供脚本读取的数据。
+    pub fn data(json: String) -> Response {
+        Response {
+            status: Status::Ok,
+            kind: JSON,
+            body: Bytes::from(json),
             location: None,
         }
     }

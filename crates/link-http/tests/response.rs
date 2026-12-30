@@ -1,7 +1,7 @@
 //! 应答的写出：线上的字节，以及请求不予采用时应答的状态。
 
 use link_http::request::Refusal;
-use link_http::response::{Response, Status, CSS, HTML, STANDING, TEXT};
+use link_http::response::{Response, Status, CSS, HTML, JSON, SCRIPT, STANDING, TEXT};
 
 #[test]
 fn a_page_is_written_with_its_kind_its_length_and_the_standing_instructions() {
@@ -35,6 +35,29 @@ fn a_style_sheet_is_written_as_one() {
 }
 
 #[test]
+fn a_script_and_the_data_it_reads_are_each_written_as_their_kind() {
+    let script = Response::script("var a=1");
+    assert_eq!(
+        (script.status, script.kind, script.location),
+        (Status::Ok, SCRIPT, None)
+    );
+    let wire = String::from_utf8(script.encode().to_vec()).expect("应当是文字");
+    assert!(
+        wire.contains("\r\nContent-Type: text/javascript; charset=utf-8\r\nContent-Length: 7\r\n")
+    );
+    assert!(wire.ends_with("\r\n\r\nvar a=1"));
+
+    let data = Response::data("{\"名称\":1}".to_string());
+    assert_eq!(
+        (data.status, data.kind, data.location),
+        (Status::Ok, JSON, None)
+    );
+    let wire = String::from_utf8(data.encode().to_vec()).expect("应当是文字");
+    assert!(wire.contains("\r\nContent-Type: application/json\r\nContent-Length: 12\r\n"));
+    assert!(wire.ends_with("\r\n\r\n{\"名称\":1}"));
+}
+
+#[test]
 fn every_answer_closes_the_connection_and_tells_the_browser_what_it_must_not_do() {
     let lines: Vec<&str> = STANDING.split("\r\n").collect();
 
@@ -45,8 +68,8 @@ fn every_answer_closes_the_connection_and_tells_the_browser_what_it_must_not_do(
             "Cache-Control: no-store",
             "X-Content-Type-Options: nosniff",
             "X-Frame-Options: DENY",
-            "Content-Security-Policy: default-src 'none'; style-src 'self'; \
-             form-action 'self'; frame-ancestors 'none'",
+            "Content-Security-Policy: default-src 'none'; style-src 'self'; script-src 'self'; \
+             connect-src 'self'; form-action 'self'; frame-ancestors 'none'",
             ""
         ]
     );
