@@ -19,7 +19,7 @@ use browser_receiver::fmp4::{self, Track};
 use browser_receiver::page;
 use browser_receiver::sink::{
     accepted, fitted, Browser, Settings, COMMON, KEYFRAME_EVERY, LINGER, MOST_CONNECTIONS,
-    MOST_MESSAGE, MOST_POINTERS, MOST_UNSENT, MOST_VIEWERS, PATIENCE, SILENCE,
+    MOST_MESSAGE, MOST_POINTERS, MOST_UNSENT, MOST_VIEWERS, PATIENCE, RESUME_UNSENT, SILENCE,
 };
 use browser_receiver::wire::View;
 use bytes::{Bytes, BytesMut};
@@ -1232,6 +1232,40 @@ fn a_viewer_that_cannot_keep_up_is_skipped_until_it_has_caught_up() {
     assert_eq!(slow.media(&mut driven).len(), 2);
     assert_eq!(quick.media(&mut driven).len(), 3);
     assert_eq!(MOST_UNSENT, 4 << 20);
+}
+
+#[test]
+fn a_viewer_that_fell_behind_resumes_only_once_well_below_the_limit() {
+    let (mut driven, slow) = showing("webcodecs");
+    driven.frame(true);
+    let large = Bytes::from([DELTA, &vec![0x55; MOST_UNSENT]].concat());
+    driven.content(Content::Video(VideoFrame {
+        data: large,
+        keyframe: false,
+        received: driven.now,
+    }));
+    driven.reported();
+    driven.frame(false);
+    assert_eq!(driven.reported(), []);
+
+    // 它取走一小部分：待发送的数据略低于上限，尚不为它请求关键帧。
+    driven.sent_within(slow.conn, 64 * 1024);
+    driven.frame(false);
+    assert_eq!(driven.reported(), []);
+
+    // 待发送的数据恰比恢复的门限多一个字节时仍然如此。
+    // 此前排队的是关键帧（帧头两个字节）与很大的一帧（帧头十个字节），各带种类与时刻九个字节。
+    let key = 2 + 9 + SETS.len() + IDR.len();
+    let queued = key + 10 + 9 + DELTA.len() + MOST_UNSENT - 64 * 1024;
+    driven.sent_within(slow.conn, queued - RESUME_UNSENT - 1);
+    driven.frame(false);
+    assert_eq!(driven.reported(), []);
+
+    // 降到门限时才为它请求关键帧，它自该关键帧起继续接收。
+    driven.sent_within(slow.conn, 1);
+    driven.frame(false);
+    assert_eq!(driven.reported(), [keyframe_needed()]);
+    assert_eq!(RESUME_UNSENT, MOST_UNSENT / 2);
 }
 
 #[test]

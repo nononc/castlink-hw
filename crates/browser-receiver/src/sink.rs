@@ -27,14 +27,15 @@
 //!   帧数按计划中每秒的帧数取四秒，不少于 [`KEYFRAME_EVERY`]。
 //! - 本次投屏的第一帧画面交给某个观众时，向上层报告一次进展。
 //! - 某个观众待发送的数据超过 [`MOST_UNSENT`] 时不再向它追加画面与声音，其余观众不受影响；
-//!   待发送的数据减少之后，它自下一个关键帧起继续接收。
+//!   待发送的数据降到 [`RESUME_UNSENT`] 之后，它自下一个关键帧起继续接收。二者之间留有间隔：
+//!   在上限附近起伏的观众不致每次略低于上限即请求一个关键帧。
 //! - 声音逐段发给各个观众。接收端没有麦克风。
 //! - 观众的触控按画面内的比例交给上层；各个观众的触点合用一组编号。观众离开时，它尚未抬起的触点被取消。
 //! - 投屏期间会话下达新的计划时，画面没有变化的，配置与各个观众接收的进度均保留；有变化的，各个观众
 //!   待新的配置到达时重新被告知格式。某一路声音的格式有变化时，该路停止。
 //!
 //! 观众的页面每秒发来一条消息；超过 [`SILENCE`] 没有任何消息的观众被关闭。观众的探询（页面的 `ping`
-//! 与协议中的 Ping）只在它待发送的数据没有超过 [`MOST_UNSENT`]、且没有被告知结束时应答：探询由对端发起，
+//! 与协议中的 Ping）只在它待发送的数据没有过多（同上）、且没有被告知结束时应答：探询由对端发起，
 //! 不取走数据的对端因此无法使待发送的数据不断增长。
 //!
 //! 最后一个观众离开之后经过 [`LINGER`] 仍没有观众时，向上层报告结束：页面重新载入、网络短暂中断时观众
@@ -82,6 +83,8 @@ pub const LINGER: Duration = Duration::from_secs(5);
 pub const MOST_MESSAGE: usize = 16 * 1024;
 /// 一个观众待发送的数据超过该字节数时，不再向它追加画面与声音。
 pub const MOST_UNSENT: usize = 4 * 1024 * 1024;
+/// 待发送的数据超过 [`MOST_UNSENT`] 的观众，待发送的数据降到不多于该字节数时才重新向它追加。
+pub const RESUME_UNSENT: usize = MOST_UNSENT / 2;
 /// 同时处于按下状态的触点数上限，各个观众合计。
 pub const MOST_POINTERS: u8 = 10;
 /// 有观众以分片的 MP4 播放时，相隔至多该帧数请求一个关键帧；计划中每秒的帧数较高时取四秒的帧数。
@@ -223,6 +226,8 @@ struct Conn {
     unsent: Segments,
     /// 到该时刻关闭：读取请求与应答的期限，或观众没有消息的期限。
     until: Instant,
+    /// 某一帧画面到达时待发送的数据超过了 [`MOST_UNSENT`]，此后尚未降到 [`RESUME_UNSENT`]。
+    held: bool,
 }
 
 /// 浏览器接收端的状态机。
@@ -319,9 +324,11 @@ impl Conn {
         }
     }
 
-    /// 待发送的数据过多：不再向它追加画面与声音。
+    /// 待发送的数据过多：不再向它追加画面与声音。超过 [`MOST_UNSENT`] 之后，降到 [`RESUME_UNSENT`] 才不再算作过多：
+    /// 在上限附近起伏的观众否则每次略低于上限即重新接收，并各请求一个关键帧。
     fn behind(&self) -> bool {
-        self.unsent.bytes() > MOST_UNSENT
+        let unsent = self.unsent.bytes();
+        unsent > MOST_UNSENT || (self.held && unsent > RESUME_UNSENT)
     }
 
     /// 可以应答该观众的探询：待发送的数据没有过多，它也没有被告知结束。
@@ -773,7 +780,8 @@ impl Browser {
         let (sequence, decode_time) = (self.sequence, self.decode_time);
         let (mut delivered, mut segmented, mut starving) = (false, false, Vec::new());
         for (conn, visit) in &mut self.conns {
-            let behind = visit.behind();
+            visit.held = visit.behind();
+            let behind = visit.held;
             let Stage::Viewing(viewer) = &mut visit.stage else {
                 continue;
             };
@@ -948,6 +956,7 @@ impl Machine for Browser {
                         stage: Stage::Reading(Reader::new()),
                         unsent: Segments::new(),
                         until: now + PATIENCE,
+                        held: false,
                     };
                     self.conns.insert(conn, visit);
                 }
@@ -1056,6 +1065,7 @@ mod tests {
             stage,
             unsent: Segments::new(),
             until: Instant::ORIGIN,
+            held: false,
         }
     }
 
