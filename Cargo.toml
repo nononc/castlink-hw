@@ -100,5 +100,8 @@ unsafe_code = "deny"
 opt-level = 1
 
 # 装到设备上的程序与用例所运行的程序在整数溢出时的表现相同：终止运行，而不是得出回绕之后的数继续运行。
+# 整个程序作为一个单元优化并链接：可执行文件明显缩小，编译的时间相应加长。
 [profile.release]
 overflow-checks = true
+lto = "fat"
+codegen-units = 1

@@ -43,6 +43,8 @@ tools/toolchain.sh cargo build --release --package castlink-box --target armv7-u
 开发构建（`dev`）以一级优化编译：用例中有成批的仿真，不优化时经 QEMU 运行过慢。断言与整数溢出检查保持开启。
 发行构建（`release`）同样开启整数溢出检查：装到设备上的程序与用例所运行的程序在溢出时的表现相同，
 终止运行，而不是得出回绕之后的数继续运行。
+发行构建把整个程序作为一个单元优化并链接（`lto = "fat"`、`codegen-units = 1`）：可执行文件明显缩小，
+编译的时间相应加长。panic 时仍然展开调用栈，符号表保留在可执行文件中。
 
 ## 3. 运行用例
 
