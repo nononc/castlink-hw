@@ -5,6 +5,7 @@
 
 use alloc::string::String;
 use alloc::vec::Vec;
+use core::net::Ipv4Addr;
 
 use bytes::{Bytes, BytesMut};
 
@@ -43,6 +44,29 @@ impl Request {
     pub fn header(&self, name: &str) -> Option<&str> {
         let named = self.headers.iter().find(|(known, _)| known == name);
         named.map(|(_, value)| value.as_str())
+    }
+
+    /// 请求是否以本机的地址打开：`Host` 恰有一个，是一个 IPv4 地址，其后可以有端口。
+    ///
+    /// 以域名打开的请求由此识别：别处的网页无法借一个解析到本机地址的域名读取或操作本机提供的页面。
+    pub fn addressed(&self) -> bool {
+        let mut hosts = self.headers.iter().filter(|(name, _)| name == "host");
+        let (Some((_, host)), None) = (hosts.next(), hosts.next()) else {
+            return false;
+        };
+        let address = match host.split_once(':') {
+            Some((address, port)) if port.parse::<u16>().is_ok() => address,
+            Some(_) => return false,
+            None => host,
+        };
+        address.parse::<Ipv4Addr>().is_ok()
+    }
+
+    /// 请求是否出自本机提供的页面：没有 `Origin`，或它与 `Host` 指向同一处。
+    pub fn own(&self) -> bool {
+        let host = self.header("host");
+        let origin = self.header("origin");
+        origin.is_none_or(|origin| origin.strip_prefix("http://") == host)
     }
 }
 

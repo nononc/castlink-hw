@@ -49,6 +49,58 @@ fn a_request_is_given_once_its_lines_and_its_body_have_arrived() {
     }
 }
 
+/// 带有 `headers` 各行的一个请求。
+fn with(headers: &str) -> Request {
+    let wire = format!("GET / HTTP/1.1\r\n{headers}\r\n");
+    read(wire.as_bytes()).expect("可以读取").expect("已到齐")
+}
+
+#[test]
+fn a_request_is_opened_by_the_address_when_its_only_host_is_an_ipv4_address_with_or_without_a_port()
+{
+    for headers in [
+        "Host: 192.0.2.1\r\n",
+        "Host: 192.0.2.1:8080\r\n",
+        "Host: 10.0.0.1:80\r\n",
+    ] {
+        assert!(with(headers).addressed(), "{headers:?}");
+    }
+    for headers in [
+        "",
+        "Host: \r\n",
+        "Host: castlink.example\r\n",
+        "Host: 192.0.2.1.example\r\n",
+        "Host: 192.0.2.1:http\r\n",
+        "Host: 192.0.2.1:\r\n",
+        "Host: 192.0.2.1:80:80\r\n",
+        "Host: 192.0.2.1:65536\r\n",
+        "Host: [2001:db8::1]\r\n",
+        "Host: 192.0.2.1\r\nHost: 192.0.2.1\r\n",
+    ] {
+        assert!(!with(headers).addressed(), "{headers:?}");
+    }
+}
+
+#[test]
+fn a_request_comes_from_the_page_of_the_box_when_it_has_no_origin_or_one_that_matches_its_host() {
+    for headers in [
+        "Host: 192.0.2.1:8080\r\n",
+        "Host: 192.0.2.1:8080\r\nOrigin: http://192.0.2.1:8080\r\n",
+        "Host: 192.0.2.1\r\nOrigin: http://192.0.2.1\r\n",
+    ] {
+        assert!(with(headers).own(), "{headers:?}");
+    }
+    for headers in [
+        "Host: 192.0.2.1:8080\r\nOrigin: http://evil.example\r\n",
+        "Host: 192.0.2.1:8080\r\nOrigin: null\r\n",
+        "Host: 192.0.2.1:8080\r\nOrigin: http://192.0.2.1\r\n",
+        "Host: 192.0.2.1:8080\r\nOrigin: https://192.0.2.1:8080\r\n",
+        "Origin: http://192.0.2.1\r\n",
+    ] {
+        assert!(!with(headers).own(), "{headers:?}");
+    }
+}
+
 #[test]
 fn however_the_bytes_are_cut_the_same_request_comes_out_and_only_once() {
     let whole = read(SUBMIT.as_bytes()).expect("可以读取");

@@ -51,7 +51,6 @@ use alloc::collections::{BTreeMap, VecDeque};
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::convert::Infallible;
-use core::net::Ipv4Addr;
 use core::time::Duration;
 
 use box_model::audio::{Format, Lane, PerLane};
@@ -281,27 +280,6 @@ pub struct Browser {
     sounding: PerLane<Option<Format>>,
     /// 最后一个观众已离开：到该时刻仍没有观众时报告结束。
     leaving_at: Option<Instant>,
-}
-
-/// 请求是否以本机的地址打开：`Host` 恰有一个，是一个 IPv4 地址，其后可以有端口。
-fn addressed(request: &Request) -> bool {
-    let mut hosts = request.headers.iter().filter(|(name, _)| name == "host");
-    let (Some((_, host)), None) = (hosts.next(), hosts.next()) else {
-        return false;
-    };
-    let address = match host.split_once(':') {
-        Some((address, port)) if port.parse::<u16>().is_ok() => address,
-        Some(_) => return false,
-        None => host,
-    };
-    address.parse::<Ipv4Addr>().is_ok()
-}
-
-/// 升级的请求是否出自本页：没有 `Origin`，或它与 `Host` 指向同一处。
-fn own(request: &Request) -> bool {
-    let host = request.header("host");
-    let origin = request.header("origin");
-    origin.is_none_or(|origin| origin.strip_prefix("http://") == host)
 }
 
 /// 距单调时刻的起点的微秒数。
@@ -542,7 +520,7 @@ impl Browser {
     /// 一条连接上的请求已到齐。
     fn asked(&mut self, now: Instant, conn: ConnId, request: &Request) {
         let path = request.target.split('?').next().unwrap_or_default();
-        if !addressed(request) {
+        if !request.addressed() {
             return self.answer(conn, Status::Forbidden);
         }
         if request.method != Method::Get {
@@ -554,7 +532,7 @@ impl Browser {
                 let Some(key) = websocket::upgrade(request) else {
                     return self.answer(conn, Status::BadRequest);
                 };
-                if !own(request) {
+                if !request.own() {
                     return self.answer(conn, Status::Forbidden);
                 }
                 let viewing = self.conns.values().filter_map(Conn::viewer).count();

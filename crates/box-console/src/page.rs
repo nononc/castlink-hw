@@ -30,7 +30,6 @@ use alloc::collections::VecDeque;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::convert::Infallible;
-use core::net::Ipv4Addr;
 use core::ops::RangeInclusive;
 
 use box_types::{Control, Input, InputOf, Instant, Machine, Output, OutputOf};
@@ -223,27 +222,10 @@ pub struct Page {
     outputs: VecDeque<OutputOf<Page>>,
 }
 
-/// 请求是否以本机的地址打开：`Host` 恰有一个，是一个 IPv4 地址，其后可以有端口。
-fn addressed(request: &Request) -> bool {
-    let mut hosts = request.headers.iter().filter(|(name, _)| name == "host");
-    let (Some((_, host)), None) = (hosts.next(), hosts.next()) else {
-        return false;
-    };
-    let address = match host.split_once(':') {
-        Some((address, port)) if port.parse::<u16>().is_ok() => address,
-        Some(_) => return false,
-        None => host,
-    };
-    address.parse::<Ipv4Addr>().is_ok()
-}
-
-/// 提交是否出自本页。
+/// 提交是否出自本页：请求出自本机提供的页面，且 `Sec-Fetch-Site` 存在时为同源。
 fn own(request: &Request) -> bool {
-    let host = request.header("host");
-    let origin = request.header("origin");
-    let here = origin.is_none_or(|origin| origin.strip_prefix("http://") == host);
     let site = request.header("sec-fetch-site");
-    here && site.is_none_or(|site| site == "same-origin")
+    request.own() && site.is_none_or(|site| site == "same-origin")
 }
 
 /// 查询中给出的序号：浏览器已有的各行之后的序号。没有给出时为零；不是数字时没有。
@@ -323,7 +305,7 @@ impl Page {
     }
 
     fn answer(&mut self, now: Instant, request: &Request) -> Response {
-        if !addressed(request) {
+        if !request.addressed() {
             return Response::bare(Status::Forbidden);
         }
         let (path, query) = match request.target.split_once('?') {
