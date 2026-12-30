@@ -18,14 +18,14 @@ use box_model::input::{Input as InputEvent, InputKinds, Key, Phase, Point, Ratio
 use box_model::status::EndReason;
 use box_model::video::{Codec, Size, VideoConfig};
 use box_types::stream::{ConnId, Notice, Request};
-use box_types::{Either, Input, Instant, Output};
+use box_types::{Either, Input, Instant, Machine, Output};
 use proto_carlife::cipher::Cipher;
 use proto_carlife::head_unit::MOST_SOUND;
 use proto_carlife::message::{
     self, car, key, phone, Action, Contact, Contacts, Encoder, Matched, Module, Pcm, Pressed,
     Sound, Spot,
 };
-use proto_carlife::source::{Phone as Known, Picture, Settings};
+use proto_carlife::source::{Phone as Known, Picture, Settings, KEYFRAME_SPACING};
 use proto_carlife::wire::Channel;
 
 use driving::*;
@@ -675,7 +675,49 @@ fn a_keyframe_request_asks_the_phone_to_restart_from_a_keyframe() {
     // 界面隐藏期间手机不发送画面：不必请求；重新显示时要求开始，手机自一个关键帧发送。
     phone.above(feedback(Feedback::Presence(Presence::Hidden)));
     let _ = phone.said(Channel::Command);
+    phone.advance(KEYFRAME_SPACING);
     phone.above(feedback(Feedback::KeyframeNeeded));
+    assert!(phone.said(Channel::Command).is_empty());
+}
+
+#[test]
+fn keyframe_requests_close_together_are_merged_into_one_sent_when_the_spacing_has_passed() {
+    let mut phone = Phone::new();
+    phone.greeted();
+    phone.projecting(1280, 720);
+    let short = KEYFRAME_SPACING - Duration::from_millis(1);
+    let reset = [(car::RESET, vec![])];
+
+    // 第一次请求立即发出；其后不足间隔的各次请求合并为一次，满间隔时补发。
+    phone.above(feedback(Feedback::KeyframeNeeded));
+    assert_eq!(phone.said(Channel::Command), reset);
+    let asked = phone.now;
+    for _ in 0..5 {
+        phone.above(feedback(Feedback::KeyframeNeeded));
+    }
+    assert!(phone.said(Channel::Command).is_empty());
+    assert_eq!(phone.source.next_wake(), Some(asked + KEYFRAME_SPACING));
+    phone.advance(short);
+    assert!(phone.said(Channel::Command).is_empty());
+    phone.advance(Duration::from_millis(1));
+    assert_eq!(phone.said(Channel::Command), reset);
+
+    // 补发之后重新计时。其间关键帧已经到达时不再补发。
+    phone.above(feedback(Feedback::KeyframeNeeded));
+    phone.say(Channel::Video, phone::PICTURE, &keyframe());
+    phone.advance(KEYFRAME_SPACING);
+    assert!(phone.said(Channel::Command).is_empty());
+
+    // 已满间隔之后的请求立即发出。
+    phone.above(feedback(Feedback::KeyframeNeeded));
+    assert_eq!(phone.said(Channel::Command), reset);
+
+    // 界面隐藏时不再补发：重新显示时手机自一个关键帧发送。
+    phone.above(feedback(Feedback::KeyframeNeeded));
+    phone.above(feedback(Feedback::Presence(Presence::Hidden)));
+    assert_eq!(phone.said(Channel::Command), [(car::PAUSE, vec![])]);
+    phone.say(Channel::Video, phone::HEARTBEAT, &[]);
+    phone.advance(KEYFRAME_SPACING);
     assert!(phone.said(Channel::Command).is_empty());
 }
 

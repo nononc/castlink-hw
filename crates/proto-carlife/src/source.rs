@@ -24,7 +24,8 @@
 //!    在语音通道上发往手机。
 //!
 //! 会话交来的回馈转给手机：触控、按键与旋钮在触控通道上发送；界面隐藏与显示时要求手机暂停与开始发送画面；
-//! 需要关键帧时要求画面从一个关键帧重新开始；媒体一路无法播放时要求手机暂停媒体的声音。
+//! 需要关键帧时要求画面从一个关键帧重新开始，两次要求至少相隔 [`KEYFRAME_SPACING`]，其间到来的请求合并为一次，
+//! 到时补发，其间关键帧已经到达或界面隐藏时不再补发；媒体一路无法播放时要求手机暂停媒体的声音。
 //!
 //! 转接盒只凭画面通道判断手机是否仍在：版本相符 [`crate::head_unit::WATCH_AFTER`] 之后，每隔
 //! [`crate::head_unit::WATCH_EVERY`] 查看一次，连续三次查看之间画面通道上均没有数据到达时，断开全部连接。
@@ -47,6 +48,7 @@ use alloc::collections::VecDeque;
 use alloc::string::String;
 use core::convert::Infallible;
 use core::net::{IpAddr, SocketAddr};
+use core::time::Duration;
 
 use alloc::vec::Vec;
 
@@ -84,6 +86,10 @@ const MOST_INBOUND: usize = MOST_PICTURE;
 
 /// 发往手机的各条消息所在的内存池中每个块的字节数。发往手机的最长的消息是麦克风的一段声音。
 const OUTGOING: usize = 64 * 1024;
+
+/// 两次要求手机的画面自关键帧重新开始至少相隔的时长：手机每收到一次要求即重新开始编码。
+/// 其间到来的请求合并为一次，满该时长时补发；其间关键帧已经到达时不再补发。
+pub const KEYFRAME_SPACING: Duration = Duration::from_secs(1);
 
 /// 向手机要求的画面各边的像素数下限。
 pub const LEAST_SIDE: u16 = 16;
@@ -276,6 +282,10 @@ struct Link {
     encoder_sent: bool,
     /// 计划中每秒的帧数。
     frame_rate: u8,
+    /// 上一次要求手机的画面自关键帧重新开始的时刻。
+    reset_at: Option<Instant>,
+    /// 距上一次要求不足 [`KEYFRAME_SPACING`] 时又需要关键帧：满该时长时补发一次要求。
+    reset_owed: bool,
 }
 
 /// CarLife 扮演车机的会话状态机。
@@ -574,13 +584,13 @@ impl Source {
 
     /// 会话交来车机一侧的回馈：触控、按键与旋钮发往手机；界面的显示与隐藏要求手机开始或暂停发送画面；
     /// 需要关键帧时要求手机的画面从一个关键帧重新开始；车机麦克风的声音与声音的焦点转告手机。
-    fn feedback(&mut self, feedback: Feedback) {
+    fn feedback(&mut self, now: Instant, feedback: Feedback) {
         match feedback {
             Feedback::Input(InputEvent::Touch(touch)) => self.tap(touch),
             Feedback::Input(InputEvent::Key { key, pressed: true }) => self.press(key),
             Feedback::Input(InputEvent::Rotary(turn)) => self.turn(turn),
             Feedback::Presence(presence) => self.show(presence),
-            Feedback::KeyframeNeeded => self.request_keyframe(),
+            Feedback::KeyframeNeeded => self.request_keyframe(now),
             Feedback::Microphone(audio) => self.microphone(audio),
             Feedback::AudioOutput { lane, available } => self.focus(lane, available),
             Feedback::Input(InputEvent::Key { pressed: false, .. }) | Feedback::Appearance(_) => {}
@@ -735,6 +745,7 @@ impl Source {
         match presence {
             Presence::Hidden => {
                 self.link.decoding.pausing = true;
+                self.link.reset_owed = false;
                 self.link.contacts.clear();
                 self.command(car::PAUSE, &[]);
             }
@@ -746,11 +757,36 @@ impl Source {
     }
 
     /// 需要一个关键帧：要求手机的画面从一个关键帧重新开始。界面正隐藏、或画面的大小尚未确认时不必请求。
-    fn request_keyframe(&mut self) {
+    /// 距上一次要求不足 [`KEYFRAME_SPACING`] 时留待补发。
+    fn request_keyframe(&mut self, now: Instant) {
         if self.link.decoding.pausing || self.link.view.is_none() {
             return;
         }
+        if self.reset_due(now) {
+            self.reset(now);
+        } else {
+            self.link.reset_owed = true;
+        }
+    }
+
+    /// 距上一次要求手机的画面自关键帧重新开始已满 [`KEYFRAME_SPACING`]，或尚未要求过。
+    fn reset_due(&self, now: Instant) -> bool {
+        let last = self.link.reset_at;
+        last.is_none_or(|last| now.saturating_duration_since(last) >= KEYFRAME_SPACING)
+    }
+
+    /// 要求手机的画面自关键帧重新开始。
+    fn reset(&mut self, now: Instant) {
+        self.link.reset_at = Some(now);
+        self.link.reset_owed = false;
         self.command(car::RESET, &[]);
+    }
+
+    /// 留待补发的要求已满 [`KEYFRAME_SPACING`] 时补发。
+    fn catch_up(&mut self, now: Instant) {
+        if self.link.reset_owed && self.reset_due(now) {
+            self.reset(now);
+        }
     }
 
     /// 命令通道上手机发来一条消息。六条连接尚未全部建立时，转接盒尚未给出版本：此时到达的消息不予理会。
@@ -810,6 +846,9 @@ impl Source {
         }
         // 向上层报告的画面不含参数集：以不依赖此前各帧的片（类型 5）开头的是关键帧。
         let keyframe = kind(&picture) == Some(5);
+        if keyframe {
+            self.link.reset_owed = false;
+        }
         self.report(SourceNotice::Content(Content::Video(VideoFrame {
             data: picture,
             keyframe,
@@ -958,14 +997,17 @@ impl Machine for Source {
             }
             Input::Above(SourceRequest::Start(plan)) => self.start(plan),
             Input::Above(SourceRequest::Stop(_)) => self.stop(),
-            Input::Above(SourceRequest::Feedback(feedback)) => self.feedback(feedback),
+            Input::Above(SourceRequest::Feedback(feedback)) => self.feedback(now, feedback),
             Input::Tick => {}
         }
         self.watch(now);
+        self.catch_up(now);
     }
 
     fn next_wake(&self) -> Option<Instant> {
-        self.link.watch
+        let owed = self.link.reset_at.filter(|_| self.link.reset_owed);
+        let catch_up = owed.map(|last| last + KEYFRAME_SPACING);
+        [self.link.watch, catch_up].into_iter().flatten().min()
     }
 
     fn poll_output(&mut self, _now: Instant) -> Option<OutputOf<Self>> {
@@ -1002,6 +1044,13 @@ impl Machine for Source {
         if link.view.is_none() && !link.contacts.is_empty() {
             return Err(String::from(
                 "画面的大小尚未确认，却记录有处于按下状态的触点",
+            ));
+        }
+        if link.reset_owed
+            && (link.reset_at.is_none() || link.decoding.pausing || link.view.is_none())
+        {
+            return Err(String::from(
+                "没有要求过关键帧、界面正隐藏或画面的大小尚未确认，却有待补发的关键帧请求",
             ));
         }
         if link.watch.is_some() != link.matched {
@@ -1130,6 +1179,26 @@ mod tests {
             broken(offered, held),
             unfit("画面的大小尚未确认，却记录有处于按下状态的触点")
         );
+    }
+
+    #[test]
+    fn a_keyframe_request_owed_when_none_could_be_sent_does_not_pass() {
+        let text = "没有要求过关键帧、界面正隐藏或画面的大小尚未确认，却有待补发的关键帧请求";
+        let owed = |source: &mut Source| {
+            source.link.reset_at = Some(Instant::ORIGIN);
+            source.link.reset_owed = true;
+        };
+        assert_eq!(broken(showing, owed), Ok(()));
+        assert_eq!(
+            broken(showing, |source| source.link.reset_owed = true),
+            unfit(text)
+        );
+        let hidden = |source: &mut Source| {
+            owed(source);
+            source.link.decoding.pausing = true;
+        };
+        assert_eq!(broken(showing, hidden), unfit(text));
+        assert_eq!(broken(offered, owed), unfit(text));
     }
 
     #[test]
