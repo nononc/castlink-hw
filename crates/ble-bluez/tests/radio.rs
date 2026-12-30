@@ -626,6 +626,27 @@ fn without_an_adapter_quiet_is_tried_again_at_intervals_and_entered_once_it_appe
 }
 
 #[test]
+fn an_adapter_that_appears_without_the_permission_ends_the_attempts() {
+    let mut scene = Scene::new(&[15]);
+    scene.world.borrow_mut().controller.missing = Some(ENODEV);
+    scene.ask(Request::Quiet);
+    scene.idle();
+    scene.told();
+    scene.world.borrow_mut().controller.missing = None;
+    scene.world.borrow_mut().controller.refusing = Some(EPERM);
+    scene.pass(REST);
+    assert_eq!(
+        scene.told(),
+        ["蓝牙的安静中止：没有权限（须有 CAP_NET_RAW）"]
+    );
+    assert_eq!(scene.held(), (0, 0));
+    assert_eq!(scene.recalled(), None);
+    scene.pass(REST * 3);
+    assert_eq!(scene.world.borrow().controller.opened, 2);
+    assert_eq!(scene.told(), [] as [&str; 0]);
+}
+
+#[test]
 fn a_kernel_without_the_radio_is_told_in_the_words_of_the_system() {
     let mut scene = Scene::new(&[]);
     scene.world.borrow_mut().controller.missing = Some(EAFNOSUPPORT);

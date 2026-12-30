@@ -636,7 +636,6 @@ impl<H: Host> Sniffer<H> {
     fn advance(&mut self) {
         let now = self.host.now();
         if self.quiet && self.controller.is_none() && self.retry.is_some_and(|at| at <= now) {
-            self.retry = Some(now + REST);
             self.reenter();
         }
         let mut packet = [0; PACKET];
