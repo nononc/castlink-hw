@@ -19,6 +19,9 @@
 //! 任何一步不符合协议时，该连接到此结束（[`Event::Ended`]）并被关闭；状态机继续等待下一条连接。
 //! 连接建立之后 [`SETUP_LIMIT`] 之内认证与识别没有完成时同样如此：手机保持连接而不再应答时，
 //! 配件不会一直等待这条连接。此后的各步没有时限：手机在用户同意之前可以不告知无线 CarPlay 可用。
+//!
+//! 手机只发送而不取走发给它的字节时，排队待发送的字节达到 [`MOST_UNSENT`] 之后该连接到此结束。
+//! 证书与签名各自至多有一项要求等待配件身份的答复：答复到达之前手机再次请求时，该连接同样到此结束。
 
 use alloc::collections::VecDeque;
 use alloc::string::String;
@@ -62,6 +65,8 @@ pub const INVITE_AFTER_LEAVING: [Duration; 6] = [
 ];
 /// 手机接入之后的停留不短于该时长时，其后离开的间隔重新自第一项取起。
 pub const STAYED: Duration = Duration::from_secs(10);
+/// 一条连接上排队待发送而尚未被下层取走的字节数上限：可以容纳两个最长的包。
+pub const MOST_UNSENT: usize = 128 * 1024;
 /// 配件一侧的序号的起始值。
 pub const FIRST_SEQUENCE: u8 = 0x10;
 /// 手机的 SYN 中，它指定的控制会话号在载荷中的位置。
@@ -135,6 +140,8 @@ pub enum Reason {
     IdentityUnavailable,
     /// 手机在时限之内没有完成建链、认证与识别。
     Stalled,
+    /// 手机不取走发给它的字节，排队待发送的字节超出上限。
+    Unread,
 }
 
 /// 在配件身份的边界上提出、尚未得到答复的要求。
@@ -317,8 +324,13 @@ impl Accessory {
         self.outputs.push_back(Output::Above(event));
     }
 
+    /// 向配件身份提出一项要求。同一种要求在该连接上尚未得到答复时，该连接到此结束。
     fn ask(&mut self, request: identity::Request, awaiting: Awaiting) {
-        self.awaiting.push_back((self.generation, awaiting));
+        let pending = (self.generation, awaiting);
+        if self.awaiting.contains(&pending) {
+            return self.end(Reason::OutOfOrder);
+        }
+        self.awaiting.push_back(pending);
         self.outputs
             .push_back(Output::Below(Either::Right(request)));
     }
@@ -332,6 +344,14 @@ impl Accessory {
             }
             self.again.clear();
             self.report(Event::Ended(reason));
+        }
+    }
+
+    /// 排队待发送的字节超出上限时，该连接到此结束。
+    fn bound(&mut self) {
+        let unsent = self.link.as_ref().map(|link| link.outbox.bytes());
+        if unsent.is_some_and(|unsent| unsent > MOST_UNSENT) {
+            self.end(Reason::Unread);
         }
     }
 
@@ -405,6 +425,7 @@ impl Accessory {
                 Ok(Some(Decoded::Packet { header, payload })) => self.packet(now, header, &payload),
                 Err(_) => self.end(Reason::Malformed),
             }
+            self.bound();
         }
     }
 
@@ -567,6 +588,7 @@ impl Machine for Accessory {
             Input::Above(Command::Left) => self.left(now),
             Input::Tick => self.tick(now),
         }
+        self.bound();
         self.attend();
     }
 
@@ -600,6 +622,7 @@ impl Machine for Accessory {
     }
 
     /// 手机已接入、又没有连接时不监听，其余时候监听。没有连接时不会安排重新请求的时刻；
+    /// 一条连接上排队待发送的字节不超过上限；
     /// 一条连接上，认证、识别、可用各步都发生在链路建立之后，可用又发生在认证与识别之后。
     fn check(&self) -> Result<(), String> {
         if self.listening != self.attends() {
@@ -612,6 +635,9 @@ impl Machine for Accessory {
                 Err(String::from("没有连接，却安排了重新请求手机的时刻"))
             };
         };
+        if link.outbox.bytes() > MOST_UNSENT {
+            return Err(String::from("排队待发送的字节超出上限"));
+        }
         if link.session.is_none() && (link.authenticated || link.identified || link.available) {
             return Err(String::from("链路尚未建立，却已进行到其后的步骤"));
         }
@@ -699,6 +725,18 @@ mod tests {
                 Err(String::from("监听与否与手机是否接入、有无连接不相符"))
             );
         }
+    }
+
+    #[test]
+    fn more_unsent_bytes_than_the_limit_do_not_pass() {
+        let broken = with_link(|link| {
+            link.outbox.push(Bytes::from(alloc::vec![0; MOST_UNSENT]));
+        });
+
+        assert_eq!(
+            broken.check(),
+            Err(String::from("排队待发送的字节超出上限"))
+        );
     }
 
     #[test]

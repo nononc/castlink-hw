@@ -19,7 +19,7 @@ use link_iap2::accessory::{
 use link_iap2::control::{Message, Param};
 use link_iap2::packet::{encode, Header, ACK, SYN};
 use link_iap2::session::{
-    Accessory, Command, Event, Invitation, Reason, Settings, SETUP_LIMIT, SYN_DELAY,
+    Accessory, Command, Event, Invitation, Reason, Settings, MOST_UNSENT, SETUP_LIMIT, SYN_DELAY,
 };
 
 const PORT: u16 = 3000;
@@ -460,6 +460,67 @@ fn an_answer_of_the_wrong_kind_or_too_long_to_send_ends_the_connection() {
         driven.receive(&from_phone(0x2B, request));
 
         assert_eq!(driven.answer(answer), ended(Reason::IdentityUnavailable));
+    }
+}
+
+#[test]
+fn asking_again_before_the_identity_has_answered_ends_the_connection() {
+    let certificate = message(REQUEST_CERTIFICATE, vec![]);
+    let challenge = message(REQUEST_CHALLENGE, vec![Param::new(0, b"prove it")]);
+    for request in [&certificate, &challenge] {
+        let mut driven = Driven::linked();
+        assert_eq!(driven.receive(&from_phone(0x2B, request)).len(), 1);
+
+        assert_eq!(
+            driven.receive(&from_phone(0x2C, request)),
+            ended(Reason::OutOfOrder)
+        );
+    }
+}
+
+#[test]
+fn the_certificate_and_the_signature_may_be_awaited_together_and_asked_for_again_once_answered() {
+    let mut driven = Driven::linked();
+    let certificate = from_phone(0x2B, &message(REQUEST_CERTIFICATE, vec![]));
+    let challenge = message(REQUEST_CHALLENGE, vec![Param::new(0, b"prove it")]);
+
+    assert_eq!(driven.receive(&certificate), [certificate_wanted()]);
+    assert_eq!(driven.receive(&from_phone(0x2C, &challenge)).len(), 1);
+    let answer = identity::Notice::Certificate(Bytes::from_static(&Signer::CERTIFICATE));
+    assert!(driven.answer(answer).is_empty());
+
+    let again = from_phone(0x2D, &message(REQUEST_CERTIFICATE, vec![]));
+    assert_eq!(driven.receive(&again), [certificate_wanted()]);
+}
+
+/// 手机在控制会话上接连发来的第 `index` 个包：一条配件不作答复的消息，配件只回复确认。
+fn unanswered(index: usize) -> Vec<u8> {
+    from_phone(0x2B + (index % 2) as u8, &message(0x4E00, vec![]))
+}
+
+#[test]
+fn a_phone_that_sends_on_without_taking_what_is_sent_to_it_is_cut_off() {
+    let mut driven = Driven::linked();
+    assert!(driven.receive(&unanswered(0)).is_empty());
+    let acknowledgement = driven.sent().len();
+    let most = MOST_UNSENT / acknowledgement;
+
+    for index in 1..=most {
+        assert_eq!(driven.receive(&unanswered(index)), [], "第 {index} 个包");
+    }
+
+    assert_eq!(driven.receive(&unanswered(most + 1)), ended(Reason::Unread));
+    assert_eq!(driven.sent(), []);
+}
+
+#[test]
+fn a_phone_that_takes_what_is_sent_to_it_may_send_as_much_as_it_likes() {
+    let mut driven = Driven::linked();
+    let acknowledgement = hex("ff5a000940102b0023").len();
+
+    for index in 0..2 * MOST_UNSENT / acknowledgement {
+        assert_eq!(driven.receive(&unanswered(index)), [], "第 {index} 个包");
+        assert_eq!(driven.sent().len(), acknowledgement);
     }
 }
 

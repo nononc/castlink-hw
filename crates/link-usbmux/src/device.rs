@@ -6,6 +6,9 @@
 //! 主机先发送版本包，商定版本之后才有连接。每次被拉取时只交出一个完整的包，一个包因此即为一次传输；
 //! 主机一侧正是按传输划分各包。主机发来的字节不符合格式时，现有的连接全部关闭，并要求下层从总线上
 //! 断开后重新连接；管道重新可用之前不再处理主机的数据。一个包已开始到达而迟迟未到齐时，同样处理。
+//!
+//! 版本应答、对连接请求的答复与重置排队等待主机取走，至多 [`MAX_QUEUED`] 个。队列已满时重置不再加入队列，
+//! 连接请求不被接受：主机此后发来的包仍会得到重置。队列已满时到达的版本包同样按不符合格式处理。
 
 use alloc::collections::{BTreeSet, VecDeque};
 use alloc::string::String;
@@ -33,6 +36,8 @@ pub const INTERFACE: Interface = Interface {
 pub const RECEIVE_WINDOW: u32 = 1 << 20;
 /// 同时存在的连接数的上限。
 pub const MAX_CONNECTIONS: usize = 64;
+/// 排队等待主机取走的小包的个数上限。主机只发送而不取走时，队列不再增长。
+pub const MAX_QUEUED: usize = 256;
 /// 一个包开始到达之后经过该时长仍未到齐时，认定与主机失去同步。主机的一个包是一次传输，应当立即到齐。
 pub const STALLED_AFTER: Duration = Duration::from_secs(3);
 /// 设备一侧支持的最高版本为第 2 版。
@@ -151,6 +156,9 @@ impl Link {
             Ok(theirs) if theirs.major >= 1 => theirs.major.min(NEWEST),
             _ => return self.broke(upper),
         };
+        if self.control.len() >= MAX_QUEUED {
+            return self.broke(upper);
+        }
         let mut reply = BytesMut::new();
         VersionBody {
             major: agreed,
@@ -166,8 +174,11 @@ impl Link {
         }
     }
 
-    /// 把一个只有头部的 TCP 包加入队列。
+    /// 把一个只有头部的 TCP 包加入队列。队列已满时不加入。
     fn reply(&mut self, upper: &mut Upper, tcp: &Tcp) {
+        if self.control.len() >= MAX_QUEUED {
+            return;
+        }
         match self.framer.segment(tcp, 0) {
             Ok(packet) => self.control.push_back(packet),
             Err(_) => self.broke(upper),
@@ -247,7 +258,8 @@ impl Link {
         let expected = tcp.sequence.wrapping_add(1);
         let welcome = tcp.flags == SYN
             && upper.listeners.contains(&ports.device)
-            && self.conns.len() < MAX_CONNECTIONS;
+            && self.conns.len() < MAX_CONNECTIONS
+            && self.control.len() < MAX_QUEUED;
         if !welcome {
             return self.reset(upper, ports, 0, expected);
         }
@@ -407,11 +419,14 @@ impl Machine for Device {
         self.link.as_ref()?.due()
     }
 
-    /// 各条连接各占用一对端口；不再处理主机的数据之后不缓存它的字节。
+    /// 各条连接各占用一对端口；不再处理主机的数据之后不缓存它的字节；排队的小包不超过上限。
     fn check(&self) -> Result<(), String> {
         let Some(link) = &self.link else {
             return Ok(());
         };
+        if link.control.len() > MAX_QUEUED {
+            return Err(String::from("排队等待主机取走的小包超出上限"));
+        }
         if link.broken && link.framer.pending() > 0 {
             return Err(String::from("已不再处理主机的数据，却仍缓存有它发来的字节"));
         }
@@ -470,6 +485,20 @@ mod tests {
         link.conns.extend([conn(3, 1), conn(4, 2), conn(5, 1)]);
 
         assert_eq!(device.check(), Err(String::from("两条连接占用同一对端口")));
+    }
+
+    #[test]
+    fn more_queued_packets_than_the_limit_do_not_pass_the_check() {
+        let mut device = enabled();
+        let link = device.link.as_mut().expect("管道可用");
+        let packet = Bytes::from_static(b"packet");
+        link.control
+            .extend(core::iter::repeat_n(packet, MAX_QUEUED + 1));
+
+        assert_eq!(
+            device.check(),
+            Err(String::from("排队等待主机取走的小包超出上限"))
+        );
     }
 
     #[test]

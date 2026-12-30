@@ -10,7 +10,7 @@ use box_types::stream::{ConnId, ConnectRequest, Notice, Request};
 use box_types::usb::{self, ToHost};
 use box_types::{Input, InputOf, Instant, Machine, Output, OutputOf, Segments, Strict};
 use bytes::{Bytes, BytesMut};
-use link_usbmux::device::{Device, MAX_CONNECTIONS, RECEIVE_WINDOW, STALLED_AFTER};
+use link_usbmux::device::{Device, MAX_CONNECTIONS, MAX_QUEUED, RECEIVE_WINDOW, STALLED_AFTER};
 use link_usbmux::packet::{
     Header, Protocol, Sequence, Tcp, Version, VersionBody, ACK, RST, SYN, TCP_HEADER,
 };
@@ -593,6 +593,59 @@ fn connections_beyond_the_limit_are_reset() {
     driven.receive(&one_more);
 
     assert_eq!(sent_tcp(&driven.pull(4096)).1.flags, RST);
+}
+
+/// 主机发来远多于队列所能容纳的、不属于任何连接的包，其间不取走任何一个包。
+fn flooded() -> Driven {
+    let mut driven = Driven::ready();
+    for sequence in 0..4 * MAX_QUEUED as u32 {
+        let stray = driven.host_tcp(from_host(9, sequence, 1, ACK), b"?");
+        assert!(driven.receive(&stray).is_empty());
+    }
+    driven
+}
+
+#[test]
+fn a_host_that_sends_on_without_taking_anything_has_only_so_many_resets_queued() {
+    let mut driven = flooded();
+
+    let queued = std::iter::from_fn(|| Some(driven.pull(4096)).filter(|p| !p.is_empty()))
+        .inspect(|packet| assert_eq!(sent_tcp(packet).1.flags, RST))
+        .count();
+    assert_eq!(queued, MAX_QUEUED);
+
+    // 队列空出之后一切如常：连接被接受，不属于任何连接的包得到重置。
+    driven.connected(1);
+    let stray = driven.host_tcp(from_host(9, 0, 1, ACK), b"?");
+    driven.receive(&stray);
+    assert_eq!(sent_tcp(&driven.pull(4096)).1.flags, RST);
+}
+
+#[test]
+fn while_the_queue_is_full_a_connection_is_not_accepted() {
+    let mut driven = flooded();
+
+    let syn = driven.host_tcp(from_host(1, 0, 0, SYN), &[]);
+    assert!(driven.receive(&syn).is_empty());
+    while !driven.pull(4096).is_empty() {}
+
+    // 连接请求没有被接受：主机随后的确认被视为不属于任何连接的包。
+    let confirm = driven.host_tcp(from_host(1, 1, 1, ACK), &[]);
+    assert!(driven.receive(&confirm).is_empty());
+    assert_eq!(sent_tcp(&driven.pull(4096)).1.flags, RST);
+    assert_eq!(driven.pull(4096), []);
+}
+
+#[test]
+fn a_host_that_keeps_asking_for_the_version_without_taking_the_answers_is_asked_to_reconnect() {
+    let mut driven = Driven::new();
+    assert!(driven.feed(Input::Below(usb::Notice::Enabled)).is_empty());
+    for _ in 0..MAX_QUEUED {
+        assert!(driven.receive(&version_request(1)).is_empty());
+    }
+
+    assert_eq!(driven.receive(&version_request(1)), [reconnect()]);
+    assert_eq!(driven.pull(4096), []);
 }
 
 #[test]
