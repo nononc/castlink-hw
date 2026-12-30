@@ -3,11 +3,13 @@
 //! - [`Usher`]：把端点的去留转告给负责邀请对端的状态机。
 //! - [`Together`]：两个接收端同时接收投屏，其中一方决定计划，另一方观看同一路画面。
 //! - [`Supervisor`]：位于会话之上，自上电起决定何时投屏，并汇总转接盒此刻的状态。
+//! - [`Hush`]：位于监督器之上，按它上报的状态决定共用射频的其他无线电何时安静。
 
 #![no_std]
 
 extern crate alloc;
 
+pub mod hush;
 pub mod supervisor;
 pub mod together;
 pub mod usher;
@@ -16,6 +18,7 @@ use box_model::endpoint::{SinkEnd, SourceEnd};
 use box_session::Assembled;
 use box_types::{Machine, Stack};
 
+pub use hush::Hush;
 pub use supervisor::{Policy, Supervisor};
 pub use together::Together;
 pub use usher::{Endpoint, Usher};

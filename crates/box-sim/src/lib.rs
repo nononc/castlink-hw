@@ -2,6 +2,7 @@
 //!
 //! 仿真只依赖状态机的接口（`box_types::Machine`），被测的状态机与装到设备上的是同一份代码。
 
+mod air;
 mod bonding;
 mod cable;
 mod hotspots;
@@ -15,6 +16,7 @@ mod sim;
 mod sweep;
 mod trace;
 
+pub use air::Quietable;
 pub use bonding::{Outcome, Pairable, Proposal, Suitor};
 pub use cable::{Cable, TRANSFER};
 pub use hotspots::{Hotspot, Hotspots};

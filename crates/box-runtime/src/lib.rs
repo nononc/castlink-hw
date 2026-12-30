@@ -10,6 +10,7 @@
 //! - 发现（[`discovery`]）：在网络上公布服务的状态机与转接盒并排，手机据此找到转接盒。
 //! - 浏览器接收端（[`browser`]）：与朝车机的一侧并排，二者同时接收：投屏按车机的要求进行，浏览器观看同一路画面。
 //! - 配置页（[`console`]）：受监督的转接盒旁并排有配置页与提供配对的一层，使用者以浏览器查看状态、开启配对窗口。
+//! - 射频（[`radio`]）：受监督的转接盒旁并排有管理其他无线电的一层，画面在送达期间要求它安静。
 //! - 驱动（[`driver`]）：把一台状态机接到端口上运行。
 //! - 运行日志（[`journal`]）：运行一台受监督的转接盒，把它的状态、会话的事件与它对车机、对手机的了解
 //!   （[`facing`]）逐项交给调用方。
@@ -37,6 +38,7 @@ pub mod hotspot;
 pub mod invitee;
 pub mod journal;
 pub mod presenter;
+pub mod radio;
 pub mod replay;
 pub mod replay_easyconn;
 
@@ -45,6 +47,7 @@ pub use box_session as session;
 
 /// 监督器：叠在组装所得的转接盒之上，自上电起决定何时投屏。
 pub mod supervisor {
+    pub use box_supervisor::hush::{Hush, LINGER};
     pub use box_supervisor::supervisor::{Command, Event, Phase, Status};
     pub use box_supervisor::{supervise, Policy, Supervised};
 }

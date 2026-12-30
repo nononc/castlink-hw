@@ -17,10 +17,12 @@ use box_runtime::browser::{sharing, Settings, Shared, Sharing};
 use box_runtime::carplay::{direct, Direct};
 use box_runtime::easyconn::{invited, Invited};
 use box_runtime::presenter::Presenter;
+use box_runtime::radio::hushed;
 use box_runtime::replay::Clip;
 use box_runtime::session::{Command, Event, Origin, Side};
 use box_runtime::supervisor::{self, supervise, Phase, Policy, Supervised};
-use box_sim::{sweep, Full, Node, Shelf, Signer, Sim};
+use box_sim::{sweep, Full, Node, Quietable, Shelf, Signer, Sim};
+use box_types::radio::Request;
 use box_types::stream::Streams;
 use box_types::{Beside, Both, Passthrough, Stack};
 use browser_receiver::viewer::{self, Manner, Viewer};
@@ -791,6 +793,26 @@ fn a_projection_that_starts_over_is_again_decided_by_the_car_and_watched_by_the_
     assert!(pictures(&seen).len() >= 50);
 }
 
+/// 运行 `time`，给出其间 `to` 处的页面交给浏览器 `viewer` 的画面；页面在连接断开之后自行重新连接，
+/// 此处由用例代行。
+fn watching(
+    sim: &mut Sim,
+    viewer: Node<Viewer>,
+    to: SocketAddr,
+    time: Duration,
+) -> Vec<(bool, Vec<u8>)> {
+    let mut watched = Vec::new();
+    for _ in 0..time.as_millis() / 100 {
+        sim.run_for(Duration::from_millis(100));
+        let seen = sim.take_events(viewer);
+        if seen.contains(&viewer::Event::Gone) {
+            sim.command(viewer, viewer::Command::Open { to });
+        }
+        watched.extend(pictures(&seen));
+    }
+    watched
+}
+
 /// 同 [`Boxed`]，其上是监督器：何时投屏由它决定。
 type Supervising = Stack<Ports, Supervised<Direct, Shared<Invited>>>;
 
@@ -809,19 +831,7 @@ fn under_the_supervisor_a_car_taking_over_is_no_failure_and_the_projection_resum
     let viewer = sim.add_node("viewer", Viewer::new(manner));
     let to = SocketAddr::new(box_at, PAGE);
     sim.command(viewer, viewer::Command::Open { to });
-    // 运行一段时间，给出其间浏览器得到的画面；页面在连接断开之后自行重新连接，此处由用例代行。
-    let watch = |sim: &mut Sim, time: Duration| {
-        let mut watched = Vec::new();
-        for _ in 0..time.as_millis() / 100 {
-            sim.run_for(Duration::from_millis(100));
-            let seen = sim.take_events(viewer);
-            if seen.contains(&viewer::Event::Gone) {
-                sim.command(viewer, viewer::Command::Open { to });
-            }
-            watched.extend(pictures(&seen));
-        }
-        watched
-    };
+    let watch = |sim: &mut Sim, time: Duration| watching(sim, viewer, to, time);
     let statuses = |events: &[supervisor::Event]| {
         let status = |event: &supervisor::Event| match event {
             supervisor::Event::Status(status) => Some(*status),
@@ -861,6 +871,40 @@ fn under_the_supervisor_a_car_taking_over_is_no_failure_and_the_projection_resum
     let on_the_car = shown(&sim.take_events(car));
     assert!(on_the_car.len() >= 50, "只有 {} 帧", on_the_car.len());
     assert!(watched.len() >= 50, "只有 {} 帧", watched.len());
+}
+
+#[test]
+fn a_car_taking_over_leaves_the_other_radio_quiet_without_restoring_it_in_between() {
+    let mut sim = Sim::new(74);
+    let (box_at, car_at) = (Sim::nth_address(0), Sim::nth_address(1));
+    let supervised = supervise(converting(car_at), Policy::default());
+    let supervised: Supervising = Stack::new(ports(), supervised);
+    let boxed = sim.add_node("box", hushed(supervised, Quietable::new()));
+    let car = sim.add_node("car", driving(nowhere()));
+    sim.add_node("phone", showing(box_at, FOR_CAR));
+    let manner = Manner {
+        decoder: Decoder::Frames,
+        view: Some(FOR_CAR),
+    };
+    let viewer = sim.add_node("viewer", Viewer::new(manner));
+    let to = SocketAddr::new(box_at, PAGE);
+    sim.command(viewer, viewer::Command::Open { to });
+
+    // 车机尚未上电：浏览器独自接收，画面开始送达时要求安静。
+    watching(&mut sim, viewer, to, Duration::from_secs(5));
+    assert_eq!(sim.machine(boxed).lower().right().asked(), [Request::Quiet]);
+
+    // 车机上电并应邀接入，投屏以接收的一方更换而结束，随即重新开始：其间不要求恢复，也不再次要求安静。
+    sim.power_cycle(car, driving(box_at));
+    watching(&mut sim, viewer, to, Duration::from_secs(10));
+
+    let events = sim.take_events(boxed);
+    let superseded = supervisor::Event::Session(ended_by_the_sink(EndReason::Superseded));
+    assert!(events.contains(&superseded), "{events:?}");
+    let on_the_car = shown(&sim.take_events(car));
+    assert!(on_the_car.len() >= 50, "只有 {} 帧", on_the_car.len());
+    assert_eq!(sim.machine(boxed).lower().right().asked(), [Request::Quiet]);
+    assert!(sim.machine(boxed).upper().quiet());
 }
 
 #[test]
