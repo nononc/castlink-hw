@@ -15,14 +15,15 @@
 //! 没有边界。缺席的一层从不报告自身可用，页面因此显示无法配对：设备是否具备该硬件只在组装处给出一次，
 //! 配置页与其余各层均不另行得知。
 
-use box_console::page::Page;
+use box_console::page::{Glyph, Group, Page, Party, Summary, Tone};
 use box_console::steward::{Environment, Steward};
 use box_types::bonding::Bonding;
 use box_types::{Beside, Both, Control, Machine, Stack};
 use link_http::server::Server;
 
-use crate::journal::{ended, phase};
-use crate::supervisor::{Command, Event};
+use crate::journal::{facts, phase, why};
+use crate::session;
+use crate::supervisor::{Command, Event, Phase};
 
 /// 使用者在配置页上提出的一项更改。
 pub use box_console::page::Change;
@@ -47,16 +48,56 @@ pub struct Shown<'a> {
     pub pin: Option<&'a str>,
 }
 
-/// 监督器上报的事件中的状态，写成页面上的各行：所处的阶段；有过结束时，最近一次结束的原因。
-fn status(event: &Event) -> Option<Vec<String>> {
+/// 状态一栏中的一方。
+fn party(glyph: Glyph, label: &str, tone: Tone, text: &str) -> Party {
+    Party {
+        glyph,
+        label: label.to_string(),
+        tone,
+        text: text.to_string(),
+    }
+}
+
+/// 一侧的对端是否已经可以投屏，写成该方的指示。
+fn arrived(glyph: Glyph, label: &str, ready: bool) -> Party {
+    match ready {
+        true => party(glyph, label, Tone::Good, "已就绪"),
+        false => party(glyph, label, Tone::Idle, "未接入"),
+    }
+}
+
+/// 按监督器上报的一项事件修改页面上状态一栏显示的内容。
+///
+/// 状态有变化时：以一句话说明的状态与写到运行日志的相同（`journal::phase`）；手机、车机与投屏三方各有一个指示；
+/// 有过结束时，另有最近一次结束的原因。计划确定或改变时，成组列出它的各项（`journal::facts`）；
+/// 投屏结束时不再列出。
+fn depict(event: &Event, shown: &mut Summary) {
     match event {
         Event::Status(status) => {
-            let ended = status.ended.map(|(reason, origin)| ended(reason, origin));
-            Some(Vec::from_iter(
-                [Some(phase(status)), ended].into_iter().flatten(),
-            ))
+            let (tone, casting) = match status.phase {
+                Phase::Projecting if status.flowing => (Tone::Good, "画面在送达"),
+                Phase::Projecting => (Tone::Busy, "等待画面"),
+                Phase::Waiting => (Tone::Idle, "未开始"),
+                Phase::Resting(_) => (Tone::Warn, "暂缓重试"),
+                Phase::Held => (Tone::Idle, "已停止"),
+            };
+            shown.headline = phase(status);
+            shown.tone = tone;
+            shown.parties = Vec::from([
+                arrived(Glyph::Phone, "手机", status.source),
+                arrived(Glyph::Car, "车机", status.sink),
+                party(Glyph::Picture, "投屏", tone, casting),
+            ]);
+            shown.ended = status.ended.map(|(reason, origin)| why(reason, origin));
         }
-        Event::Session(_) => None,
+        Event::Session(session::Event::Started(plan) | session::Event::Replanned(plan)) => {
+            shown.groups = Vec::from([Group {
+                title: "本次投屏".to_string(),
+                facts: facts(plan),
+            }]);
+        }
+        Event::Session(session::Event::Ended { .. }) => shown.groups.clear(),
+        Event::Session(_) => {}
     }
 }
 
@@ -67,7 +108,7 @@ where
     M: Machine<Up = Control<Command, Event>>,
     B: Machine<Up = Bonding>,
 {
-    let steward = Steward::new(shown.name, shown.pin, status);
+    let steward = Steward::new(shown.name, shown.pin, depict);
     let paged = Stack::new(Server::new(port), Page::new(steward.view().clone()));
     Stack::new(Beside::new(machine, Beside::new(paged, bonding)), steward)
 }

@@ -8,7 +8,7 @@ use box_model::capability::{Plan, VideoPlan};
 use box_model::input::InputKinds;
 use box_model::status::{EndReason, Liveness, Progress};
 use box_model::video::{Codec, Size};
-use box_runtime::journal::{ended, event, lines, plan, state, Seen};
+use box_runtime::journal::{event, facts, lines, plan, state, why, Seen};
 use box_runtime::session::{Event, Origin, Side};
 use box_runtime::supervisor::{Phase, Status};
 use box_types::Instant;
@@ -98,42 +98,30 @@ fn what_the_box_learns_is_written_as_lines_and_readiness_is_left_to_the_status()
 fn why_the_last_projection_ended_is_told_in_words() {
     let (phone, car) = (Origin::Side(Side::Source), Origin::Side(Side::Sink));
     let told = [
-        (EndReason::PeerClosed, car, "最近一次结束：车机断开了连接"),
-        (EndReason::PeerClosed, phone, "最近一次结束：手机断开了连接"),
-        (EndReason::Timeout, car, "最近一次结束：车机不再应答"),
-        (EndReason::Timeout, phone, "最近一次结束：手机不再应答"),
-        (
-            EndReason::AuthenticationFailed,
-            phone,
-            "最近一次结束：手机未通过认证",
-        ),
-        (EndReason::Requested, phone, "最近一次结束：手机要求停止"),
-        (EndReason::Requested, car, "最近一次结束：车机要求停止"),
+        (EndReason::PeerClosed, car, "车机断开了连接"),
+        (EndReason::PeerClosed, phone, "手机断开了连接"),
+        (EndReason::Timeout, car, "车机不再应答"),
+        (EndReason::Timeout, phone, "手机不再应答"),
+        (EndReason::AuthenticationFailed, phone, "手机未通过认证"),
+        (EndReason::Requested, phone, "手机要求停止"),
+        (EndReason::Requested, car, "车机要求停止"),
         (
             EndReason::Superseded,
             car,
-            "最近一次结束：车机接入，改按车机的要求重新开始",
+            "车机接入，改按车机的要求重新开始",
         ),
-        (
-            EndReason::Requested,
-            Origin::Session,
-            "最近一次结束：按要求停止",
-        ),
-        (EndReason::Internal, car, "最近一次结束：车机一侧出错"),
-        (
-            EndReason::Internal,
-            Origin::Session,
-            "最近一次结束：转接盒一侧出错",
-        ),
+        (EndReason::Requested, Origin::Session, "按要求停止"),
+        (EndReason::Internal, car, "车机一侧出错"),
+        (EndReason::Internal, Origin::Session, "转接盒一侧出错"),
         (
             EndReason::NegotiationFailed,
             Origin::Session,
-            "最近一次结束：手机与车机可用的内容没有交集",
+            "手机与车机可用的内容没有交集",
         ),
     ];
 
     for (reason, origin, line) in told {
-        assert_eq!(ended(reason, origin), line);
+        assert_eq!(why(reason, origin), line);
     }
 }
 
@@ -223,6 +211,30 @@ fn a_plan_is_told_as_its_picture_its_sound_its_microphone_and_its_inputs() {
         plan(&turning),
         "没有画面；声音：媒体 44100 Hz 双声道、语音助手 16000 Hz 单声道；不使用麦克风；输入：触控、旋钮"
     );
+}
+
+#[test]
+fn a_plan_is_listed_as_the_name_and_the_value_of_each_item_it_has() {
+    let listed = |plan: &Plan| -> Vec<String> {
+        let facts = facts(plan).into_iter();
+        facts
+            .map(|(term, value)| format!("{term}={value}"))
+            .collect()
+    };
+
+    assert_eq!(
+        listed(&full()),
+        [
+            "画面=1904 × 672",
+            "帧率=每秒 30 帧",
+            "编码=H.264",
+            "声音=媒体、播报、语音助手、通话",
+            "麦克风=16000 Hz 单声道、8000 Hz 单声道",
+            "输入=触控、按键、旋钮",
+        ]
+    );
+    // 计划中没有的一项不列出。
+    assert_eq!(listed(&bare()), Vec::<String>::new());
 }
 
 #[test]

@@ -162,10 +162,20 @@ fn the_page_shows_the_state_of_the_box_as_it_changes() {
     scene.sim.run_for(Duration::from_secs(3));
     let html = scene.home();
     assert!(html.contains("<h1>样机</h1>"));
-    assert!(
-        html.contains("<h2>状态</h2><p>正在投屏</p></section>"),
-        "{html}"
-    );
+    assert!(html.contains("<h2>正在投屏</h2>"), "{html}");
+    // 手机、车机与投屏三方各有一个指示；本次投屏的各项成组列出。
+    for party in [
+        "<span class=\"who\">手机</span><span class=\"pill\">已就绪</span>",
+        "<span class=\"who\">车机</span><span class=\"pill\">已就绪</span>",
+        "<span class=\"who\">投屏</span><span class=\"pill\">画面在送达</span>",
+    ] {
+        assert!(html.contains(party), "{html}");
+    }
+    assert_eq!(html.matches("<li class=\"party t-good\">").count(), 3);
+    assert!(html.contains("<h2>本次投屏</h2>"), "{html}");
+    assert!(html.contains("<dt>画面</dt><dd>1904 × 672</dd>"), "{html}");
+    assert!(html.contains("<dt>帧率</dt><dd>每秒 25 帧</dd>"), "{html}");
+    assert!(html.contains("<dt>编码</dt><dd>H.264</dd>"), "{html}");
 
     // 监督器的命令原样通过；状态的变化既上报，也显示在页面上。
     scene.sim.take_events(scene.boxed);
@@ -184,19 +194,23 @@ fn the_page_shows_the_state_of_the_box_as_it_changes() {
     assert!(held
         .iter()
         .any(|event| matches!(event, Either::Left(supervisor::Event::Session(_)))));
-    // 结束过之后，状态一栏另有一行说明最近一次结束的原因。
+    // 结束过之后，状态一栏另说明最近一次结束的原因；本次投屏的各项不再列出。
     let html = scene.home();
     assert!(
-        html.contains(
-            "<p>已按要求停止；车机与手机均已到齐</p><p>最近一次结束：按要求停止</p></section>"
-        ),
+        html.contains("<h2>已按要求停止；车机与手机均已到齐</h2>"),
         "{html}"
     );
+    assert!(
+        html.contains("<span>最近一次结束：按要求停止</span>"),
+        "{html}"
+    );
+    assert!(html.contains("<span class=\"who\">投屏</span><span class=\"pill\">已停止</span>"));
+    assert!(!html.contains("本次投屏"), "{html}");
 
     let release = Either::Left(supervisor::Command::Release);
     scene.sim.command(scene.boxed, release);
     scene.sim.run_for(Duration::from_secs(3));
-    assert!(scene.home().contains("<p>正在投屏</p>"));
+    assert!(scene.home().contains("<h2>正在投屏</h2>"));
 }
 
 #[test]
@@ -222,7 +236,11 @@ fn before_the_car_comes_the_page_says_the_box_is_waiting_for_it() {
     let [visitor::Event::Answered { reply, .. }] = events.as_slice() else {
         panic!("访问应当得到应答：{events:?}");
     };
-    assert!(reply.text().contains("<p>等待车机</p>"), "{}", reply.text());
+    assert!(
+        reply.text().contains("<h2>等待车机</h2>"),
+        "{}",
+        reply.text()
+    );
 }
 
 #[test]
@@ -242,7 +260,7 @@ fn a_box_without_the_hardware_for_pairing_says_so_and_ignores_the_request() {
 fn the_window_opened_from_the_page_lets_one_device_bond_and_then_closes() {
     let mut scene = Scene::new(Sim::new(11), Pairable::new(RADIO));
     let html = scene.home();
-    assert!(html.contains("<button>开始配对</button>"));
+    assert!(html.contains(">开始配对</button>"));
 
     // 窗口尚未开启：无法配对。
     assert_eq!(scene.propose("过早的手机"), Outcome::Refused);
@@ -250,20 +268,23 @@ fn the_window_opened_from_the_page_lets_one_device_bond_and_then_closes() {
     scene.submit("/pair");
     let html = scene.home();
     assert!(html.contains("配对窗口已开启"), "{html}");
-    assert!(html.contains("<button>结束配对</button>"));
+    assert!(html.contains(">结束配对</button>"));
 
     assert_eq!(scene.propose("某人的手机"), Outcome::Paired);
     let html = scene.home();
-    assert!(html.contains("<p>最近一次配对：某人的手机</p>"), "{html}");
     assert!(
-        html.contains("<button>开始配对</button>"),
+        html.contains("<span>最近一次配对</span><b>某人的手机</b>"),
+        "{html}"
+    );
+    assert!(
+        html.contains(">开始配对</button>"),
         "完成一次配对之后窗口关闭"
     );
 
     // 窗口已关闭：其后的设备无法配对。
     assert_eq!(scene.propose("随后的手机"), Outcome::Refused);
     // 其间投屏不受影响。
-    assert!(scene.home().contains("<p>正在投屏</p>"));
+    assert!(scene.home().contains("<h2>正在投屏</h2>"));
 }
 
 #[test]
@@ -272,13 +293,13 @@ fn the_window_closes_by_itself_after_its_time_or_when_the_user_ends_it() {
 
     scene.submit("/pair");
     scene.sim.run_for(WINDOW);
-    assert!(scene.home().contains("<button>开始配对</button>"));
+    assert!(scene.home().contains(">开始配对</button>"));
     assert_eq!(scene.propose("迟到的手机"), Outcome::Refused);
 
     scene.submit("/pair");
-    assert!(scene.home().contains("<button>结束配对</button>"));
+    assert!(scene.home().contains(">结束配对</button>"));
     scene.submit("/unpair");
-    assert!(scene.home().contains("<button>开始配对</button>"));
+    assert!(scene.home().contains(">开始配对</button>"));
     assert_eq!(scene.propose("又一部手机"), Outcome::Refused);
 
     // 再次开启之后可以配对。
@@ -295,8 +316,11 @@ fn on_a_harsh_network_pairing_from_the_page_still_works() {
         assert_eq!(scene.propose("某人的手机"), Outcome::Paired);
 
         let html = scene.home();
-        assert!(html.contains("<p>最近一次配对：某人的手机</p>"), "{html}");
-        assert!(html.contains("<button>开始配对</button>"));
+        assert!(
+            html.contains("<span>最近一次配对</span><b>某人的手机</b>"),
+            "{html}"
+        );
+        assert!(html.contains(">开始配对</button>"));
         assert_eq!(scene.propose("随后的手机"), Outcome::Refused);
     });
 }
@@ -305,12 +329,15 @@ fn on_a_harsh_network_pairing_from_the_page_still_works() {
 fn a_change_made_on_the_page_is_reported_and_the_reassembled_box_shows_it() {
     let mut scene = Scene::new(Sim::new(13), Pairable::new(RADIO));
     scene.sim.run_for(Duration::from_secs(3));
-    assert!(scene.home().contains("<p>正在投屏</p>"));
+    assert!(scene.home().contains("<h2>正在投屏</h2>"));
     let host = scene.page.ip().to_string();
     let (status, html) = scene.visit(get(&host, "/settings"));
     assert_eq!(status, 200);
     assert!(html.contains("value=\"样机\""), "{html}");
-    assert!(html.contains("当前的口令：<strong>3939</strong>"), "{html}");
+    assert!(
+        html.contains("<strong class=\"pin\">3939</strong>"),
+        "{html}"
+    );
     // 配对窗口开启期间提出更改：窗口随之关闭。
     scene.submit("/pair");
     scene.changes();
@@ -341,8 +368,8 @@ fn a_change_made_on_the_page_is_reported_and_the_reassembled_box_shows_it() {
     scene.sim.run_for(Duration::from_secs(10));
     let html = scene.home();
     assert!(html.contains("<h1>后排的屏</h1>"), "{html}");
-    assert!(html.contains("<p>正在投屏</p>"), "{html}");
-    assert!(html.contains("<button>开始配对</button>"), "{html}");
+    assert!(html.contains("<h2>正在投屏</h2>"), "{html}");
+    assert!(html.contains(">开始配对</button>"), "{html}");
     assert_eq!(scene.changes(), []);
 }
 
@@ -401,19 +428,21 @@ fn what_the_environment_notes_can_be_read_on_the_journal_page() {
 
     let (status, html) = scene.visit(get(&host, "/journal"));
     assert_eq!(status, 200);
-    let (_, rest) = html.split_once("<pre>").expect("应当有列出各行的一段");
-    let (listed, _) = rest.split_once("</pre>").expect("该段应当结束");
-    let lines: Vec<&str> = listed.lines().collect();
+    let (_, rest) = html
+        .split_once("<ol id=\"lines\"")
+        .expect("应当有列出各行的一段");
+    let (listed, _) = rest.split_once("</ol>").expect("该段应当结束");
+    let lines: Vec<&str> = listed.lines().skip(1).collect();
     // 最新的在前；每行之前是记入它的时刻。
     assert_eq!(
         lines,
         [
-            "[     7.0 秒] 状态：正在投屏",
-            "[     3.0 秒] 车机尚未给出视频配置",
-            "[     3.0 秒] 配件的身份：沿用已保存的一份",
+            "<li><b>7.0</b><span>状态：正在投屏</span></li>",
+            "<li><b>3.0</b><span>车机尚未给出视频配置</span></li>",
+            "<li><b>3.0</b><span>配件的身份：沿用已保存的一份</span></li>",
         ]
     );
     // 记入运行日志不上报任何事，也不影响投屏。
     assert_eq!(scene.changes(), []);
-    assert!(scene.home().contains("<p>正在投屏</p>"));
+    assert!(scene.home().contains("<h2>正在投屏</h2>"));
 }

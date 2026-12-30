@@ -36,7 +36,7 @@ use link_http::request::{Method, Request};
 use link_http::response::{Response, Status};
 use link_http::server::{Answer, Asked, Serving};
 
-use crate::html::{journal, render, settings, STYLE};
+use crate::html::{home, journal, settings, STYLE};
 
 /// 首页的路径。
 pub const HOME: &str = "/";
@@ -93,13 +93,67 @@ pub enum Pairing {
     Open { until: Instant },
 }
 
+/// 状态的语义，页面以颜色区分。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Tone {
+    /// 没有在进行的事，也没有须留意的事。
+    #[default]
+    Idle,
+    /// 正在进行，尚未完成。
+    Busy,
+    /// 正常。
+    Good,
+    /// 须留意。
+    Warn,
+    /// 出错。
+    Bad,
+}
+
+/// 状态一栏中一方的图形。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Glyph {
+    Phone,
+    Car,
+    Picture,
+}
+
+/// 状态一栏中的一方：页面上是一个带状态色的指示。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Party {
+    pub glyph: Glyph,
+    /// 该方的名称。
+    pub label: String,
+    pub tone: Tone,
+    /// 该方此刻的状态，写成几个字。
+    pub text: String,
+}
+
+/// 状态一栏中成组展示的若干项。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Group {
+    pub title: String,
+    /// 各项的名称与取值。
+    pub facts: Vec<(String, String)>,
+}
+
+/// 状态一栏显示的内容。各项的文字、次序与颜色均由上层给出。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Summary {
+    /// 以一句话说明的状态。
+    pub headline: String,
+    pub tone: Tone,
+    pub parties: Vec<Party>,
+    pub groups: Vec<Group>,
+    /// 最近一次结束的原因；尚未结束过时没有。
+    pub ended: Option<String>,
+}
+
 /// 页面显示的内容。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct View {
     /// 转接盒的名称：页面的标题，也是手机在蓝牙设置中看到的名称。
     pub name: String,
-    /// 状态，逐行显示。
-    pub status: Vec<String>,
+    pub status: Summary,
     pub pairing: Pairing,
     /// 最近一次完成配对的对端的名称。
     pub bonded: Option<String>,
@@ -155,6 +209,8 @@ pub struct Page {
     view: View,
     /// 运行日志中最近的各行与各自给出的时刻，最早的在前。
     journal: VecDeque<(Instant, String)>,
+    /// 至此记入运行日志的行数：此后新增的第一行的序号。
+    noted: u64,
     outputs: VecDeque<OutputOf<Page>>,
 }
 
@@ -187,6 +243,7 @@ impl Page {
         Page {
             view,
             journal: VecDeque::new(),
+            noted: 0,
             outputs: VecDeque::new(),
         }
     }
@@ -200,6 +257,7 @@ impl Page {
             self.journal.pop_front();
         }
         self.journal.push_back((now, line));
+        self.noted += 1;
     }
 
     /// 页面此刻显示的内容。
@@ -253,7 +311,7 @@ impl Page {
         }
         let path = request.target.split('?').next().unwrap_or_default();
         match (request.method, path) {
-            (Method::Get, HOME) => Response::page(render(&self.view, now)),
+            (Method::Get, HOME) => Response::page(home(&self.view, now)),
             (Method::Get, SHEET) => Response::sheet(STYLE),
             (Method::Post, PAIR) => {
                 let available = self.view.pairing == Pairing::Closed;
@@ -266,7 +324,9 @@ impl Page {
             // 上层正在办理一项更改期间没有设定可改：回到首页。
             (Method::Get, SETTINGS) if self.view.applying => Response::see(HOME),
             (Method::Get, SETTINGS) => Response::page(settings(&self.view, None)),
-            (Method::Get, JOURNAL) => Response::page(journal(&self.view.name, &self.journal)),
+            (Method::Get, JOURNAL) => {
+                Response::page(journal(&self.view.name, &self.journal, self.noted))
+            }
             (Method::Post, NAME) => {
                 let read = |given: &str| name(given).map(Change::Name);
                 self.fill(request, "name", read, Flaw::Name)

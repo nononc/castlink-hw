@@ -75,7 +75,7 @@ fn peer(side: Side) -> &'static str {
 }
 
 /// 一次投屏结束的原因，写成文字。`origin` 是结束的来源。
-fn why(reason: EndReason, origin: Origin) -> String {
+pub fn why(reason: EndReason, origin: Origin) -> String {
     let who = match origin {
         Origin::Side(side) => peer(side),
         Origin::Session => "转接盒",
@@ -90,11 +90,6 @@ fn why(reason: EndReason, origin: Origin) -> String {
         (EndReason::AuthenticationFailed, _) => format!("{who}未通过认证"),
         (EndReason::Internal, _) => format!("{who}一侧出错"),
     }
-}
-
-/// 最近一次投屏结束的原因与来源，写成一行文字。
-pub fn ended(reason: EndReason, origin: Origin) -> String {
-    format!("最近一次结束：{}", why(reason, origin))
 }
 
 /// 一路声音或麦克风的格式，写成文字。
@@ -189,47 +184,88 @@ fn unsaid(mut news: Vec<String>, told: &mut Vec<String>) -> Vec<String> {
     news
 }
 
-/// 一次投屏的计划，写成文字：画面、各路声音、麦克风与输入。
-pub fn plan(plan: &Plan) -> String {
-    let picture = plan.video.map_or("没有画面".to_string(), |video| {
-        let codec = match video.codec {
-            Codec::H264 => "H.264",
-            Codec::H265 => "H.265",
-        };
-        let (width, height) = (video.size.width, video.size.height);
-        format!(
-            "画面 {width}×{height}，每秒 {} 帧，{codec}",
-            video.frame_rate
-        )
-    });
-    let planned = LANES.iter().filter_map(|(lane, name)| {
-        let format = (*plan.audio.get(*lane))?;
-        Some(format!("{name} {}", sound(format)))
-    });
-    let sounds = match planned.collect::<Vec<_>>() {
-        none if none.is_empty() => "没有声音".to_string(),
-        sounds => format!("声音：{}", sounds.join("、")),
-    };
-    let microphone = match plan.microphone.as_slice() {
-        [] => "不使用麦克风".to_string(),
-        formats => {
-            let formats: Vec<String> = formats.iter().copied().map(sound).collect();
-            format!("麦克风：{}", formats.join("、"))
-        }
-    };
+/// 画面的编码方式的名称。
+fn codec(codec: Codec) -> &'static str {
+    match codec {
+        Codec::H264 => "H.264",
+        Codec::H265 => "H.265",
+    }
+}
+
+/// 计划中的各路声音：各自的名称与格式。
+fn lanes(plan: &Plan) -> impl Iterator<Item = (&'static str, Format)> + '_ {
+    let planned = |(lane, name): &(Lane, &'static str)| Some((*name, (*plan.audio.get(*lane))?));
+    LANES.iter().filter_map(planned)
+}
+
+/// 计划中的麦克风可用的各种格式，写成文字。
+fn microphones(plan: &Plan) -> Vec<String> {
+    plan.microphone.iter().copied().map(sound).collect()
+}
+
+/// 计划中的各种输入的名称。
+fn inputs(plan: &Plan) -> Vec<&'static str> {
     let kinds = [
         (plan.inputs.touch, "触控"),
         (plan.inputs.keys, "按键"),
         (plan.inputs.rotary, "旋钮"),
     ];
-    let kinds = kinds
+    let planned = kinds
         .iter()
         .filter_map(|(planned, name)| planned.then_some(*name));
-    let inputs = match kinds.collect::<Vec<_>>() {
+    planned.collect()
+}
+
+/// 一次投屏的计划，写成文字：画面、各路声音、麦克风与输入。
+pub fn plan(plan: &Plan) -> String {
+    let picture = plan.video.map_or("没有画面".to_string(), |video| {
+        let (width, height) = (video.size.width, video.size.height);
+        format!(
+            "画面 {width}×{height}，每秒 {} 帧，{}",
+            video.frame_rate,
+            codec(video.codec)
+        )
+    });
+    let planned = lanes(plan).map(|(name, format)| format!("{name} {}", sound(format)));
+    let sounds = match planned.collect::<Vec<_>>() {
+        none if none.is_empty() => "没有声音".to_string(),
+        sounds => format!("声音：{}", sounds.join("、")),
+    };
+    let microphone = match microphones(plan) {
+        none if none.is_empty() => "不使用麦克风".to_string(),
+        formats => format!("麦克风：{}", formats.join("、")),
+    };
+    let inputs = match inputs(plan) {
         none if none.is_empty() => "没有输入".to_string(),
         kinds => format!("输入：{}", kinds.join("、")),
     };
     format!("{picture}；{sounds}；{microphone}；{inputs}")
+}
+
+/// 一次投屏的计划，写成各项的名称与取值：画面的大小、帧率与编码方式，各路声音，麦克风，输入。
+/// 计划中没有的一项不列出。
+pub fn facts(plan: &Plan) -> Vec<(String, String)> {
+    let mut facts = Vec::new();
+    let mut fact = |term: &str, value: String| facts.push((term.to_string(), value));
+    if let Some(video) = plan.video {
+        let (width, height) = (video.size.width, video.size.height);
+        fact("画面", format!("{width} × {height}"));
+        fact("帧率", format!("每秒 {} 帧", video.frame_rate));
+        fact("编码", codec(video.codec).to_string());
+    }
+    let heard: Vec<&str> = lanes(plan).map(|(name, _)| name).collect();
+    if !heard.is_empty() {
+        fact("声音", heard.join("、"));
+    }
+    let microphones = microphones(plan);
+    if !microphones.is_empty() {
+        fact("麦克风", microphones.join("、"));
+    }
+    let inputs = inputs(plan);
+    if !inputs.is_empty() {
+        fact("输入", inputs.join("、"));
+    }
+    facts
 }
 
 /// 会话上报的一项事件，写成一行文字。两侧可否投屏的变化已体现在状态中，没有相应的一行。

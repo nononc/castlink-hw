@@ -1,8 +1,8 @@
 //! 配置页与转接盒其余部分之间的一层：把转接盒的状态交给配置页显示，把使用者在页面上提出的操作交给办理它的一层。
 //!
 //! 下方并排有三道边界：转接盒的命令与事件、配置页的命令与事件、配对的边界（`box_types::bonding`）。
-//! 上方并排有两道边界：转接盒的命令与事件，原样通过，[`Steward`] 只留意其中可以写成状态的事件
-//! （由构造时给出的函数判断）；朝运行环境的边界（[`Environment`]），运行环境经它给出运行日志新增的各行，
+//! 上方并排有两道边界：转接盒的命令与事件，原样通过，[`Steward`] 按其中的事件修改状态一栏
+//! 显示的内容（由构造时给出的函数办理）；朝运行环境的边界（[`Environment`]），运行环境经它给出运行日志新增的各行，
 //! 本层经它报告使用者提出的更改。
 //!
 //! 配对窗口：使用者在页面上要求开始配对时开启，在下列情形之一关闭——经过 [`WINDOW`]；完成了一次配对；
@@ -24,7 +24,7 @@ use core::time::Duration;
 use box_types::bonding::{self, Bonding};
 use box_types::{Both, Control, Either, Input, InputOf, Instant, Machine, Output, OutputOf};
 
-use crate::page::{self, Change, Pairing, View};
+use crate::page::{self, Change, Pairing, Summary, View};
 
 /// 配对窗口开启的时长。
 pub const WINDOW: Duration = Duration::from_secs(180);
@@ -48,8 +48,8 @@ type Act<C, E> = Output<Below<C, E>, Above<C, E>, Infallible>;
 /// 配置页与转接盒其余部分之间的一层。`C` 是转接盒的命令，`E` 是它的事件。
 pub struct Steward<C, E> {
     outputs: VecDeque<Act<C, E>>,
-    /// 把转接盒的一项事件写成状态的各行；该事件与状态无关时没有。
-    describe: fn(&E) -> Option<Vec<String>>,
+    /// 按转接盒的一项事件修改状态一栏显示的内容。
+    depict: fn(&E, &mut Summary),
     /// 页面此刻应当显示的内容。
     view: View,
     /// 提供配对的一层是否可用。
@@ -65,12 +65,12 @@ pub struct Steward<C, E> {
 }
 
 impl<C, E> Steward<C, E> {
-    /// `name` 是转接盒的名称，`pin` 是配对口令，手机不经口令配对时没有；`describe` 把转接盒的一项事件
-    /// 写成状态的各行，该事件与状态无关时给出 `None`。
-    pub fn new(name: &str, pin: Option<&str>, describe: fn(&E) -> Option<Vec<String>>) -> Self {
+    /// `name` 是转接盒的名称，`pin` 是配对口令，手机不经口令配对时没有；`depict` 按转接盒的一项事件
+    /// 修改状态一栏显示的内容，该事件与状态无关时不作修改。
+    pub fn new(name: &str, pin: Option<&str>, depict: fn(&E, &mut Summary)) -> Self {
         let view = View {
             name: String::from(name),
-            status: Vec::new(),
+            status: Summary::default(),
             pairing: Pairing::Unavailable,
             bonded: None,
             pin: pin.map(String::from),
@@ -78,7 +78,7 @@ impl<C, E> Steward<C, E> {
         };
         Steward {
             outputs: VecDeque::new(),
-            describe,
+            depict,
             shown: view.clone(),
             view,
             usable: false,
@@ -184,9 +184,7 @@ impl<C, E> Machine for Steward<C, E> {
     fn handle(&mut self, now: Instant, input: InputOf<Self>) {
         match input {
             Input::Below(Either::Left(event)) => {
-                if let Some(status) = (self.describe)(&event) {
-                    self.view.status = status;
-                }
+                (self.depict)(&event, &mut self.view.status);
                 self.outputs.push_back(Output::Above(Either::Left(event)));
             }
             Input::Below(Either::Right(Either::Left(event))) => self.asked(now, event),

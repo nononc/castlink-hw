@@ -177,10 +177,16 @@ fn submitting(path: &str, form: &str) -> String {
 
 /// 运行日志页上列出的各行，自上而下（最新的在前），不含各行之前的时刻。
 fn journal(html: &str) -> Vec<String> {
-    let (_, rest) = html.split_once("<pre>").expect("应当有列出各行的一段");
-    let (listed, _) = rest.split_once("</pre>").expect("该段应当结束");
-    let line = |line: &str| line.split_once("] ").expect("每行之前是时刻").1.to_string();
-    listed.lines().map(line).collect()
+    let (_, rest) = html
+        .split_once("<ol id=\"lines\"")
+        .expect("应当有列出各行的一段");
+    let (listed, _) = rest.split_once("</ol>").expect("该段应当结束");
+    let line = |line: &str| {
+        let (_, text) = line.split_once("</b><span>").expect("每行之前是时刻");
+        let text = text.strip_suffix("</span></li>").expect("每行以文字结束");
+        text.to_string()
+    };
+    listed.lines().skip(1).map(line).collect()
 }
 
 /// 在另一个线程上充当使用者：在配置页上先后提出四项更改，每一项均等到转接盒重新组装之后再提出下一项。
@@ -205,7 +211,7 @@ fn change_settings(blocker: PathBuf) -> thread::JoinHandle<[String; 5]> {
         });
         until(&submitting("/pin", "pin=2468"), sent);
         let repinned = until(&opening("/settings"), |html| {
-            html.contains("<strong>2468</strong>")
+            html.contains("<strong class=\"pin\">2468</strong>")
         });
         until(&submitting("/forget", ""), sent);
         until(&opening("/"), settled);
@@ -351,7 +357,7 @@ fn with_nobody_there_the_box_restores_what_it_keeps_and_waits_for_both_sides() {
     let home = joined(home).expect("可以打开配置页");
     assert!(home.starts_with("HTTP/1.1 200 OK\r\n"), "{home}");
     assert!(home.contains("<h1>前排的屏</h1>"), "{home}");
-    assert!(home.contains("<p>等待车机与手机</p>"), "{home}");
+    assert!(home.contains("<h2>等待车机与手机</h2>"), "{home}");
     assert!(home.contains("无法以蓝牙配对"), "{home}");
     let sheet = joined(sheet).expect("可以取得样式");
     assert!(
@@ -542,7 +548,7 @@ fn with_nobody_there_the_box_restores_what_it_keeps_and_waits_for_both_sides() {
     // 提出之后页面说明即将重新启动；未能保存时按原有的内容重新组装。
     assert!(told.contains("<h1>前排的屏</h1>"), "{told}");
     assert!(unchanged.contains("<h1>前排的屏</h1>"), "{unchanged}");
-    assert!(renamed.contains("<p>等待车机与手机</p>"), "{renamed}");
+    assert!(renamed.contains("<h2>等待车机与手机</h2>"), "{renamed}");
     // 名称与口令各自更改之后，另一项保留。
     assert!(repinned.contains("value=\"后排的屏\""), "{repinned}");
 

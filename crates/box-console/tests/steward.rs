@@ -3,7 +3,7 @@
 
 use std::time::Duration;
 
-use box_console::page::{self, Change, Pairing, View};
+use box_console::page::{self, Change, Pairing, Summary, View};
 use box_console::steward::{Steward, MOST_NAME, SETTLE, WINDOW};
 use box_types::bonding;
 use box_types::{Either, Input, InputOf, Instant, Machine, Output, Strict};
@@ -24,10 +24,10 @@ enum Report {
 
 type Watching = Strict<Steward<Order, Report>>;
 
-fn describe(report: &Report) -> Option<Vec<String>> {
+fn depict(report: &Report, shown: &mut Summary) {
     match report {
-        Report::State(number) => Some(vec![format!("状态 {number}")]),
-        Report::Other => None,
+        Report::State(number) => shown.headline = format!("状态 {number}"),
+        Report::Other => {}
     }
 }
 
@@ -78,7 +78,7 @@ fn feed(steward: &mut Watching, now: Instant, input: InputOf<Watching>) -> Acted
 }
 
 fn steward() -> Watching {
-    let mut steward = Strict::new(Steward::new("样机", Some("3939"), describe));
+    let mut steward = Strict::new(Steward::new("样机", Some("3939"), depict));
     assert_eq!(drain(&mut steward, at(0)), Acted::default());
     steward
 }
@@ -129,7 +129,7 @@ fn at_the_start_the_page_shows_the_name_and_the_pin_no_status_and_no_way_to_pair
 
     let expected = View {
         name: "样机".to_string(),
-        status: Vec::new(),
+        status: Summary::default(),
         pairing: Pairing::Unavailable,
         bonded: None,
         pin: Some("3939".to_string()),
@@ -139,7 +139,7 @@ fn at_the_start_the_page_shows_the_name_and_the_pin_no_status_and_no_way_to_pair
     assert_eq!(steward.next_wake(), None);
 
     // 手机不经口令配对时，页面上没有口令。
-    let unpaired: Watching = Strict::new(Steward::new("样机", None, describe));
+    let unpaired: Watching = Strict::new(Steward::new("样机", None, depict));
     assert_eq!(unpaired.inner().view().pin, None);
 }
 
@@ -150,7 +150,7 @@ fn an_event_that_tells_the_status_is_shown_and_every_event_is_passed_up() {
     let acted = feed(&mut steward, at(1), from_box(Report::State(4)));
     assert_eq!(acted.reported, [Report::State(4)]);
     assert_eq!(acted.shown.len(), 1);
-    assert_eq!(acted.shown[0].status, ["状态 4"]);
+    assert_eq!(acted.shown[0].status.headline, "状态 4");
 
     // 与状态无关的事件只向上转报；状态没有变化时不重复交给配置页。
     let acted = feed(&mut steward, at(2), from_box(Report::Other));
@@ -164,7 +164,7 @@ fn an_event_that_tells_the_status_is_shown_and_every_event_is_passed_up() {
         (vec![Report::State(4)], 0)
     );
     let acted = feed(&mut steward, at(4), from_box(Report::State(5)));
-    assert_eq!(acted.shown[0].status, ["状态 5"]);
+    assert_eq!(acted.shown[0].status.headline, "状态 5");
 }
 
 #[test]
@@ -407,7 +407,7 @@ fn once_a_change_is_asked_no_further_operation_is_attended_to() {
     assert_eq!(acted.ordered, [Order::Hold]);
     let acted = feed(&mut steward, at(62), from_box(Report::State(7)));
     assert_eq!(acted.reported, [Report::State(7)]);
-    assert_eq!(acted.shown[0].status, ["状态 7"]);
+    assert_eq!(acted.shown[0].status.headline, "状态 7");
 }
 
 #[test]

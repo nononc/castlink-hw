@@ -7,8 +7,9 @@ use std::time::Duration;
 
 use box_console::html::{escape, remaining, REFRESH, STYLE};
 use box_console::page::{
-    name, pin, Change, Command, Event, Page, Pairing, View, FORGET, HOME, JOURNAL, MOST_JOURNAL,
-    MOST_LINE, MOST_NAME_BYTES, NAME, PAIR, PIN, SETTINGS, SHEET, UNPAIR,
+    name, pin, Change, Command, Event, Glyph, Group, Page, Pairing, Party, Summary, Tone, View,
+    FORGET, HOME, JOURNAL, MOST_JOURNAL, MOST_LINE, MOST_NAME_BYTES, NAME, PAIR, PIN, SETTINGS,
+    SHEET, UNPAIR,
 };
 use box_sim::{sweep, Sim};
 use box_types::{Input, Instant, Machine, Output, Stack, Strict};
@@ -24,10 +25,18 @@ fn at(seconds: u64) -> Instant {
     Instant::from_origin(Duration::from_secs(seconds))
 }
 
+/// 只有一句话的状态。
+fn saying(headline: &str) -> Summary {
+    Summary {
+        headline: headline.to_string(),
+        ..Summary::default()
+    }
+}
+
 fn view(pairing: Pairing) -> View {
     View {
         name: "CastLink 样机".to_string(),
-        status: vec!["等待车机与手机".to_string()],
+        status: saying("等待车机与手机"),
         pairing,
         bonded: None,
         pin: Some("3939".to_string()),
@@ -98,11 +107,21 @@ fn journal(page: &mut Strict<Page>, now: Instant) -> String {
     String::from_utf8(response.body.to_vec()).expect("网页应当是文字")
 }
 
-/// 运行日志页上列出的各行，自上而下。
-fn listed(html: &str) -> Vec<&str> {
-    let (_, rest) = html.split_once("<pre>").expect("应当有列出各行的一段");
-    let (listed, _) = rest.split_once("</pre>").expect("该段应当结束");
-    listed.lines().collect()
+/// 运行日志页上列出的各行，自上而下：每行是它给出的时刻与文字。
+fn listed(html: &str) -> Vec<(&str, &str)> {
+    let (_, rest) = html
+        .split_once("<ol id=\"lines\"")
+        .expect("应当有列出各行的一段");
+    let (_, rest) = rest.split_once(">\n").expect("该段应当开始");
+    let (listed, _) = rest.split_once("</ol>").expect("该段应当结束");
+    listed
+        .lines()
+        .map(|line| {
+            let line = line.strip_prefix("<li><b>").expect("每行以时刻开头");
+            let line = line.strip_suffix("</span></li>").expect("每行以文字结束");
+            line.split_once("</b><span>").expect("时刻之后是文字")
+        })
+        .collect()
 }
 
 /// 在时刻 `now` 把各行记入运行日志。
@@ -123,9 +142,34 @@ fn show(page: &mut Strict<Page>, now: Instant, view: View) {
 }
 
 #[test]
-fn the_home_page_shows_the_name_and_each_line_of_the_status() {
+fn the_home_page_shows_the_name_and_the_status_with_an_indicator_for_each_party() {
     let mut shown = view(Pairing::Closed);
-    shown.status.push("车机：屏幕 1920 × 720".to_string());
+    shown.status = Summary {
+        headline: "正在投屏".to_string(),
+        tone: Tone::Good,
+        parties: vec![
+            Party {
+                glyph: Glyph::Phone,
+                label: "手机".to_string(),
+                tone: Tone::Good,
+                text: "已就绪".to_string(),
+            },
+            Party {
+                glyph: Glyph::Picture,
+                label: "投屏".to_string(),
+                tone: Tone::Busy,
+                text: "等待画面".to_string(),
+            },
+        ],
+        groups: vec![Group {
+            title: "本次投屏".to_string(),
+            facts: vec![
+                ("画面".to_string(), "1920 × 720".to_string()),
+                ("帧率".to_string(), "每秒 60 帧".to_string()),
+            ],
+        }],
+        ended: Some("手机断开了连接".to_string()),
+    };
     let mut page = page(shown.clone());
 
     let html = home(&mut page, at(0));
@@ -133,17 +177,117 @@ fn the_home_page_shows_the_name_and_each_line_of_the_status() {
     assert!(html.starts_with("<!DOCTYPE html>"));
     assert!(html.contains("<title>CastLink 样机</title>"));
     assert!(html.contains("<h1>CastLink 样机</h1>"));
-    assert!(
-        html.contains("<h2>状态</h2><p>等待车机与手机</p><p>车机：屏幕 1920 × 720</p></section>")
-    );
-    assert!(html.contains(&format!("content=\"{REFRESH}\"")));
-    assert!(!html.contains("<script"), "网页不使用脚本");
+    // 以一句话说明的状态带有它的颜色。
+    assert!(html.contains("<div class=\"lamp t-good\">"), "{html}");
+    assert!(html.contains("<h2>正在投屏</h2>"));
+    // 各方按给出的次序各有一个指示：名称、颜色与几个字的状态。
+    let parties: Vec<&str> = html.split("<li class=\"party ").skip(1).collect();
+    assert_eq!(parties.len(), 2);
+    assert!(parties[0].starts_with("t-good\">") && parties[1].starts_with("t-busy\">"));
+    assert!(parties[0]
+        .contains("<span class=\"who\">手机</span><span class=\"pill\">已就绪</span></li>"));
+    assert!(parties[1]
+        .contains("<span class=\"who\">投屏</span><span class=\"pill\">等待画面</span></li>"));
+    // 成组的各项与最近一次结束的原因。
+    assert!(html.contains(
+        "<h2>本次投屏</h2><dl class=\"facts\"><div><dt>画面</dt><dd>1920 × 720</dd></div>\
+         <div><dt>帧率</dt><dd>每秒 60 帧</dd></div></dl>"
+    ));
+    assert!(html.contains("<span>最近一次结束：手机断开了连接</span>"));
     assert!(html.contains("<link rel=\"stylesheet\" href=\"/style.css\">"));
     assert!(!html.contains("<style"), "样式不写在网页之内");
+    assert!(!html.contains("style=\""), "样式不写在网页之内");
     assert_eq!(page.inner().view(), &shown);
     // 查询不影响打开的页面。
     let (response, _) = ask(&mut page, at(0), &get(HOST, "/?from=bookmark"));
     assert_eq!(response.status, Status::Ok);
+}
+
+#[test]
+fn a_status_with_nothing_but_a_sentence_has_no_indicators_groups_or_reason() {
+    let mut page = page(view(Pairing::Closed));
+
+    let html = home(&mut page, at(0));
+
+    assert!(html.contains("<div class=\"lamp t-idle\">"));
+    assert!(html.contains("<h2>等待车机与手机</h2>"));
+    assert!(!html.contains("class=\"parties\"") && !html.contains("class=\"facts\""));
+    assert!(!html.contains("最近一次结束"));
+
+    // 上层尚未给出状态时，页面说明转接盒正在启动。
+    show(
+        &mut page,
+        at(0),
+        View {
+            status: Summary::default(),
+            ..view(Pairing::Closed)
+        },
+    );
+    assert!(home(&mut page, at(0)).contains("<h2>正在启动</h2>"));
+}
+
+#[test]
+fn a_browser_that_runs_no_script_reopens_the_home_page_and_the_journal_by_itself() {
+    let mut page = page(view(Pairing::Closed));
+    let reopen =
+        format!("<noscript><meta http-equiv=\"refresh\" content=\"{REFRESH}\"></noscript>");
+
+    assert!(home(&mut page, at(0)).contains(&reopen));
+    assert!(journal(&mut page, at(0)).contains(&reopen));
+    // 填写内容的页面不自动重新打开：重新打开会清除尚未提交的内容。
+    assert!(!settings(&mut page, at(0)).contains("http-equiv"));
+}
+
+#[test]
+fn every_page_leads_to_the_other_two_and_marks_itself() {
+    let mut page = page(view(Pairing::Closed));
+    let pages = [
+        (home(&mut page, at(0)), "/"),
+        (settings(&mut page, at(0)), "/settings"),
+        (journal(&mut page, at(0)), "/journal"),
+    ];
+
+    for (html, here) in &pages {
+        for (_, path) in &pages {
+            let current = match path == here {
+                true => " aria-current=\"page\"",
+                false => "",
+            };
+            let link = format!("<a href=\"{path}\"{current}>");
+            assert!(html.contains(&link), "{here} 应当通往 {path}");
+        }
+        assert_eq!(html.matches("aria-current").count(), 1);
+        assert!(html.contains("<title>CastLink 样机</title>"));
+    }
+}
+
+#[test]
+fn the_pages_refer_to_nothing_outside_the_box() {
+    let mut page = page(view(Pairing::Open { until: at(60) }));
+    note(&mut page, at(0), &["状态：等待车机"]);
+
+    let pages = [
+        home(&mut page, at(0)),
+        settings(&mut page, at(0)),
+        journal(&mut page, at(0)),
+        STYLE.to_string(),
+    ];
+    for text in pages {
+        assert!(!text.contains("http:") && !text.contains("https:") && !text.contains("//"));
+        assert!(!text.contains("url(") && !text.contains("@import"));
+    }
+}
+
+#[test]
+fn what_the_browser_fetches_stays_within_its_budget() {
+    // 样式以常量编入可执行文件，设备的闪存有限。
+    assert!(STYLE.len() <= 10 * 1024, "样式 {} 字节", STYLE.len());
+    let mut shown = view(Pairing::Open { until: at(60) });
+    shown.bonded = Some("某人的手机".to_string());
+    let mut page = page(shown);
+    for html in [home(&mut page, at(0)), settings(&mut page, at(0))] {
+        assert!(html.len() <= 6 * 1024, "网页 {} 字节", html.len());
+    }
 }
 
 #[test]
@@ -163,11 +307,11 @@ fn what_is_shown_follows_what_the_layer_above_gives() {
     assert!(home(&mut page, at(0)).contains("等待车机与手机"));
 
     let mut later = view(Pairing::Unavailable);
-    later.status = vec!["正在投屏".to_string()];
+    later.status = saying("正在投屏");
     show(&mut page, at(0), later);
 
     let html = home(&mut page, at(0));
-    assert!(html.contains("<p>正在投屏</p>"));
+    assert!(html.contains("<h2>正在投屏</h2>"));
     assert!(!html.contains("等待车机与手机"));
 }
 
@@ -182,25 +326,28 @@ fn the_pairing_section_offers_what_can_be_done_now() {
 
     show(&mut page, at(0), view(Pairing::Closed));
     let html = home(&mut page, at(0));
-    assert!(
-        html.contains("<form method=\"post\" action=\"/pair\"><button>开始配对</button></form>")
-    );
+    assert!(html.contains(
+        "<form method=\"post\" action=\"/pair\"><button class=\"\">开始配对</button></form>"
+    ));
     assert!(html.contains("选择「CastLink 样机」"));
     assert_eq!(forms(&html), 1);
 
     show(&mut page, at(0), view(Pairing::Open { until: at(200) }));
     let html = home(&mut page, at(75));
-    assert!(html.contains("将在 2 分 5 秒后关闭"));
+    // 剩余的时长写成文字，另以秒计给出。
     assert!(
-        html.contains("<form method=\"post\" action=\"/unpair\"><button>结束配对</button></form>")
+        html.contains("<strong class=\"count\" id=\"left\" data-left=\"125\">2 分 5 秒</strong>")
     );
+    assert!(html.contains(
+        "<form method=\"post\" action=\"/unpair\"><button class=\"quiet\">结束配对</button></form>"
+    ));
     assert_eq!(forms(&html), 1);
     assert!(!html.contains("最近一次配对"));
 
     let mut bonded = view(Pairing::Closed);
     bonded.bonded = Some("某人的手机".to_string());
     show(&mut page, at(80), bonded);
-    assert!(home(&mut page, at(80)).contains("<p>最近一次配对：某人的手机</p>"));
+    assert!(home(&mut page, at(80)).contains("<span>最近一次配对</span><b>某人的手机</b>"));
 }
 
 #[test]
@@ -220,7 +367,21 @@ fn text_from_outside_is_escaped_wherever_it_is_written() {
     let hostile = "<script>alert(1)</script>\"'&";
     let mut shown = view(Pairing::Open { until: at(60) });
     shown.name = hostile.to_string();
-    shown.status = vec![hostile.to_string()];
+    shown.status = Summary {
+        headline: hostile.to_string(),
+        tone: Tone::Bad,
+        parties: vec![Party {
+            glyph: Glyph::Car,
+            label: hostile.to_string(),
+            tone: Tone::Warn,
+            text: hostile.to_string(),
+        }],
+        groups: vec![Group {
+            title: hostile.to_string(),
+            facts: vec![(hostile.to_string(), hostile.to_string())],
+        }],
+        ended: Some(hostile.to_string()),
+    };
     shown.bonded = Some(hostile.to_string());
     let mut page = page(shown);
 
@@ -228,8 +389,9 @@ fn text_from_outside_is_escaped_wherever_it_is_written() {
 
     assert!(!html.contains("<script"));
     assert!(!html.contains("alert(1)</"));
-    // 标题、名称、配对的说明、状态、对端的名称：共五处。
-    assert_eq!(html.matches(&escape(hostile)).count(), 5);
+    // 标题、名称、配对的说明、对端的名称；状态的一句话、一方的名称与状态、一组的标题、
+    // 其中一项的名称与取值、最近一次结束的原因：共十一处。
+    assert_eq!(html.matches(&escape(hostile)).count(), 11);
 
     // 设定页：标题、名称、表单中现有的名称，以及口令。
     let mut shown = view(Pairing::Closed);
@@ -406,32 +568,41 @@ fn other_paths_are_not_found_and_other_methods_are_not_allowed() {
 }
 
 #[test]
-fn the_home_page_leads_to_the_settings_and_the_settings_lead_back() {
+fn the_settings_page_has_a_form_for_each_setting() {
     let mut page = page(view(Pairing::Closed));
 
-    let html = home(&mut page, at(0));
-    assert!(html.contains("<a href=\"/settings\">"));
-
     let html = settings(&mut page, at(0));
-    assert!(html.contains("<title>CastLink 样机</title>"));
-    assert!(html.contains("<a href=\"/\">返回</a>"));
-    // 填写内容的页面不自动重新打开：重新打开会清除尚未提交的内容。
-    assert!(!html.contains("http-equiv"));
-    assert!(!html.contains("<script"), "网页不使用脚本");
-    assert!(!html.contains("class=\"flaw\""));
+    assert!(!html.contains("class=\"note flaw\"") && !html.contains("aria-invalid"));
     // 三栏各有一个表单：现有的名称已填入，现有的口令写在页面上。
     assert_eq!(html.matches("<form method=\"post\"").count(), 3);
     assert!(html.contains(
-        "action=\"/name\"><input name=\"name\" value=\"CastLink 样机\" maxlength=\"63\" required"
+        "<input id=\"name\" name=\"name\" value=\"CastLink 样机\" maxlength=\"63\" required"
     ));
-    assert!(html.contains("当前的口令：<strong>3939</strong>"));
+    assert!(html.contains("当前的口令：</p><strong class=\"pin\">3939</strong>"));
     assert!(html.contains(
-        "action=\"/pin\"><input name=\"pin\" inputmode=\"numeric\" pattern=\"[0-9]{4,8}\" maxlength=\"8\""
+        "<input id=\"pin\" name=\"pin\" inputmode=\"numeric\" pattern=\"[0-9]{4,8}\" maxlength=\"8\""
     ));
-    assert!(html.contains("action=\"/forget\"><button class=\"grave\">"));
+    // 各栏写明限度。
+    assert!(html.contains("至多 63 个字节") && html.contains("4 至 8 位数字"));
     // 查询不影响打开的页面。
     let (response, _) = ask(&mut page, at(0), &get(HOST, "/settings?from=home"));
     assert_eq!(response.status, Status::Ok);
+}
+
+#[test]
+fn forgetting_the_phones_takes_a_second_step_before_it_can_be_submitted() {
+    let mut page = page(view(Pairing::Closed));
+
+    let html = settings(&mut page, at(0));
+
+    // 提交的按钮在一处起初收起的内容之中：展开之后方可提交，其中说明该操作无法撤销。
+    let (_, rest) = html.split_once("<details>").expect("应当有收起的内容");
+    let (folded, after) = rest.split_once("</details>").expect("该内容应当结束");
+    assert!(folded.contains("<summary>") && folded.contains("无法撤销"));
+    assert!(folded.contains("action=\"/forget\"><button class=\"grave\">"));
+    assert!(!html.contains("<details open"));
+    assert_eq!(html.matches("action=\"/forget\"").count(), 1);
+    assert!(!after.contains("<form"));
 }
 
 #[test]
@@ -442,11 +613,9 @@ fn without_a_pin_the_settings_are_only_the_name() {
         ..view(Pairing::Unavailable)
     };
     let mut page = page(unpaired);
-    let html = home(&mut page, at(0));
-    assert!(html.contains("<a href=\"/settings\">更改名称</a>"));
     let html = settings(&mut page, at(0));
     assert_eq!(html.matches("<form method=\"post\"").count(), 1);
-    assert!(html.contains("action=\"/name\"><input name=\"name\" value=\"CastLink 样机\""));
+    assert!(html.contains("<input id=\"name\" name=\"name\" value=\"CastLink 样机\""));
     assert!(!html.contains("口令") && !html.contains("已配对的手机"));
     // 相应的两项操作不存在，不论方法；更改名称仍然可用。
     for wire in [
@@ -469,12 +638,7 @@ fn without_a_pin_the_settings_are_only_the_name() {
     let (response, _) = ask(&mut page, at(0), &fill(NAME, "name", " "));
     assert_eq!(response.status, Status::BadRequest);
     let html = String::from_utf8(response.body.to_vec()).expect("网页应当是文字");
-    assert!(html.contains("class=\"flaw\"") && !html.contains("口令"));
-
-    // 有口令时首页上的链接说明三项。
-    let mut page = self::page(view(Pairing::Unavailable));
-    let html = home(&mut page, at(0));
-    assert!(html.contains("<a href=\"/settings\">更改名称与配对口令，或忘记已配对的手机</a>"));
+    assert!(html.contains("class=\"note flaw\"") && !html.contains("口令"));
 }
 
 #[test]
@@ -547,20 +711,20 @@ fn what_is_filled_in_is_reported_as_a_change_and_the_browser_is_sent_back_home()
 fn what_is_filled_in_but_unusable_is_not_reported_and_the_page_says_why() {
     let too_long = "a".repeat(MOST_NAME_BYTES + 1);
     let cases = [
-        (fill(NAME, "name", ""), "名称不可用"),
-        (fill(NAME, "name", "   "), "名称不可用"),
-        (fill(NAME, "name", &too_long), "名称不可用"),
-        (fill(NAME, "name", "a\u{1}b"), "名称不可用"),
+        (fill(NAME, "name", ""), "name", "名称不可用"),
+        (fill(NAME, "name", "   "), "name", "名称不可用"),
+        (fill(NAME, "name", &too_long), "name", "名称不可用"),
+        (fill(NAME, "name", "a\u{1}b"), "name", "名称不可用"),
         // 表单中没有该项，或该项无法读出。
-        (fill(NAME, "title", "后排的屏"), "名称不可用"),
-        (post(HOST, NAME, ""), "名称不可用"),
-        (post(HOST, NAME, "name=%E5%89"), "名称不可用"),
-        (fill(PIN, "pin", "123"), "口令不可用"),
-        (fill(PIN, "pin", "abcd"), "口令不可用"),
-        (fill(PIN, "name", "2468"), "口令不可用"),
-        (post(HOST, PIN, ""), "口令不可用"),
+        (fill(NAME, "title", "后排的屏"), "name", "名称不可用"),
+        (post(HOST, NAME, ""), "name", "名称不可用"),
+        (post(HOST, NAME, "name=%E5%89"), "name", "名称不可用"),
+        (fill(PIN, "pin", "123"), "pin", "口令不可用"),
+        (fill(PIN, "pin", "abcd"), "pin", "口令不可用"),
+        (fill(PIN, "name", "2468"), "pin", "口令不可用"),
+        (post(HOST, PIN, ""), "pin", "口令不可用"),
     ];
-    for (wire, flaw) in cases {
+    for (wire, item, flaw) in cases {
         let mut page = page(view(Pairing::Closed));
 
         let (response, events) = ask(&mut page, at(0), &wire);
@@ -569,12 +733,13 @@ fn what_is_filled_in_but_unusable_is_not_reported_and_the_page_says_why() {
         assert_eq!(response.status, Status::BadRequest, "{wire:?}");
         assert_eq!(response.location, None);
         let html = String::from_utf8(response.body.to_vec()).expect("网页应当是文字");
-        // 应答是设定页，其中指出原因，使用者可以重新填写。
-        assert!(
-            html.contains(&format!("<p class=\"flaw\">{flaw}：")),
-            "{html}"
-        );
-        assert_eq!(html.matches("class=\"flaw\"").count(), 1);
+        // 应答是设定页，原因写在该项的输入框之下，输入框标为不可用，使用者可以重新填写。
+        let told = format!("<p class=\"note flaw\" id=\"{item}-note\"><span>{flaw}：");
+        assert!(html.contains(&told), "{html}");
+        let marked = format!("aria-describedby=\"{item}-note\" aria-invalid=\"true\">");
+        assert!(html.contains(&marked), "{html}");
+        assert_eq!(html.matches("class=\"note flaw\"").count(), 1);
+        assert_eq!(html.matches("aria-invalid").count(), 1);
         assert_eq!(html.matches("<form method=\"post\"").count(), 3);
     }
     // 两种原因各自写明限度。
@@ -592,12 +757,13 @@ fn while_a_change_is_being_applied_the_page_only_says_so_and_takes_no_action() {
     let mut page = page(applying.clone());
 
     let html = home(&mut page, at(0));
-    assert!(html.contains("正在应用新的设定，转接盒即将重新启动"));
+    assert!(html.contains("<h2>正在应用新的设定</h2>"));
+    assert!(html.contains("转接盒即将重新启动"));
     assert!(
         html.contains(&format!("content=\"{REFRESH}\"")),
         "页面自行恢复"
     );
-    assert!(!html.contains("<form") && !html.contains("<a "));
+    assert!(!html.contains("<form"));
     assert!(!html.contains("等待车机与手机") && !html.contains("蓝牙配对"));
 
     // 各项操作均不上报；设定页回到首页；填写的内容不可用时同样回到首页。
@@ -636,18 +802,12 @@ fn while_a_change_is_being_applied_the_page_only_says_so_and_takes_no_action() {
 #[test]
 fn the_journal_page_lists_what_was_noted_newest_first_with_the_time_of_each_line() {
     let mut page = page(view(Pairing::Closed));
-    assert!(home(&mut page, at(0)).contains("<a href=\"/journal\">"));
-
     // 尚未记入任何一行。
     let html = journal(&mut page, at(0));
-    assert!(html.contains("<title>CastLink 样机</title>"));
-    assert!(html.contains("<a href=\"/\">返回</a>"));
-    assert!(
-        html.contains(&format!("content=\"{REFRESH}\"")),
-        "页面自动更新"
-    );
-    assert!(html.contains("<pre></pre>"), "{html}");
-    assert!(!html.contains("<form") && !html.contains("<script"));
+    assert!(listed(&html).is_empty(), "{html}");
+    assert!(html.contains("<span class=\"tag\" id=\"count\">0 行</span>"));
+    assert!(html.contains("尚无内容"));
+    assert!(!html.contains("<form"));
 
     note(
         &mut page,
@@ -663,11 +823,13 @@ fn the_journal_page_lists_what_was_noted_newest_first_with_the_time_of_each_line
     assert_eq!(
         listed(&html),
         [
-            "[    76.2 秒] 状态：等待车机",
-            "[     0.0 秒] 已配对的手机：0 部",
-            "[     0.0 秒] 配件的身份：沿用已保存的一份",
+            ("76.2", "状态：等待车机"),
+            ("0.0", "已配对的手机：0 部"),
+            ("0.0", "配件的身份：沿用已保存的一份"),
         ]
     );
+    assert!(html.contains("<span class=\"tag\" id=\"count\">3 行</span>"));
+    assert!(!html.contains("尚无内容"));
     assert!(html.contains("至多保留最近 100 行"));
     // 有更改在办理时仍然可以查看。
     let mut applying = view(Pairing::Closed);
@@ -687,8 +849,8 @@ fn the_journal_keeps_only_so_many_lines_and_so_much_of_each_line() {
     let lines = listed(&html);
     assert_eq!(lines.len(), MOST_JOURNAL);
     // 最新的在前；最早的三行不再保留。
-    assert_eq!(lines[0], "[   102.0 秒] 第 102 行");
-    assert_eq!(lines[MOST_JOURNAL - 1], "[     3.0 秒] 第 3 行");
+    assert_eq!(lines[0], ("102.0", "第 102 行"));
+    assert_eq!(lines[MOST_JOURNAL - 1], ("3.0", "第 3 行"));
 
     // 一行恰为上限时原样保留；超出时只保留上限之内的字符，多字节的字符不被截开。
     let exact = "行".repeat(MOST_LINE);
@@ -696,10 +858,10 @@ fn the_journal_keeps_only_so_many_lines_and_so_much_of_each_line() {
     note(&mut page, at(600), &[&exact, &longer, "<b>&"]);
     let html = journal(&mut page, at(601));
     let lines = listed(&html);
-    assert_eq!(lines[2], format!("[   600.0 秒] {exact}"));
-    assert_eq!(lines[1], format!("[   600.0 秒] {exact}"));
+    assert_eq!(lines[2], ("600.0", exact.as_str()));
+    assert_eq!(lines[1], ("600.0", exact.as_str()));
     // 写入网页的各行一律转义。
-    assert_eq!(lines[0], "[   600.0 秒] &lt;b&gt;&amp;");
+    assert_eq!(lines[0], ("600.0", "&lt;b&gt;&amp;"));
     assert_eq!(lines.len(), MOST_JOURNAL);
 }
 
