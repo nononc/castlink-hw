@@ -13,7 +13,7 @@ use socket2::SockRef;
 use crate::reactor::{Hub, Watch};
 
 /// 一次读取至多取得的字节数，也是读缓冲块的大小。
-const CHUNK: usize = 64 * 1024;
+const CHUNK: usize = box_types::stream::MAX_READ;
 /// 一次向状态机索取的字节数上限。
 const BUDGET: usize = 64 * 1024;
 /// 每条连接上，已交给操作系统而操作系统尚未发出的字节数达到该值时，操作系统不再接收数据

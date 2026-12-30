@@ -23,10 +23,7 @@ use bytes::BytesMut;
 use crate::reactor::Outlet;
 
 /// 一次传输至多的字节数，也是每次读取主机的数据所用的缓冲区的长度。
-///
-/// 部分设备控制器把较长的读取拆成几段，主机的传输以短包结束在第一段时读取并不完成；
-/// 该长度之内的读取在这些控制器上只占一段。
-pub const TRANSFER: usize = 16384;
+pub const TRANSFER: usize = box_types::usb::MAX_TRANSFER;
 
 /// 已拉取而尚未写完的传输的个数上限：写入的线程写出一次传输期间，其后的几次传输已在等待，
 /// 不必等端口再次被询问。

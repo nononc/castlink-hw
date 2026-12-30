@@ -192,3 +192,41 @@ fn only_a_record_cut_across_two_read_blocks_is_copied() {
     );
     assert!(stats.blocks <= 3, "读缓冲占用了 {} 块", stats.blocks);
 }
+
+#[test]
+fn the_default_tuning_is_that_of_the_ports_on_the_device() {
+    // 读入与读缓冲的块是字节流的端口一次读取的字节数；一个满的包恰为 USB 上的一次传输。
+    assert_eq!(Tuning::DEFAULT.read, box_types::stream::MAX_READ);
+    assert_eq!(Tuning::DEFAULT.block, box_types::stream::MAX_READ);
+    assert_eq!(Tuning::DEFAULT.payload + 36, box_types::usb::MAX_TRANSFER);
+    assert_eq!(box_types::stream::MAX_READ, 64 * 1024);
+    assert_eq!(box_types::usb::MAX_TRANSFER, 16 * 1024);
+}
+
+#[test]
+fn the_budgets_hold_under_the_default_tuning() {
+    let recorded = recorded(360);
+    let mut path = Path::new(&key(), Tuning::DEFAULT);
+    path.feed(&recorded.opening, &mut discard)
+        .expect("合乎格式");
+    let (warm_up, measured) = recorded.records.split_at(180);
+    for record in warm_up {
+        path.feed(record, &mut discard).expect("合乎格式");
+    }
+    let before = path.stats();
+    assert!(before.bytes_in > 4 * Tuning::DEFAULT.block as u64);
+
+    let (outcome, usage) = measure(|| {
+        measured
+            .iter()
+            .try_for_each(|record| path.feed(record, &mut discard))
+    });
+
+    let stats = path.stats();
+    assert_eq!(outcome, Ok(()));
+    assert_eq!(stats.frames, 360);
+    assert_eq!(usage.allocations, 0);
+    // 每条记录短于一次读取的字节数，读入时整条位于一个块之中：没有记录被复制。
+    assert_eq!(stats.copied, 0);
+    assert!(stats.blocks <= 3, "读缓冲占用了 {} 块", stats.blocks);
+}

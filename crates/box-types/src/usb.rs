@@ -16,6 +16,12 @@ impl Boundary for Function {
     type Lane = ToHost;
 }
 
+/// 一次传输至多的字节数，也是下层每次读取主机的数据所用的缓冲区的长度。
+///
+/// 部分设备控制器把较长的读取拆成几段，主机的传输以短包结束在第一段时读取并不完成；
+/// 该长度之内的读取在这些控制器上只占一段。
+pub const MAX_TRANSFER: usize = 16384;
+
 /// 功能向主机呈现的接口：主机据此识别在两个管道上往来的链路。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Interface {

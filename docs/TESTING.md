@@ -258,6 +258,11 @@ tools/toolchain.sh cargo build --release --package box-bench --target aarch64-un
 
 读缓冲的块越大，被复制的记录所占的比例越小，占用的内存越多。
 
+`box-bench` 运行时所用的参数与设备上的端口一致：一次读入的字节数与读缓冲的块取字节流的端口所用的值
+（`box_types::stream::MAX_READ`），一个包连同它的两层包头恰为 USB 上的一次传输（`box_types::usb::MAX_TRANSFER`）。
+上表的各项预算在这组参数之下同样由用例核对：用例所用的画面流中每条记录短于一次读入的字节数，没有记录被复制。
+跨块的记录由用例以较小的读入与块核对。
+
 ## 7. 覆盖率
 
 ```sh

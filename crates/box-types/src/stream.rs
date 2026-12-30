@@ -15,6 +15,10 @@ impl Boundary for Streams {
     type Lane = ConnId;
 }
 
+/// 提供连接的一层一次读取至多取得的字节数：一份 [`Notice::Data`] 至多带有这样多的字节。
+/// 读缓冲的块同样是该大小。
+pub const MAX_READ: usize = 64 * 1024;
+
 /// 连接编号。由提供连接的一层分配，只在收到它的状态机实例内有效，同一实例内不重复使用。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ConnId(pub u32);

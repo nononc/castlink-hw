@@ -1,6 +1,6 @@
 use std::fmt;
 
-use box_types::{Pool, Segments};
+use box_types::{stream, usb, Pool, Segments};
 use bytes::BufMut;
 use link_usbmux::packet::{self, tcp_headers, Sequence, Tcp, ACK};
 use proto_carplay::screen::{self, Decoder, Item, Key};
@@ -18,10 +18,12 @@ pub struct Tuning {
 }
 
 impl Tuning {
+    /// 设备上的取值：读入与读缓冲的块同字节流的端口一致，一个包连同复用通道的包头（16 字节）与
+    /// TCP 头（20 字节）恰为 USB 上的一次传输。
     pub const DEFAULT: Tuning = Tuning {
-        read: 16 * 1024,
-        block: 1024 * 1024,
-        payload: 16 * 1024 - 36,
+        read: stream::MAX_READ,
+        block: stream::MAX_READ,
+        payload: usb::MAX_TRANSFER - 36,
     };
 }
 
