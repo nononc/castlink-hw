@@ -219,11 +219,13 @@ impl Link {
             let state = self.conns.remove(index);
             return self.ended(upper, state, false);
         }
-        if tcp.flags != ACK || !state.flow.accept(tcp.sequence, payload.len()) {
+        let in_order = tcp.flags == ACK
+            && state.flow.heard(&tcp)
+            && state.flow.accept(tcp.sequence, payload.len());
+        if !in_order {
             let state = self.conns.remove(index);
             return self.ended(upper, state, true);
         }
-        state.flow.heard(&tcp);
         let conn = state.id;
         if !state.established {
             state.established = true;

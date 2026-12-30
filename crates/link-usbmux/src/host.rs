@@ -187,7 +187,8 @@ impl Host {
             Stage::Connecting(request) if tcp.flags == SYN | ACK => {
                 state.flow.sequence = 1;
                 state.flow.expected = tcp.sequence.wrapping_add(1);
-                state.flow.heard(&tcp);
+                state.flow.acknowledged = tcp.acknowledgement;
+                state.flow.window = tcp.window;
                 state.stage = Stage::Connected;
                 let confirm = state.flow.header(state.host, state.device, RECEIVE_WINDOW);
                 self.reply(&confirm);
@@ -198,9 +199,10 @@ impl Host {
                 self.above(Notice::ConnectFailed { request });
             }
             Stage::Connected
-                if tcp.flags == ACK && state.flow.accept(tcp.sequence, payload.len()) =>
+                if tcp.flags == ACK
+                    && state.flow.heard(&tcp)
+                    && state.flow.accept(tcp.sequence, payload.len()) =>
             {
-                state.flow.heard(&tcp);
                 if !payload.is_empty() {
                     let bytes = payload;
                     self.above(Notice::Data { conn, bytes });

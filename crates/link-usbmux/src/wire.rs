@@ -131,9 +131,18 @@ impl Flow {
     }
 
     /// 记录对方一个包中的确认号与窗口。
-    pub(crate) fn heard(&mut self, tcp: &Tcp) {
+    ///
+    /// 确认号须落在对方此前确认到的序号与本方已发送到的序号之间；否则返回 `false`，计数不变。
+    /// 采用范围之外的确认号会使 [`Flow::sendable`] 此后一直为零。
+    pub(crate) fn heard(&mut self, tcp: &Tcp) -> bool {
+        let in_flight = self.sequence.wrapping_sub(self.acknowledged);
+        let newly = tcp.acknowledgement.wrapping_sub(self.acknowledged);
+        if newly > in_flight {
+            return false;
+        }
         self.acknowledged = tcp.acknowledgement;
         self.window = tcp.window;
+        true
     }
 
     /// 对方发来 `len` 字节的载荷，序号为 `sequence`。序号不符时返回 `false`。

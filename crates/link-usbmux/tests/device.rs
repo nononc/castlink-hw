@@ -448,6 +448,48 @@ fn bytes_out_of_sequence_or_unexpected_flags_reset_the_connection() {
 }
 
 #[test]
+fn an_acknowledgement_of_bytes_never_sent_or_older_than_the_last_resets_the_connection() {
+    // 设备已发送 4 字节（序号 1 至 4），主机已确认其中 2 字节。
+    for acknowledgement in [6, 2, 1u32.wrapping_sub(1 << 31)] {
+        let mut driven = Driven::ready();
+        let conn = driven.connected(1);
+        driven.above.0.insert(conn, Bytes::from_static(b"abcd"));
+        assert_eq!(sent_tcp(&driven.pull(4096)).2, b"abcd");
+        let partly = driven.host_tcp(from_host(1, 1, 3, ACK), &[]);
+        assert!(driven.receive(&partly).is_empty());
+
+        let wrong = driven.host_tcp(from_host(1, 1, acknowledgement, ACK), &[]);
+
+        assert_eq!(
+            driven.receive(&wrong),
+            [above(Notice::Closed { conn })],
+            "确认号 {acknowledgement}"
+        );
+        assert_eq!(sent_tcp(&driven.pull(4096)).1.flags, RST);
+    }
+}
+
+#[test]
+fn an_acknowledgement_within_what_was_sent_keeps_the_connection_and_frees_the_window() {
+    let mut driven = Driven::ready();
+    let conn = driven.connected(1);
+    let total = HOST_WINDOW as usize + 3;
+    driven.above.0.insert(conn, Bytes::from(vec![1; total]));
+    while !driven.pull(1 << 20).is_empty() {}
+
+    // 重复的确认号、恰为已发送到的序号的确认号均在范围之内。
+    for acknowledgement in [1, 1, 1 + HOST_WINDOW] {
+        let heard = driven.host_tcp(from_host(1, 1, acknowledgement, ACK), &[]);
+        assert!(
+            driven.receive(&heard).is_empty(),
+            "确认号 {acknowledgement}"
+        );
+    }
+
+    assert_eq!(sent_tcp(&driven.pull(1 << 20)).2, [1; 3]);
+}
+
+#[test]
 fn when_the_pipes_go_away_every_established_connection_is_closed() {
     let mut driven = Driven::ready();
     let first = driven.connected(1);
