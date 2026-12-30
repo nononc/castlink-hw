@@ -19,7 +19,8 @@ use browser_receiver::fmp4::{self, Track};
 use browser_receiver::page;
 use browser_receiver::sink::{
     accepted, fitted, Browser, Settings, COMMON, KEYFRAME_EVERY, LINGER, MOST_CONNECTIONS,
-    MOST_MESSAGE, MOST_POINTERS, MOST_UNSENT, MOST_VIEWERS, PATIENCE, RESUME_UNSENT, SILENCE,
+    MOST_LATE, MOST_MESSAGE, MOST_POINTERS, MOST_UNSENT, MOST_VIEWERS, PATIENCE, RESUME_LATE,
+    RESUME_UNSENT, SILENCE,
 };
 use browser_receiver::wire::View;
 use bytes::{Bytes, BytesMut};
@@ -1328,6 +1329,144 @@ fn data_exactly_at_the_limit_is_not_yet_too_much() {
     driven.frame(false);
 
     assert_eq!(watcher.media(&mut driven).len(), 2);
+}
+
+/// 相邻两帧的间隔：每秒 50 帧。
+const APART: Duration = Duration::from_millis(20);
+/// 一帧不是关键帧的画面在连接上占用的字节数：帧头两个字节，种类与时刻九个字节。
+const EACH: usize = 2 + 9 + DELTA.len();
+
+/// 观众自关键帧起不取走数据，画面每隔 [`APART`] 到达一帧，共 `frames` 帧。
+fn unread(frames: u32) -> (Driven, Watcher) {
+    let (mut driven, watcher) = showing("webcodecs");
+    driven.frame(true);
+    driven.reported();
+    for _ in 0..frames {
+        driven.pass(APART);
+        driven.frame(false);
+    }
+    (driven, watcher)
+}
+
+#[test]
+fn a_viewer_whose_unsent_pictures_span_more_than_the_limit_is_skipped_whatever_their_size() {
+    assert_eq!(MOST_LATE, Duration::from_secs(1));
+    // 关键帧之后的 50 帧：最后一帧到达时，尚未取走的最早一帧恰已等待了上限的时长。
+    let (mut driven, mut slow) = unread(50);
+    let mut quick = Watcher::join(&mut driven, "webcodecs", None);
+    quick.messages(&mut driven);
+    driven.reported();
+
+    // 再到达的画面与声音不再向它追加，它的探询不应答；另一个观众不受影响。
+    driven.pass(APART);
+    driven.frame(true);
+    driven.content(Content::AudioStart {
+        lane: Lane::Media,
+        format: Format {
+            sample_rate: 48_000,
+            channels: 2,
+        },
+    });
+    driven.content(Content::Audio(AudioFrame {
+        lane: Lane::Media,
+        data: Bytes::from_static(&[1, 2, 3, 4]),
+        received: driven.now,
+    }));
+    slow.say(&mut driven, &json!({"type": "ping", "t0": 1}));
+    assert_eq!(quick.messages(&mut driven).len(), 2);
+    assert_eq!(driven.reported(), []);
+    // 待发送的数据远少于字节数的上限。
+    let waiting = slow.media(&mut driven);
+    assert_eq!(waiting.len(), 51, "关键帧与其后的 50 帧");
+    assert!(waiting.iter().map(Bytes::len).sum::<usize>() < MOST_UNSENT / 1000);
+
+    // 它取走了积压的数据：自下一个关键帧起继续接收，其间为它请求一个关键帧。
+    driven.frame(false);
+    assert_eq!(slow.messages(&mut driven), []);
+    assert_eq!(driven.reported(), [keyframe_needed()]);
+    driven.frame(true);
+    assert_eq!(slow.media(&mut driven).len(), 1);
+}
+
+#[test]
+fn a_viewer_that_fell_behind_in_time_resumes_only_once_what_waits_spans_half_the_limit() {
+    assert_eq!(RESUME_LATE, MOST_LATE / 2);
+    let (mut driven, slow) = unread(50);
+    driven.pass(APART);
+    driven.frame(false);
+    assert_eq!(driven.reported(), []);
+
+    // 它取走关键帧与其后的 23 帧：尚未取走的各帧先后相隔 26 个间隔，比恢复的门限多一个间隔。
+    let key = 2 + 9 + SETS.len() + IDR.len();
+    let taken = key + 23 * EACH;
+    assert_eq!(driven.sent_within(slow.conn, taken).len(), taken);
+    driven.frame(false);
+    assert_eq!(driven.reported(), []);
+
+    // 再取走一帧而差一个字节时仍然如此；该帧取尽时才为它请求关键帧。
+    driven.sent_within(slow.conn, EACH - 1);
+    driven.frame(false);
+    assert_eq!(driven.reported(), []);
+    driven.sent_within(slow.conn, 1);
+    driven.frame(false);
+    assert_eq!(driven.reported(), [keyframe_needed()]);
+}
+
+#[test]
+fn a_viewer_that_takes_each_picture_in_time_is_never_skipped_however_long_the_picture_stood_still()
+{
+    let (mut driven, mut watcher) = showing("webcodecs");
+    driven.frame(true);
+    driven.reported();
+    assert_eq!(watcher.media(&mut driven).len(), 1);
+
+    // 画面静止的时长超过上限：没有尚未取走的画面，此后到达的一帧仍然交给它。
+    driven.pass(MOST_LATE * 3);
+    driven.frame(false);
+    assert_eq!(watcher.media(&mut driven).len(), 1);
+    assert_eq!(driven.reported(), []);
+
+    // 它取走了一帧的一部分之后停下：该帧仍算作尚未取走，等待超过上限之后不再向它追加。
+    driven.frame(false);
+    let part = driven.sent_within(watcher.conn, EACH - 1);
+    watcher.frames.push(&part);
+    driven.pass(MOST_LATE);
+    driven.frame(false);
+    driven.pass(Duration::from_millis(1));
+    driven.frame(false);
+    assert_eq!(watcher.media(&mut driven).len(), 2);
+}
+
+#[test]
+fn pictures_that_arrive_together_do_not_count_as_time_fallen_behind() {
+    // 成批到达的各帧之间没有时间：为数再多也不致被跳过。
+    let (mut driven, mut watcher) = showing("webcodecs");
+    driven.frame(true);
+    driven.reported();
+    for _ in 0..500 {
+        driven.frame(false);
+    }
+    assert_eq!(watcher.media(&mut driven).len(), 501);
+    assert_eq!(driven.reported(), []);
+}
+
+#[test]
+fn pictures_that_arrive_together_wait_until_the_last_of_them_is_taken() {
+    let (mut driven, mut watcher) = showing("webcodecs");
+    driven.frame(true);
+    driven.reported();
+    assert_eq!(watcher.media(&mut driven).len(), 1);
+
+    // 同一时刻到达的两帧，它只取走前一帧：后一帧仍算作尚未取走，等待超过上限之后不再向它追加。
+    driven.frame(false);
+    driven.frame(false);
+    let first = driven.sent_within(watcher.conn, EACH);
+    watcher.frames.push(&first);
+    driven.pass(MOST_LATE);
+    driven.frame(false);
+    driven.pass(Duration::from_millis(1));
+    driven.frame(false);
+    assert_eq!(watcher.media(&mut driven).len(), 3);
 }
 
 #[test]

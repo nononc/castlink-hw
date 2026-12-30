@@ -26,9 +26,11 @@
 //! - 以分片的 MP4 播放的观众只能自关键帧起丢弃已播放的内容：有这样的观众时，相隔若干帧请求一个关键帧，
 //!   帧数按计划中每秒的帧数取四秒，不少于 [`KEYFRAME_EVERY`]。
 //! - 本次投屏的第一帧画面交给某个观众时，向上层报告一次进展。
-//! - 某个观众待发送的数据超过 [`MOST_UNSENT`] 时不再向它追加画面与声音，其余观众不受影响；
-//!   待发送的数据降到 [`RESUME_UNSENT`] 之后，它自下一个关键帧起继续接收。二者之间留有间隔：
-//!   在上限附近起伏的观众不致每次略低于上限即请求一个关键帧。
+//! - 某个观众待发送的数据超过 [`MOST_UNSENT`]、或它尚未取尽的最早一帧画面已等待超过 [`MOST_LATE`] 时，
+//!   不再向它追加画面与声音，其余观众不受影响；待发送的数据降到 [`RESUME_UNSENT`]、尚未取走的画面先后
+//!   相隔不超过 [`RESUME_LATE`] 之后，它自下一个关键帧起继续接收。上限与恢复的门限之间留有间隔：
+//!   在上限附近起伏的观众不致每次略低于上限即请求一个关键帧。字节数的上限约束所占的内存；
+//!   时长的上限约束画面落后的时长，与码率无关。
 //! - 声音逐段发给各个观众。接收端没有麦克风。
 //! - 观众的触控按画面内的比例交给上层；各个观众的触点合用一组编号。观众离开时，它尚未抬起的触点被取消。
 //! - 投屏期间会话下达新的计划时，画面没有变化的，配置与各个观众接收的进度均保留；有变化的，各个观众
@@ -85,6 +87,19 @@ pub const MOST_MESSAGE: usize = 16 * 1024;
 pub const MOST_UNSENT: usize = 4 * 1024 * 1024;
 /// 待发送的数据超过 [`MOST_UNSENT`] 的观众，待发送的数据降到不多于该字节数时才重新向它追加。
 pub const RESUME_UNSENT: usize = MOST_UNSENT / 2;
+/// 某个观众尚未取走的画面先后相隔的时长上限：尚未被它取尽的最早一帧画面已等待超过该时长时，不再向它追加。
+///
+/// 字节数的上限在码率较低时相当于很长的时长（码率为 8 Mbit/s 时 [`MOST_UNSENT`] 约合 4 秒）。
+/// 该上限长于无线链路上其他无线电占用射频所致的停顿（一两百毫秒），短暂的停顿因此不致向内容源请求关键帧；
+/// 接收页面在画面落后一秒有余时自行跳到最新的画面，更早的内容发给它也不再显示。
+pub const MOST_LATE: Duration = Duration::from_secs(1);
+/// 不再追加的观众，尚未取走的画面先后相隔不超过该时长时才重新向它追加。
+pub const RESUME_LATE: Duration = Duration::from_millis(500);
+/// 记录画面排入时刻的间隔：相隔不足该时长排入的各帧按其中最早一帧的时刻计，时长的计量因此精确到该间隔，
+/// 而为一个观众记录的时刻不多于 [`MOST_MARKS`] 个。
+const MARK_EVERY: Duration = Duration::from_millis(10);
+/// 为一个观众记录的时刻的个数上限：[`MOST_LATE`] 之内相隔 [`MARK_EVERY`] 的时刻。
+const MOST_MARKS: usize = 101;
 /// 同时处于按下状态的触点数上限，各个观众合计。
 pub const MOST_POINTERS: u8 = 10;
 /// 有观众以分片的 MP4 播放时，相隔至多该帧数请求一个关键帧；计划中每秒的帧数较高时取四秒的帧数。
@@ -226,8 +241,18 @@ struct Conn {
     unsent: Segments,
     /// 到该时刻关闭：读取请求与应答的期限，或观众没有消息的期限。
     until: Instant,
-    /// 某一帧画面到达时待发送的数据超过了 [`MOST_UNSENT`]，此后尚未降到 [`RESUME_UNSENT`]。
+    /// 某一帧画面到达时待发送的数据过多（见 [`Conn::behind`]），此后尚未降到恢复的门限。
     held: bool,
+    /// 已被下层取走的字节数。
+    taken: u64,
+    /// 尚未被取尽的各帧画面排入的时刻，先后相隔不少于 [`MARK_EVERY`]。
+    marks: VecDeque<Mark>,
+}
+
+/// 若干帧相继排入的画面：其中最早一帧排入的时刻，以及最后一帧的末尾在该连接发出的全部字节中的位置。
+struct Mark {
+    queued: Instant,
+    end: u64,
 }
 
 /// 浏览器接收端的状态机。
@@ -324,16 +349,47 @@ impl Conn {
         }
     }
 
-    /// 待发送的数据过多：不再向它追加画面与声音。超过 [`MOST_UNSENT`] 之后，降到 [`RESUME_UNSENT`] 才不再算作过多：
-    /// 在上限附近起伏的观众否则每次略低于上限即重新接收，并各请求一个关键帧。
-    fn behind(&self) -> bool {
+    /// 待发送的数据过多：不再向它追加画面与声音。待发送的字节数超过 [`MOST_UNSENT`]，或尚未取尽的最早一帧
+    /// 画面至 `now` 已等待超过 [`MOST_LATE`] 时如此；此后字节数降到 [`RESUME_UNSENT`]、尚未取走的画面先后
+    /// 相隔不超过 [`RESUME_LATE`] 才不再算作过多：在上限附近起伏的观众否则每次略低于上限即重新接收，
+    /// 并各请求一个关键帧。
+    fn behind(&self, now: Instant) -> bool {
         let unsent = self.unsent.bytes();
-        unsent > MOST_UNSENT || (self.held && unsent > RESUME_UNSENT)
+        let oldest = self.marks.front().map(|mark| mark.queued);
+        let newest = self.marks.back().map(|mark| mark.queued);
+        let since = |later: Instant| oldest.map(|oldest| later.saturating_duration_since(oldest));
+        let late = since(now).is_some_and(|waited| waited > MOST_LATE);
+        let spread = newest.and_then(since);
+        let spread = spread.is_some_and(|apart| apart > RESUME_LATE);
+        unsent > MOST_UNSENT || late || (self.held && (unsent > RESUME_UNSENT || spread))
     }
 
     /// 可以应答该观众的探询：待发送的数据没有过多，它也没有被告知结束。
-    fn answerable(&self) -> bool {
-        !self.behind() && self.viewer().is_some_and(|viewer| !viewer.closing)
+    fn answerable(&self, now: Instant) -> bool {
+        !self.behind(now) && self.viewer().is_some_and(|viewer| !viewer.closing)
+    }
+
+    /// 一帧画面已在 `now` 排入待发送的数据：记录它的时刻。
+    fn mark(&mut self, now: Instant) {
+        let end = self.taken + self.unsent.bytes() as u64;
+        match self.marks.back_mut() {
+            Some(mark) if now.saturating_duration_since(mark.queued) < MARK_EVERY => mark.end = end,
+            _ => self.marks.push_back(Mark { queued: now, end }),
+        }
+    }
+
+    /// 下层取走至多 `budget` 个字节：已被取尽的各帧画面不再记录。
+    fn take(&mut self, budget: usize, out: &mut Segments) {
+        let before = self.unsent.bytes();
+        self.unsent.transfer(budget, out);
+        self.taken += (before - self.unsent.bytes()) as u64;
+        while self
+            .marks
+            .front()
+            .is_some_and(|mark| mark.end <= self.taken)
+        {
+            self.marks.pop_front();
+        }
     }
 
     /// 追加一条文本消息。
@@ -652,7 +708,7 @@ impl Browser {
             Some(Inbound::Ready { decoder, view }) => self.ready(conn, decoder, view),
             Some(Inbound::Ping { asked }) => {
                 let visit = self.conns.get_mut(&conn);
-                if let Some(visit) = visit.filter(|visit| visit.answerable()) {
+                if let Some(visit) = visit.filter(|visit| visit.answerable(now)) {
                     visit.say(wire::pong(asked, micros(now)));
                 }
             }
@@ -682,7 +738,7 @@ impl Browser {
                     visit.until = now + SILENCE;
                     match message {
                         Message::Text(text) => self.told(now, conn, &text),
-                        Message::Ping(body) if visit.answerable() => {
+                        Message::Ping(body) if visit.answerable(now) => {
                             visit
                                 .unsent
                                 .push(websocket::header(Opcode::Pong, body.len()));
@@ -751,7 +807,7 @@ impl Browser {
     }
 
     /// 会话下达了一帧画面。
-    fn pictured(&mut self, frame: &VideoFrame) {
+    fn pictured(&mut self, now: Instant, frame: &VideoFrame) {
         let Some((config, _)) = &self.config else {
             return;
         };
@@ -780,7 +836,7 @@ impl Browser {
         let (sequence, decode_time) = (self.sequence, self.decode_time);
         let (mut delivered, mut segmented, mut starving) = (false, false, Vec::new());
         for (conn, visit) in &mut self.conns {
-            visit.held = visit.behind();
+            visit.held = visit.behind(now);
             let behind = visit.held;
             let Stage::Viewing(viewer) = &mut visit.stage else {
                 continue;
@@ -845,6 +901,7 @@ impl Browser {
             viewer.following = true;
             viewer.asked = false;
             delivered = true;
+            visit.mark(now);
         }
         if matches!(framed, Some(Some(_))) {
             self.sequence = self.sequence.wrapping_add(1);
@@ -866,29 +923,31 @@ impl Browser {
     }
 
     /// 会话下达了某一路上的一段声音。
-    fn sounded(&mut self, lane: Lane, data: &Bytes, received: Instant) {
+    fn sounded(&mut self, now: Instant, lane: Lane, data: &Bytes, received: Instant) {
         let Some(format) = *self.sounding.get(lane) else {
             return;
         };
         let head = wire::sound(micros(received), format, lane);
         for visit in self.conns.values_mut() {
             let watching = visit.viewer().is_some_and(Viewer::watching);
-            if watching && !visit.behind() {
+            if watching && !visit.behind(now) {
                 visit.send(&head, data.clone());
             }
         }
     }
 
     /// 会话下达的一项内容。没有计划时不处理。
-    fn content(&mut self, content: Content) {
+    fn content(&mut self, now: Instant, content: Content) {
         if self.plan.is_none() {
             return;
         }
         match content {
             Content::VideoConfig(config) => self.configured(config),
-            Content::Video(frame) => self.pictured(&frame),
+            Content::Video(frame) => self.pictured(now, &frame),
             Content::AudioStart { lane, format } => *self.sounding.get_mut(lane) = Some(format),
-            Content::Audio(audio) => self.sounded(audio.lane, &audio.data, audio.received),
+            Content::Audio(audio) => {
+                self.sounded(now, audio.lane, &audio.data, audio.received);
+            }
             Content::AudioStop { lane } => *self.sounding.get_mut(lane) = None,
             // 页面不压低音量；接收端没有麦克风。
             Content::Duck(_) | Content::MicrophoneOpen { .. } | Content::MicrophoneClose => {}
@@ -957,6 +1016,8 @@ impl Machine for Browser {
                         unsent: Segments::new(),
                         until: now + PATIENCE,
                         held: false,
+                        taken: 0,
+                        marks: VecDeque::new(),
                     };
                     self.conns.insert(conn, visit);
                 }
@@ -978,7 +1039,7 @@ impl Machine for Browser {
             }
             Input::Below(Notice::Closed { conn }) => self.gone(now, conn),
             Input::Above(SinkRequest::Start(plan)) => self.start(plan),
-            Input::Above(SinkRequest::Content(content)) => self.content(content),
+            Input::Above(SinkRequest::Content(content)) => self.content(now, content),
             Input::Above(SinkRequest::Stop(_)) => self.stop(now),
             Input::Below(Notice::Connected { .. } | Notice::ConnectFailed { .. }) | Input::Tick => {
             }
@@ -1001,7 +1062,7 @@ impl Machine for Browser {
         let Some(visit) = self.conns.get_mut(&lane) else {
             return;
         };
-        visit.unsent.transfer(budget, out);
+        visit.take(budget, out);
         let finished = match &visit.stage {
             Stage::Answering => true,
             Stage::Viewing(viewer) => viewer.closing,
@@ -1018,7 +1079,8 @@ impl Machine for Browser {
     }
 
     /// 连接数与观众的个数不超出上限；触点的编号不重复；计划只在已报告能力期间存在；有观众时已报告能力；
-    /// 只有在看的观众被告知过格式；等待观众返回的计时只在已报告能力且没有观众时存在。
+    /// 只有在看的观众被告知过格式；等待观众返回的计时只在已报告能力且没有观众时存在；
+    /// 为各个观众记录的画面排入的时刻不超出上限、先后有序，所指的各帧均尚未被取尽。
     fn check(&self) -> Result<(), String> {
         let viewers = || self.conns.values().filter_map(Conn::viewer);
         if self.conns.len() > MOST_CONNECTIONS || viewers().count() > MOST_VIEWERS {
@@ -1045,6 +1107,20 @@ impl Machine for Browser {
         if self.leaving_at.is_some() && (!self.offered || self.viewers() > 0) {
             return Err(String::from("没有报告能力或仍有观众，却在等待观众返回"));
         }
+        for visit in self.conns.values() {
+            let sent = visit.taken + visit.unsent.bytes() as u64;
+            let pairs = visit.marks.iter().zip(visit.marks.iter().skip(1));
+            let ordered = |(earlier, later): (&Mark, &Mark)| {
+                earlier.queued < later.queued && earlier.end < later.end
+            };
+            let within = |mark: &Mark| visit.taken < mark.end && mark.end <= sent;
+            let sound = pairs.clone().all(ordered) && visit.marks.iter().all(within);
+            if visit.marks.len() > MOST_MARKS || !sound {
+                return Err(String::from(
+                    "为观众记录的画面排入的时刻超出上限或与待发送的数据不符",
+                ));
+            }
+        }
         Ok(())
     }
 }
@@ -1066,6 +1142,8 @@ mod tests {
             unsent: Segments::new(),
             until: Instant::ORIGIN,
             held: false,
+            taken: 0,
+            marks: VecDeque::new(),
         }
     }
 
@@ -1197,5 +1275,46 @@ mod tests {
             .conns
             .insert(ConnId(1), conn(Stage::Viewing(viewer(true))));
         assert_eq!(broken(&unoffered), waiting);
+    }
+
+    /// 一条连接：已被取走 `taken` 个字节，另有 `waiting` 个字节待发送，各帧画面的末尾位于 `ends`，
+    /// 排入的时刻依次相隔 [`MARK_EVERY`]。
+    fn marked(taken: u64, waiting: usize, ends: impl IntoIterator<Item = u64>) -> Browser {
+        let mut visit = conn(Stage::Reading(Reader::new()));
+        visit.taken = taken;
+        visit.unsent.push(Bytes::from(alloc::vec![0; waiting]));
+        for (nth, end) in (0..).zip(ends) {
+            let queued = Instant::ORIGIN + MARK_EVERY * nth;
+            visit.marks.push_back(Mark { queued, end });
+        }
+        let mut browser = browser();
+        browser.conns.insert(ConnId(1), visit);
+        browser
+    }
+
+    #[test]
+    fn recorded_times_that_are_too_many_or_do_not_match_the_unsent_data_do_not_pass() {
+        fn marks(browser: &mut Browser) -> &mut VecDeque<Mark> {
+            let visit = browser.conns.get_mut(&ConnId(1)).expect("有该连接");
+            &mut visit.marks
+        }
+        let wrong = "为观众记录的画面排入的时刻超出上限或与待发送的数据不符";
+        let most = u64::try_from(MOST_MARKS).expect("很小");
+
+        let mut many = marked(0, MOST_MARKS + 1, 1..=most + 1);
+        assert_eq!(broken(&many), wrong);
+        marks(&mut many).pop_back();
+        assert_eq!(many.check(), Ok(()), "恰为上限");
+
+        let mut together = marked(0, 2, [1, 2]);
+        assert_eq!(together.check(), Ok(()));
+        let recorded = marks(&mut together);
+        recorded[1].queued = recorded[0].queued;
+        assert_eq!(broken(&together), wrong, "两个时刻相同");
+
+        assert_eq!(broken(&marked(0, 2, [2, 2])), wrong, "两帧的末尾相同");
+        assert_eq!(broken(&marked(5, 2, [5, 6])), wrong, "所指的一帧已被取尽");
+        assert_eq!(marked(5, 2, [6, 7]).check(), Ok(()));
+        assert_eq!(broken(&marked(5, 2, [6, 8])), wrong, "所指的一帧尚未排入");
     }
 }
