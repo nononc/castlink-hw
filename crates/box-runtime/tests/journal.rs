@@ -292,3 +292,53 @@ fn each_event_of_the_session_is_told_in_one_sentence() {
         assert_eq!(event(&Event::Ready { side, ready }), None);
     }
 }
+
+#[test]
+fn how_far_the_host_has_come_on_the_pairing_service_is_told_line_by_line() {
+    use box_runtime::cable::describe;
+    use link_lockdown::device::{Outcome, Preflight, Step};
+
+    assert_eq!(describe(&Preflight::default()), [] as [&str; 0]);
+
+    let began = "配对服务：车机一侧的主机开始核对转接盒";
+    let steps = [
+        (Step::Type, "询问服务的类型"),
+        (Step::Session, "开始会话"),
+        (Step::Version, "读取系统的版本"),
+        (Step::HostId, "写入主机的标识"),
+        (Step::Key, "读取设备的公钥"),
+        (Step::Pair, "配对"),
+        (Step::Validate, "核对配对"),
+        (Step::Other, "其他请求"),
+    ];
+    for (step, name) in steps {
+        let reached = Preflight {
+            round: 1,
+            reached: Some(step),
+            outcome: None,
+        };
+        let line = format!("配对服务：主机进行到「{name}」");
+        assert_eq!(describe(&reached), [began, line.as_str()]);
+    }
+
+    let outcomes = [
+        (
+            Outcome::Passed,
+            "配对服务：核对通过，转接盒接受了主机的配对或会话",
+        ),
+        (Outcome::Left, "配对服务：主机在核对通过之前断开了连接"),
+        (
+            Outcome::Refused,
+            "配对服务：主机的请求无法读出，或主机不取走应答，转接盒关闭了连接",
+        ),
+    ];
+    for (outcome, line) in outcomes {
+        // 第一个请求即无法读出时没有进行到任何一步：只有开始与结束两行。
+        let ended = Preflight {
+            round: 3,
+            reached: None,
+            outcome: Some(outcome),
+        };
+        assert_eq!(describe(&ended), [began, line]);
+    }
+}

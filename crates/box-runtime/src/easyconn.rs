@@ -187,6 +187,10 @@ impl Facing for Wired {
     fn sink(&self) -> &Sink {
         self.upper()
     }
+
+    fn cable(&self) -> Option<&Tethered> {
+        Some(self.lower())
+    }
 }
 
 impl<N, S> Facing for Reaching<N, S>

@@ -14,10 +14,12 @@ use box_model::video::Codec;
 use box_ports::{Port, Reactor};
 use box_types::bonding::Bonding;
 use box_types::{Both, Boundary, Control, Either, Instant, Machine, Never, NoticeOf, RequestOf};
+use link_lockdown::device::Preflight;
 use proto_carplay::audio::Codec as Coding;
 use proto_carplay::receiver::Receiver;
 use proto_carplay::streams::{Microphone, Opened};
 
+use crate::cable::{self, Tethered};
 use crate::console::{Change, Consoled, Managed};
 use crate::discovery::{self, Discoverable};
 use crate::driver::Driver;
@@ -394,6 +396,11 @@ pub struct Noticed<K, P = ()> {
     heard: Vec<Opened>,
     /// 本次投屏之内关于声音已经给出的各行。
     voiced: Vec<String>,
+    /// 车机经 USB 线缆接入的次数。
+    attachments: u32,
+    preflight: Preflight,
+    /// 车机本次接入之内关于配对服务已经给出的各行。
+    checked: Vec<String>,
 }
 
 /// 一侧的了解有变化时，关于该侧的对端尚未给出的各行：`known` 是上一次查看时的了解，`told` 是已经给出的各行。
@@ -406,9 +413,10 @@ fn learned<T: Telling>(telling: &T, known: &mut T::Known, told: &mut Vec<String>
 }
 
 impl<K: Clone + PartialEq, P: Clone + PartialEq> Noticed<K, P> {
-    /// 自上一次查看以来，关于车机与手机新得知的内容（见 [`Telling::told`]）与手机已打开的各路声音的变化
-    /// （见 [`sounds`]），逐行说明。关于车机或手机的一行，内容相同的只给出一次；关于声音的一行，
-    /// 内容相同的在一次投屏之内只给出一次。
+    /// 自上一次查看以来，关于车机与手机新得知的内容（见 [`Telling::told`]）、车机一侧的主机在配对服务上的核对
+    /// （见 [`cable::describe`]）与手机已打开的各路声音的变化（见 [`sounds`]），逐行说明。
+    /// 关于车机或手机的一行，内容相同的只给出一次；关于配对服务的一行，内容相同的在车机经线缆的一次接入之内
+    /// 只给出一次；关于声音的一行，内容相同的在一次投屏之内只给出一次。
     ///
     /// 得知新的一次投屏已经开始时，该次查看不说明声音：已打开的各路声音自下一次查看起重新说明，
     /// 其时投屏开始的事件已经交给调用方。各项均没有变化时没有任何一行：只是逐项比较，不分配内存。
@@ -426,6 +434,9 @@ impl<K: Clone + PartialEq, P: Clone + PartialEq> Noticed<K, P> {
             &mut self.phone,
             &mut self.introduced,
         ));
+        if let Some(cable) = car.cable() {
+            news.extend(self.preflight(cable));
+        }
         let projections = assembled.upper().projections();
         if projections != self.projections {
             self.projections = projections;
@@ -437,6 +448,21 @@ impl<K: Clone + PartialEq, P: Clone + PartialEq> Noticed<K, P> {
             news.extend(self.sounds(receiver));
         }
         news
+    }
+
+    /// 主机在配对服务上的核对有进展时，关于配对服务在车机本次接入之内尚未给出的各行。
+    fn preflight(&mut self, cable: &Tethered) -> Vec<String> {
+        let attachments = cable.lower().attachments();
+        if attachments != self.attachments {
+            self.attachments = attachments;
+            self.checked.clear();
+        }
+        let now = cable.upper().preflight();
+        if now == self.preflight {
+            return Vec::new();
+        }
+        self.preflight = now;
+        unsaid(cable::describe(&now), &mut self.checked)
     }
 
     /// 手机已打开的各路声音有变化时，关于声音在本次投屏之内尚未给出的各行。

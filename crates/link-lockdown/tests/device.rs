@@ -8,7 +8,9 @@ use box_sim::Rng;
 use box_types::stream::{ConnId, ConnectRequest, Notice, Request};
 use box_types::{Input, Instant, Machine, Output, OutputOf, Segments, Strict};
 use bytes::{Bytes, BytesMut};
-use link_lockdown::device::{Device, MAX_CONNECTIONS, MAX_REQUEST, MOST_UNSENT, PRODUCT_VERSION};
+use link_lockdown::device::{
+    Device, Outcome, Preflight, Step, MAX_CONNECTIONS, MAX_REQUEST, MOST_UNSENT, PRODUCT_VERSION,
+};
 use link_lockdown::key::{PublicKey, MODULUS};
 use link_lockdown::plist::{self, Value};
 use link_lockdown::wire::PORT;
@@ -421,6 +423,153 @@ fn a_closed_connection_is_forgotten_and_not_reported_above() {
     assert_eq!(device.inner().serving(), 0);
     // 该编号此后不属于配对服务：其上的数据来自上层。
     assert_eq!(pull(&mut device, 1, 100, b"above"), b"above");
+}
+
+/// 主机断开连接 `conn`：配对服务的连接断开时没有任何动作。
+fn closed(device: &mut Strict<Device>, conn: u32) {
+    let conn = ConnId(conn);
+    device.handle(NOW, Input::Below(Notice::Closed { conn }));
+    assert_eq!(outputs(device), []);
+}
+
+/// 连接 `conn` 上到达一个请求之后，主机的核对进行到何处。
+fn reached(device: &mut Strict<Device>, conn: u32, body: &[u8]) -> Preflight {
+    assert_eq!(receive(device, conn, &framed(body)), []);
+    device.inner().preflight()
+}
+
+#[test]
+fn how_far_the_host_has_come_is_kept_step_by_step_until_it_pairs() {
+    let mut device = listening();
+    accept(&mut device, 1);
+    // 连接建立而尚无请求时，没有可以说明的内容。
+    assert_eq!(device.inner().preflight(), Preflight::default());
+
+    let value = string("Value", "3F2504E0-4F89-41D3-9A0C-0305E82C3301");
+    let buid = format!("{}{value}", string("Key", "UntrustedHostBUID"));
+    let steps = [
+        (request("QueryType", ""), Step::Type),
+        (
+            request("GetValue", &string("Key", "ProductVersion")),
+            Step::Version,
+        ),
+        (request("SetValue", &buid), Step::HostId),
+        (
+            request("GetValue", &string("Key", "DevicePublicKey")),
+            Step::Key,
+        ),
+        (
+            request("GetValue", &string("Key", "WiFiAddress")),
+            Step::Other,
+        ),
+    ];
+    for (body, step) in steps {
+        let expected = Preflight {
+            round: 1,
+            reached: Some(step),
+            outcome: None,
+        };
+        assert_eq!(reached(&mut device, 1, &body), expected, "{step:?}");
+        replies(&mut device, 1);
+    }
+
+    let paired = Preflight {
+        round: 1,
+        reached: Some(Step::Pair),
+        outcome: Some(Outcome::Passed),
+    };
+    assert_eq!(reached(&mut device, 1, &support::pair()), paired);
+    // 通过之后主机断开连接：结果不变。
+    closed(&mut device, 1);
+    assert_eq!(device.inner().preflight(), paired);
+}
+
+#[test]
+fn starting_a_session_or_validating_the_pairing_passes_the_check_as_well() {
+    for (name, step) in [
+        ("StartSession", Step::Session),
+        ("ValidatePair", Step::Validate),
+    ] {
+        let mut device = listening();
+        accept(&mut device, 1);
+
+        let expected = Preflight {
+            round: 1,
+            reached: Some(step),
+            outcome: Some(Outcome::Passed),
+        };
+        assert_eq!(reached(&mut device, 1, &request(name, "")), expected);
+        // 此后的请求不改变结果。
+        let later = Preflight {
+            reached: Some(Step::Other),
+            ..expected
+        };
+        assert_eq!(reached(&mut device, 1, &request("StopSession", "")), later);
+    }
+}
+
+#[test]
+fn a_host_that_hangs_up_before_passing_is_recorded_as_having_left() {
+    let mut device = listening();
+    accept(&mut device, 1);
+    accept(&mut device, 2);
+    reached(&mut device, 1, &request("QueryType", ""));
+
+    // 没有提出过请求的连接断开时，记录不变。
+    closed(&mut device, 2);
+    assert_eq!(device.inner().preflight().outcome, None);
+
+    closed(&mut device, 1);
+    let left = Preflight {
+        round: 1,
+        reached: Some(Step::Type),
+        outcome: Some(Outcome::Left),
+    };
+    assert_eq!(device.inner().preflight(), left);
+}
+
+#[test]
+fn a_connection_the_device_closes_is_recorded_as_refused() {
+    let mut device = listening();
+    accept(&mut device, 1);
+    reached(&mut device, 1, &request("QueryType", ""));
+    receive(&mut device, 1, &framed(b"garbage"));
+    let refused = Preflight {
+        round: 1,
+        reached: Some(Step::Type),
+        outcome: Some(Outcome::Refused),
+    };
+    assert_eq!(device.inner().preflight(), refused);
+
+    // 第一个请求即无法读出的连接同样计为一条：没有进行到任何一步。
+    accept(&mut device, 2);
+    receive(&mut device, 2, &framed(b"garbage"));
+    let unread = Preflight {
+        round: 2,
+        reached: None,
+        outcome: Some(Outcome::Refused),
+    };
+    assert_eq!(device.inner().preflight(), unread);
+}
+
+#[test]
+fn the_record_starts_over_with_each_connection_that_asks() {
+    let mut device = listening();
+    accept(&mut device, 1);
+    reached(&mut device, 1, &support::pair());
+    accept(&mut device, 2);
+    // 新的连接提出请求之前，记录仍属于此前的连接。
+    assert_eq!(device.inner().preflight().round, 1);
+
+    let again = Preflight {
+        round: 2,
+        reached: Some(Step::Type),
+        outcome: None,
+    };
+    assert_eq!(reached(&mut device, 2, &request("QueryType", "")), again);
+    // 记录不再属于此前的连接：它断开时记录不变。
+    closed(&mut device, 1);
+    assert_eq!(device.inner().preflight(), again);
 }
 
 /// 发来 `bytes` 之后连接被关闭，没有应答，此后不再占用名额。

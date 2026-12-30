@@ -91,4 +91,8 @@ impl Facing for Wired {
     fn sink(&self) -> &Sink {
         self.upper()
     }
+
+    fn cable(&self) -> Option<&Tethered> {
+        Some(self.lower())
+    }
 }

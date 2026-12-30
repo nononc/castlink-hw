@@ -15,6 +15,7 @@ use box_session::{assemble, Assembled};
 use box_supervisor::Together;
 use box_types::{Beside, Machine, Stack};
 
+use crate::cable::Tethered;
 use crate::facing::Facing;
 
 /// 浏览器接收端的状态机及其设定。
@@ -58,5 +59,9 @@ where
 
     fn sink(&self) -> &K::Sink {
         self.lower().left().sink()
+    }
+
+    fn cable(&self) -> Option<&Tethered> {
+        self.lower().left().cable()
     }
 }

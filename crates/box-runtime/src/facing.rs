@@ -4,6 +4,8 @@ use box_model::endpoint::{SinkEnd, SourceEnd};
 use box_types::Machine;
 use proto_carplay::receiver::Receiver;
 
+use crate::cable::Tethered;
+
 /// 对对端扮演另一方的状态机（对车机扮演手机的，或对手机扮演车机的）：它对对端的了解可以逐行说明。
 pub trait Telling {
     /// 对对端的了解。没有对端接入时是它的默认值。
@@ -40,6 +42,12 @@ pub trait Facing: Machine<Up = SinkEnd> {
 
     /// 其中对车机扮演手机的状态机，供查看它对车机的了解。
     fn sink(&self) -> &Self::Sink;
+
+    /// 车机经 USB 线缆接入时，线缆上的设备一侧，供查看车机一侧的主机在配对服务上的核对进行到何处。
+    /// 车机不经线缆接入时没有。
+    fn cable(&self) -> Option<&Tethered> {
+        None
+    }
 }
 
 /// 朝手机的一侧的各种组装：其中对手机扮演车机的状态机可供查看。

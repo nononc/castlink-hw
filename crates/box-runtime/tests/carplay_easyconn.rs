@@ -1579,6 +1579,67 @@ fn the_host_of_the_car_pairs_with_the_box_first_and_only_starts_a_session_when_i
     );
 }
 
+/// 各行中说明配对服务的几行。
+fn about_pairing(told: &[String]) -> Vec<&str> {
+    let lines = told.iter().map(String::as_str);
+    lines
+        .filter(|line| line.starts_with("配对服务："))
+        .collect()
+}
+
+#[test]
+fn how_far_the_host_of_the_car_has_come_is_told_for_the_run_log_once_each_time_it_attaches() {
+    let mut sim = Sim::new(23);
+    let at = Sim::nth_address(0);
+    let ports = Beside::new(
+        Beside::new(Passthrough::new(), shelved()),
+        Cable::new(CABLE),
+    );
+    let source = receiver::Receiver::new(carplay(), paired());
+    let converting = assemble(source, easyconn::wired(MATERIAL, easyconn()));
+    let boxed: box_sim::Node<Stack<WiredPorts, _>> = sim.add_node(
+        "box",
+        Stack::new(ports, supervise(converting, Policy::default())),
+    );
+    let car = sim.add_node("car", plugged(at));
+    let phone = sim.add_node("phone", phone(at));
+    let mut noticed = Noticed::default();
+
+    // 主机接入之前没有关于配对服务的行。
+    assert_eq!(noting(&mut sim, boxed, &mut noticed, 100), [] as [&str; 0]);
+
+    // 主机与转接盒配对：开始、查看时主机所在的各步、通过各说明一次。每隔 10 毫秒查看一次，
+    // 两次查看之间经过的各步不逐一说明。
+    sim.command(car, CarCommand::Arrive);
+    sim.command(phone, PhoneCommand::Join);
+    let told = noting(&mut sim, boxed, &mut noticed, 2_000);
+    assert_eq!(
+        about_pairing(&told),
+        [
+            "配对服务：车机一侧的主机开始核对转接盒",
+            "配对服务：主机进行到「读取设备的公钥」",
+            "配对服务：主机进行到「配对」",
+            "配对服务：核对通过，转接盒接受了主机的配对或会话",
+        ]
+    );
+
+    // 线缆被拔出又接入：主机凭保存的配对记录只开始会话，各行在该次接入之内重新说明。
+    let cable = sim.links().into_iter().find(|link| link.port == CABLE);
+    sim.reset_link(cable.expect("线缆已接通").id);
+    noting(&mut sim, boxed, &mut noticed, 1_000);
+    sim.command(car, CarCommand::Arrive);
+    sim.command(phone, PhoneCommand::Join);
+    let told = noting(&mut sim, boxed, &mut noticed, 10_000);
+    assert_eq!(
+        about_pairing(&told),
+        [
+            "配对服务：车机一侧的主机开始核对转接盒",
+            "配对服务：主机进行到「开始会话」",
+            "配对服务：核对通过，转接盒接受了主机的配对或会话",
+        ]
+    );
+}
+
 #[test]
 fn the_box_recovers_after_damaged_data_and_cut_connections_on_the_usb_cable() {
     suite::disturbed(phone, plugged, wired);

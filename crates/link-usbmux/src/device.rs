@@ -345,11 +345,17 @@ impl Link {
 pub struct Device {
     upper: Upper,
     link: Option<Link>,
+    attachments: u32,
 }
 
 impl Device {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// 管道至今成为可用的次数：主机每接入一次加一。
+    pub fn attachments(&self) -> u32 {
+        self.attachments
     }
 
     /// 管道不再可用：上层的每条连接均关闭。
@@ -371,6 +377,7 @@ impl Machine for Device {
             (Input::Below(usb::Notice::Enabled), _) => {
                 self.unplug();
                 self.link = Some(Link::new());
+                self.attachments = self.attachments.wrapping_add(1);
             }
             (Input::Below(usb::Notice::Disabled), _) => self.unplug(),
             (Input::Above(Request::Listen { port }), _) => {

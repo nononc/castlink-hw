@@ -649,6 +649,21 @@ fn a_host_that_keeps_asking_for_the_version_without_taking_the_answers_is_asked_
 }
 
 #[test]
+fn each_time_the_pipes_become_usable_counts_as_one_attachment() {
+    let mut driven = Driven::new();
+    assert_eq!(driven.device.inner().attachments(), 0);
+
+    driven.feed(Input::Below(usb::Notice::Enabled));
+    driven.receive(&version_request(2));
+    assert_eq!(driven.device.inner().attachments(), 1);
+
+    driven.feed(Input::Below(usb::Notice::Disabled));
+    assert_eq!(driven.device.inner().attachments(), 1);
+    driven.feed(Input::Below(usb::Notice::Enabled));
+    assert_eq!(driven.device.inner().attachments(), 2);
+}
+
+#[test]
 fn the_layer_above_cannot_connect_outwards() {
     let mut driven = Driven::ready();
     let request = ConnectRequest(4);

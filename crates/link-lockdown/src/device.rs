@@ -21,6 +21,9 @@
 //!
 //! 主机因此无须使用者确认即完成配对，此后不建立加密的会话即可连接设备上的其他端口。
 //!
+//! 主机的核对进行到何处可供查看（[`Device::preflight`]）：最近一条提出请求的连接上，主机最近的请求属于哪一步，
+//! 以及该连接上的核对如何结束。设备一侧接受配对、核对配对或开始会话时，认定核对通过。
+//!
 //! 数据来自对端，占用的内存有上限：同时办理的连接至多 [`MAX_CONNECTIONS`] 条，已满时新建立的连接
 //! 取代最早的一条；一个请求的正文至多 [`MAX_REQUEST`] 字节；一条连接上尚未被取走的应答至多
 //! [`MOST_UNSENT`] 字节。请求超出上限、无法读出，或主机不取走应答而接连请求时，该连接被关闭。
@@ -49,10 +52,81 @@ pub const MOST_UNSENT: usize = 16 * 1024;
 /// 向主机报告的系统版本。主版本不低于 7 的设备，主机按无须预先建立会话的方式配对。
 pub const PRODUCT_VERSION: &str = "17.0";
 
+/// 主机的请求所属的步骤。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Step {
+    /// 询问服务的类型。
+    Type,
+    /// 开始会话。
+    Session,
+    /// 读取系统的版本。
+    Version,
+    /// 写入主机的标识。
+    HostId,
+    /// 读取设备的公钥。
+    Key,
+    /// 配对。
+    Pair,
+    /// 核对配对。
+    Validate,
+    /// 其余的请求。
+    Other,
+}
+
+impl Step {
+    fn of(request: &message::Request) -> Step {
+        let value = match (request.domain, request.key.map(Name::as_str)) {
+            (false, Some(key)) => Some(key),
+            _ => None,
+        };
+        match (request.name.as_str(), value) {
+            (message::QUERY_TYPE, _) => Step::Type,
+            (message::START_SESSION, _) => Step::Session,
+            (message::GET_VALUE, Some(message::PRODUCT_VERSION)) => Step::Version,
+            (message::SET_VALUE, Some(message::UNTRUSTED_HOST_BUID)) => Step::HostId,
+            (message::GET_VALUE, Some(message::DEVICE_PUBLIC_KEY)) => Step::Key,
+            (message::PAIR, _) => Step::Pair,
+            (message::VALIDATE_PAIR, _) => Step::Validate,
+            _ => Step::Other,
+        }
+    }
+
+    /// 设备一侧对该步骤的应答使主机的核对通过。
+    fn passes(self) -> bool {
+        matches!(self, Step::Session | Step::Pair | Step::Validate)
+    }
+}
+
+/// 一条连接上的核对如何结束。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Outcome {
+    /// 设备一侧接受了配对、核对配对或开始会话。
+    Passed,
+    /// 主机在核对通过之前断开了连接。
+    Left,
+    /// 请求超出上限、无法读出，或主机不取走应答：设备一侧关闭了连接。
+    Refused,
+}
+
+/// 主机的核对进行到何处。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Preflight {
+    /// 至今提出过请求的连接的条数。以下两项属于其中最近的一条。
+    pub round: u32,
+    /// 主机最近的请求所属的步骤。第一个请求即无法读出时没有。
+    pub reached: Option<Step>,
+    /// 核对如何结束。尚未结束时没有。
+    pub outcome: Option<Outcome>,
+}
+
 struct Conn {
     id: ConnId,
     decoder: Decoder,
     unsent: Segments,
+    /// 主机在该连接上最近的请求所属的步骤。
+    reached: Option<Step>,
+    /// 该连接上的核对已通过。
+    passed: bool,
 }
 
 /// 配对服务设备一侧的状态机。
@@ -61,34 +135,31 @@ pub struct Device {
     key: PublicKey,
     /// 正在办理的各条连接，最早建立的在前。
     conns: Vec<Conn>,
+    preflight: Preflight,
+    /// `preflight` 所说明的连接。
+    checking: Option<ConnId>,
 }
 
-/// 对一个请求的应答，连同长度。
-fn answer(request: &message::Request, key: &PublicKey) -> Option<Bytes> {
+/// 对一个请求的应答，连同长度。`step` 是该请求所属的步骤。
+fn answer(request: &message::Request, step: Step, key: &PublicKey) -> Option<Bytes> {
     let mut reply = Writer::new();
     reply.string(message::REQUEST, request.name.as_str());
     if let Some(key) = request.key {
         reply.string(message::KEY, key.as_str());
     }
-    let value = match (request.domain, request.key.map(Name::as_str)) {
-        (false, Some(key)) => Some(key),
-        _ => None,
-    };
-    match request.name.as_str() {
-        message::QUERY_TYPE => reply.string(message::TYPE, message::LOCKDOWN),
-        message::GET_VALUE => match value {
-            Some(message::PRODUCT_VERSION) => reply.string(message::VALUE, PRODUCT_VERSION),
-            Some(message::DEVICE_PUBLIC_KEY) => reply.data(message::VALUE, key.pem()),
-            _ => reply.string(message::ERROR, message::MISSING_VALUE),
+    match step {
+        Step::Type => reply.string(message::TYPE, message::LOCKDOWN),
+        Step::Version => reply.string(message::VALUE, PRODUCT_VERSION),
+        Step::Key => reply.data(message::VALUE, key.pem()),
+        Step::Session => reply.boolean(message::ENABLE_SESSION_SSL, false),
+        Step::HostId | Step::Pair | Step::Validate => &mut reply,
+        Step::Other => match request.name.as_str() {
+            message::GET_VALUE => reply.string(message::ERROR, message::MISSING_VALUE),
+            message::SET_VALUE => reply.string(message::ERROR, message::SET_PROHIBITED),
+            message::STOP_SESSION => &mut reply,
+            message::START_SERVICE => reply.string(message::ERROR, message::INVALID_SERVICE),
+            _ => reply.string(message::ERROR, message::INVALID_REQUEST),
         },
-        message::SET_VALUE => match value {
-            Some(message::UNTRUSTED_HOST_BUID) => &mut reply,
-            _ => reply.string(message::ERROR, message::SET_PROHIBITED),
-        },
-        message::START_SESSION => reply.boolean(message::ENABLE_SESSION_SSL, false),
-        message::PAIR | message::VALIDATE_PAIR | message::STOP_SESSION => &mut reply,
-        message::START_SERVICE => reply.string(message::ERROR, message::INVALID_SERVICE),
-        _ => reply.string(message::ERROR, message::INVALID_REQUEST),
     };
     wire::frame(&reply.finish())
 }
@@ -103,12 +174,15 @@ impl Conn {
                 Ok(None) => return true,
                 Err(_) => return false,
             };
-            let reply = message::Request::parse(&body)
-                .ok()
-                .and_then(|request| answer(&request, key));
-            match reply {
+            let Ok(request) = message::Request::parse(&body) else {
+                return false;
+            };
+            let step = Step::of(&request);
+            self.reached = Some(step);
+            match answer(&request, step, key) {
                 Some(reply) if self.unsent.bytes() + reply.len() <= MOST_UNSENT => {
                     self.unsent.push(reply);
+                    self.passed |= step.passes();
                 }
                 _ => return false,
             }
@@ -123,6 +197,34 @@ impl Device {
             outputs: VecDeque::from([Output::Below(Request::Listen { port: PORT })]),
             key,
             conns: Vec::new(),
+            preflight: Preflight::default(),
+            checking: None,
+        }
+    }
+
+    /// 主机的核对进行到何处。
+    pub fn preflight(&self) -> Preflight {
+        self.preflight
+    }
+
+    /// 连接 `conn` 上办理过一段字节之后，记录主机的核对进行到何处。`kept` 为假时该连接已被关闭。
+    /// 该连接尚未提出过完整的请求、也没有被关闭时不作记录。
+    fn checked(&mut self, conn: ConnId, reached: Option<Step>, passed: bool, kept: bool) {
+        if reached.is_none() && kept {
+            return;
+        }
+        if self.checking != Some(conn) {
+            self.checking = Some(conn);
+            self.preflight = Preflight {
+                round: self.preflight.round.wrapping_add(1),
+                ..Preflight::default()
+            };
+        }
+        self.preflight.reached = reached;
+        if !kept {
+            self.preflight.outcome = Some(Outcome::Refused);
+        } else if passed {
+            self.preflight.outcome = Some(Outcome::Passed);
         }
     }
 
@@ -146,6 +248,8 @@ impl Device {
             id: conn,
             decoder: Decoder::new(MAX_REQUEST),
             unsent: Segments::new(),
+            reached: None,
+            passed: false,
         });
     }
 
@@ -156,10 +260,13 @@ impl Device {
             } => self.accepted(conn),
             Notice::Data { conn, bytes } => match self.position(conn) {
                 Some(index) => {
-                    let kept = self
-                        .conns
-                        .get_mut(index)
-                        .is_some_and(|state| state.received(bytes, &self.key));
+                    let key = &self.key;
+                    let state = self.conns.get_mut(index);
+                    let (kept, reached, passed) = state.map_or((false, None, false), |state| {
+                        let kept = state.received(bytes, key);
+                        (kept, state.reached, state.passed)
+                    });
+                    self.checked(conn, reached, passed, kept);
                     if !kept {
                         self.conns.remove(index);
                         self.outputs
@@ -174,6 +281,9 @@ impl Device {
             Notice::Closed { conn } => match self.position(conn) {
                 Some(index) => {
                     self.conns.remove(index);
+                    if self.checking == Some(conn) && self.preflight.outcome.is_none() {
+                        self.preflight.outcome = Some(Outcome::Left);
+                    }
                 }
                 None => self.outputs.push_back(Output::Above(notice)),
             },
