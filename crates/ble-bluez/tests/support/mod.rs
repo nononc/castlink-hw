@@ -149,6 +149,35 @@ impl Bus {
             .expect("可以构造信号");
         self.sends(&signal);
     }
+
+    /// 总线转来一条信号，发出它的一方在总线上的名称是 `sender`。
+    pub fn emits_from<B>(
+        &mut self,
+        sender: &str,
+        path: &str,
+        interface: &str,
+        member: &str,
+        body: &B,
+    ) where
+        B: serde::Serialize + DynamicType,
+    {
+        let signal = Message::signal(path, interface, member).sender(sender);
+        let signal = signal.build(body).expect("可以构造信号");
+        self.sends(&signal);
+    }
+
+    /// 总线告知名称 `name` 的持有者由 `old` 变为 `new`；`sender` 是发出该信号的一方，总线自身是
+    /// `org.freedesktop.DBus`。
+    pub fn renames(&mut self, sender: &str, name: &str, old: &str, new: &str) {
+        let (path, interface) = ("/org/freedesktop/DBus", "org.freedesktop.DBus");
+        self.emits_from(
+            sender,
+            path,
+            interface,
+            "NameOwnerChanged",
+            &(name, old, new),
+        );
+    }
 }
 
 /// 消息的路径、接口与方法（或信号）名。

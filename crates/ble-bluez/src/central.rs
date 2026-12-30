@@ -10,7 +10,6 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::io;
-use std::num::NonZeroU32;
 use std::time::{Duration, Instant};
 
 use ble_central::{Backend, Event};
@@ -20,6 +19,7 @@ use bytes::{Bytes, BytesMut};
 use zbus::message::{Message, Type};
 use zbus::{DynamicType, OwnedObjectPath, OwnedVariant, Variant};
 
+use crate::calls::{renamed, Calls};
 use crate::dbus::Dbus;
 
 /// 一次调用等待应答的时限。
@@ -123,14 +123,6 @@ impl Role {
     }
 }
 
-/// 一条尚未得到应答的调用。
-struct Call {
-    serial: NonZeroU32,
-    role: Role,
-    /// 至迟此刻须有应答。
-    deadline: Instant,
-}
-
 /// 所查找服务下的一条特征。
 struct Found {
     uuid: Uuid,
@@ -209,7 +201,7 @@ pub struct Bluez<H> {
     shunned: Vec<(String, Instant)>,
     /// 尚未得到应答的调用。步骤被放弃、或转为与设备建立连接时清空，
     /// 此前的调用的应答因此不再被处理。
-    calls: Vec<Call>,
+    calls: Calls<Role, Instant>,
     events: VecDeque<Event>,
 }
 
@@ -225,7 +217,7 @@ impl<H: Host> Bluez<H> {
             adapter: String::new(),
             offering: Vec::new(),
             shunned: Vec::new(),
-            calls: Vec::new(),
+            calls: Calls::new(),
             events: VecDeque::new(),
         }
     }
@@ -250,20 +242,9 @@ impl<H: Host> Bluez<H> {
     ) where
         A: serde::Serialize + DynamicType,
     {
-        let Some(bus) = self.bus.as_mut() else {
-            return;
-        };
-        match bus.call(destination, path, interface, member, body) {
-            Ok(serial) => {
-                let deadline = self.host.now() + role.within();
-                self.calls.push(Call {
-                    serial,
-                    role,
-                    deadline,
-                });
-            }
-            Err(_) => self.bus = None,
-        }
+        let deadline = self.host.now() + role.within();
+        let target = (destination, path, interface, member);
+        self.calls.send(&mut self.bus, target, body, role, deadline);
     }
 
     /// 向 `bluetoothd` 发出一条不带参数、不等待应答的调用：停止查找，或断开设备。
@@ -372,13 +353,13 @@ impl<H: Host> Bluez<H> {
 
     /// 最早的一个时限。
     fn deadline(&self) -> Option<Instant> {
-        let calls = self.calls.iter().map(|call| call.deadline);
-        calls.chain(self.until).min()
+        let calls = self.calls.earliest();
+        calls.into_iter().chain(self.until).min()
     }
 
     /// 处理已到达的时刻。
     fn tick(&mut self, now: Instant) {
-        if self.calls.iter().any(|call| now >= call.deadline) {
+        if self.calls.overdue(now).is_some() {
             return self.falter(Ending::Lost);
         }
         if self.until.is_some_and(|until| now >= until) {
@@ -406,15 +387,9 @@ impl<H: Host> Bluez<H> {
     /// 处理一条应答。不是当前步骤中的调用的应答不作处理。
     fn answered(&mut self, message: &Message) {
         let header = message.header();
-        let serial = header.reply_serial();
-        let Some(at) = self
-            .calls
-            .iter()
-            .position(|call| Some(call.serial) == serial)
-        else {
+        let Some(role) = self.calls.answered(message) else {
             return;
         };
-        let role = self.calls.swap_remove(at).role;
         if message.message_type() == Type::Error {
             let name = header.error_name().map_or("", |name| name.as_str());
             return self.refused(role, name, message);
@@ -622,11 +597,11 @@ impl<H: Host> Bluez<H> {
                 }
             }
             (BUS, "NameOwnerChanged") => {
-                if let Ok((name, _, owner)) = body.deserialize::<(String, String, String)>() {
-                    // `bluetoothd` 已退出。
-                    if name == BLUEZ && owner.is_empty() {
-                        self.falter(Ending::Lost);
-                    }
+                // `bluetoothd` 已退出。名称的更替只由总线告知。
+                let left =
+                    |(name, _, owner): (String, String, String)| name == BLUEZ && owner.is_empty();
+                if renamed(message).is_some_and(left) {
+                    self.falter(Ending::Lost);
                 }
             }
             _ => {}
@@ -680,7 +655,7 @@ impl<H: Host> Bluez<H> {
         }
         let off = flag(properties, "Powered") == Some(false);
         // 查找不是应本后端的要求停止的：开始查找的调用已得到应答之后才作此判断。
-        let starting = self.calls.iter().any(|call| call.role == Role::Started);
+        let starting = self.calls.awaiting(|role| *role == Role::Started);
         let stopped = matches!(self.step, Step::Scanning)
             && !starting
             && flag(properties, "Discovering") == Some(false);

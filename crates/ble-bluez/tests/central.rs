@@ -323,8 +323,7 @@ impl Rig {
 
     /// 总线告知名称 `name` 的持有者由 `old` 变为 `new`。
     fn owner(&mut self, name: &str, old: &str, new: &str) {
-        let (path, interface) = ("/org/freedesktop/DBus", "org.freedesktop.DBus");
-        self.bus(|bus| bus.emits(path, interface, "NameOwnerChanged", &(name, old, new)));
+        self.bus(|bus| bus.renames("org.freedesktop.DBus", name, old, new));
     }
 
     /// 完成握手，答复对信号的两项订阅；返回列出对象的调用。
@@ -1228,6 +1227,8 @@ fn messages_that_are_not_understood_are_passed_over() {
         bus.emits(PHONE, PROPERTIES, "PropertiesChanged", &("x", "y"));
         let (path, interface) = ("/org/freedesktop/DBus", "org.freedesktop.DBus");
         bus.emits(path, interface, "NameOwnerChanged", &"org.bluez");
+        // 不是总线发出的名称更替。
+        bus.renames(":1.9", "org.bluez", ":1.5", "");
         // 其他接口的属性变化；出现的对象不是设备。
         let other = (
             "org.bluez.Battery1",

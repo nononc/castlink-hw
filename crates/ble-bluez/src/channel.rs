@@ -19,7 +19,6 @@
 use std::collections::{HashMap, VecDeque};
 use std::io::{self, ErrorKind, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Shutdown, SocketAddr};
-use std::num::NonZeroU32;
 use std::os::fd::OwnedFd;
 use std::time::Duration;
 
@@ -31,6 +30,7 @@ use mio::net::UnixStream;
 use zbus::message::{Message, Type};
 use zbus::{DynamicType, ObjectPath, OwnedObjectPath, OwnedVariant, Variant};
 
+use crate::calls::{renamed, respond, Calls};
 use crate::dbus::Dbus;
 
 /// 配件一侧的串口服务：手机连接它。
@@ -111,13 +111,6 @@ enum Role {
     Dialed,
 }
 
-/// 一条尚未得到应答的调用。
-struct Call {
-    serial: NonZeroU32,
-    role: Role,
-    deadline: Instant,
-}
-
 /// 与 `bluetoothd` 往来的进展。
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Step {
@@ -159,7 +152,7 @@ pub struct Channel<H> {
     port: Option<u16>,
     /// 应答了登记的调用的一方在总线上的名称：只有它可以交来连接。
     daemon: Option<String>,
-    calls: Vec<Call>,
+    calls: Calls<Role, Instant>,
     links: Vec<Link>,
     next_conn: u32,
     /// 到该时刻仍没有连接时，由本机连接手机一侧的服务。
@@ -182,7 +175,7 @@ impl<H: Host> Channel<H> {
             step: Step::Idle,
             port: None,
             daemon: None,
-            calls: Vec::new(),
+            calls: Calls::new(),
             links: Vec::new(),
             next_conn: 0,
             dial_at: None,
@@ -209,21 +202,10 @@ impl<H: Host> Channel<H> {
     ) where
         A: serde::Serialize + DynamicType,
     {
-        let Some(bus) = self.bus.as_mut() else {
-            return;
-        };
-        match bus.call(destination, path, interface, member, body) {
-            Ok(serial) => {
-                let within = if role == Role::Dialed { DIAL } else { REPLY };
-                let deadline = self.host.now() + within;
-                self.calls.push(Call {
-                    serial,
-                    role,
-                    deadline,
-                });
-            }
-            Err(_) => self.bus = None,
-        }
+        let within = if role == Role::Dialed { DIAL } else { REPLY };
+        let deadline = self.host.now() + within;
+        let target = (destination, path, interface, member);
+        self.calls.send(&mut self.bus, target, body, role, deadline);
     }
 
     /// 登记一项服务：`path` 是接收连接的对象，`uuid` 是服务，`role` 是本机在其中的一侧。
@@ -305,8 +287,7 @@ impl<H: Host> Channel<H> {
                 let sender = reply.header().sender().map(|name| name.to_string());
                 self.daemon = self.daemon.take().or(sender);
                 // 各项服务均已登记之后才等待连接。
-                let pending = |call: &Call| call.role == Role::Registered;
-                if !self.calls.iter().any(pending) {
+                if !self.calls.awaiting(|role| *role == Role::Registered) {
                     self.step = Step::Serving;
                     self.failed_dials = 0;
                     self.appoint(DIAL_AFTER);
@@ -357,10 +338,8 @@ impl<H: Host> Channel<H> {
     /// 总线上到达了一条消息：调用的应答，`bluetoothd` 的调用，或它出现、退出的信号。
     fn heard(&mut self, message: &Message) {
         let header = message.header();
-        if let Some(serial) = header.reply_serial() {
-            let found = self.calls.iter().position(|call| call.serial == serial);
-            if let Some(index) = found {
-                let role = self.calls.swap_remove(index).role;
+        if header.reply_serial().is_some() {
+            if let Some(role) = self.calls.answered(message) {
                 self.answered(role, message);
             }
             return;
@@ -368,13 +347,8 @@ impl<H: Host> Channel<H> {
         match message.message_type() {
             Type::MethodCall => self.asked(message),
             Type::Signal => {
-                let member = header.member().map(|name| name.to_string());
-                let body = message.body();
-                let changed = body.deserialize::<(String, String, String)>();
-                // `bluetoothd` 退出或重新启动：登记已经失效。
-                if member.as_deref() == Some("NameOwnerChanged")
-                    && changed.is_ok_and(|(name, _, _)| name == BLUEZ)
-                {
+                // `bluetoothd` 退出或重新启动：登记已经失效。名称的更替只由总线告知。
+                if renamed(message).is_some_and(|(name, _, _)| name == BLUEZ) {
                     self.rest();
                 }
             }
@@ -415,17 +389,8 @@ impl<H: Host> Channel<H> {
 
     /// 应答总线转来的一条调用。无法发出时放弃与总线的连接。
     fn reply(&mut self, call: &Message, outcome: Result<(), &str>) {
-        let Some(bus) = self.bus.as_mut() else {
-            return;
-        };
-        let sent = match outcome {
-            Ok(()) => bus.reply(call, &()),
-            Err(name) => bus.refuse(call, name, "refused"),
-        };
-        if sent.is_err() {
-            self.bus = None;
-            self.mend();
-        }
+        respond(&mut self.bus, call, outcome);
+        self.mend();
     }
 
     /// `bluetoothd` 交来了一条连接。
@@ -506,8 +471,8 @@ impl<H: Host> Channel<H> {
             return true;
         }
         // 调用迟迟没有应答：要求设备连接的一条按没有成功处理，其余的按总线不可用处理。
-        if let Some(index) = self.calls.iter().position(|call| call.deadline <= now) {
-            match self.calls.swap_remove(index).role {
+        if let Some(role) = self.calls.overdue(now) {
+            match role {
                 Role::Dialed | Role::Listed => self.redial(),
                 Role::Matched | Role::Registered => self.rest(),
             }
@@ -543,8 +508,12 @@ impl<H: Host> Channel<H> {
             Step::Resting(until) => Some(until),
             Step::Idle | Step::Registering | Step::Serving => None,
         };
-        let deadlines = self.calls.iter().map(|call| call.deadline);
-        let earliest = deadlines.chain(resting).chain(self.dial_at).min();
+        let deadline = self.calls.earliest();
+        let earliest = deadline
+            .into_iter()
+            .chain(resting)
+            .chain(self.dial_at)
+            .min();
         if let Some(at) = earliest {
             self.host.recall(at);
         }

@@ -582,29 +582,25 @@ fn when_the_bus_goes_away_the_service_is_registered_again_and_connections_stay()
 fn when_bluetoothd_restarts_or_withdraws_the_registration_it_is_made_again() {
     // `bluetoothd` 退出或重新启动。
     let mut scene = Scene::serving(false);
-    let changed = ("org.bluez", DAEMON, "");
-    scene.bus(|bus| {
-        bus.emits(
-            "/org/freedesktop/DBus",
-            "org.freedesktop.DBus",
-            "NameOwnerChanged",
-            &changed,
-        );
-    });
+    let bus = "org.freedesktop.DBus";
+    scene.bus(|far| far.renames(bus, "org.bluez", DAEMON, ""));
     scene.quiet();
     assert!(scene.bus(Bus::closed));
     recovers(&mut scene, false);
 
     // 其他名称的变化与此无关。
-    let unrelated = ("org.example", "", ":1.50");
-    scene.bus(|bus| {
-        bus.emits(
-            "/org/freedesktop/DBus",
-            "org.freedesktop.DBus",
-            "NameOwnerChanged",
-            &unrelated,
-        );
-    });
+    scene.bus(|far| far.renames(bus, "org.example", "", ":1.50"));
+    scene.quiet();
+    assert!(!scene.bus(Bus::closed));
+
+    // 不是总线发出的同名信号不作处理。
+    scene.bus(|far| far.renames(":1.50", "org.bluez", DAEMON, ""));
+    scene.quiet();
+    assert!(!scene.bus(Bus::closed));
+
+    // 总线发出的其他信号不作处理，即使内容的形式相同。
+    let (path, other) = ("/org/freedesktop/DBus", ("org.bluez", DAEMON, ""));
+    scene.bus(|far| far.emits_from(bus, path, bus, "NameRetained", &other));
     scene.quiet();
     assert!(!scene.bus(Bus::closed));
 

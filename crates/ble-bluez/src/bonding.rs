@@ -25,7 +25,6 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::io;
-use std::num::NonZeroU32;
 use std::time::Duration;
 
 use box_ports::Port;
@@ -34,6 +33,7 @@ use box_types::{Instant, Supply};
 use zbus::message::{Message, Type};
 use zbus::{DynamicType, ObjectPath, OwnedObjectPath, OwnedVariant, Variant};
 
+use crate::calls::{respond, Calls};
 use crate::channel;
 use crate::dbus::Dbus;
 
@@ -105,13 +105,6 @@ enum Role {
     Named(String),
 }
 
-/// 一条尚未得到应答的调用。
-struct Call {
-    serial: NonZeroU32,
-    role: Role,
-    deadline: Instant,
-}
-
 /// 与 `bluetoothd` 往来的进展。
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Step {
@@ -130,7 +123,7 @@ pub struct Agent<H> {
     step: Step,
     /// 应答了登记的调用的一方在总线上的名称：只有它可以调用配对代理。
     daemon: Option<String>,
-    calls: Vec<Call>,
+    calls: Calls<Role, Instant>,
     /// 本机的适配器的对象路径。
     adapter: Option<String>,
     /// 适配器已上电。
@@ -153,7 +146,7 @@ impl<H: Host> Agent<H> {
             bus: None,
             step,
             daemon: None,
-            calls: Vec::new(),
+            calls: Calls::new(),
             adapter: None,
             powered: false,
             usable: false,
@@ -181,20 +174,9 @@ impl<H: Host> Agent<H> {
     ) where
         A: serde::Serialize + DynamicType,
     {
-        let Some(bus) = self.bus.as_mut() else {
-            return;
-        };
-        match bus.call(destination, path, interface, member, body) {
-            Ok(serial) => {
-                let deadline = self.host.now() + REPLY;
-                self.calls.push(Call {
-                    serial,
-                    role,
-                    deadline,
-                });
-            }
-            Err(_) => self.bus = None,
-        }
+        let deadline = self.host.now() + REPLY;
+        let target = (destination, path, interface, member);
+        self.calls.send(&mut self.bus, target, body, role, deadline);
     }
 
     /// 开始一次尝试：与总线建立连接，要求转来信号，登记配对代理。
@@ -368,10 +350,8 @@ impl<H: Host> Agent<H> {
     /// 总线上到达了一条消息：调用的应答，`bluetoothd` 的调用，或转来的信号。
     fn heard(&mut self, message: &Message) {
         let header = message.header();
-        if let Some(serial) = header.reply_serial() {
-            let found = self.calls.iter().position(|call| call.serial == serial);
-            if let Some(index) = found {
-                let role = self.calls.swap_remove(index).role;
+        if header.reply_serial().is_some() {
+            if let Some(role) = self.calls.answered(message) {
                 self.answered(role, message);
             }
             return;
@@ -448,7 +428,7 @@ impl<H: Host> Agent<H> {
 
     /// 已登记之后适配器有变化：重新列出对象。登记尚未完成时，完成之后自会列出。
     fn relist(&mut self) {
-        let listing = self.calls.iter().any(|call| call.role == Role::Listed);
+        let listing = self.calls.awaiting(|role| *role == Role::Listed);
         if self.step == Step::Ready && !listing {
             self.list();
         }
@@ -500,17 +480,8 @@ impl<H: Host> Agent<H> {
 
     /// 应答总线转来的一条调用。无法发出时放弃与总线的连接。
     fn reply(&mut self, call: &Message, outcome: Result<(), &str>) {
-        let Some(bus) = self.bus.as_mut() else {
-            return;
-        };
-        let sent = match outcome {
-            Ok(()) => bus.reply(call, &()),
-            Err(name) => bus.refuse(call, name, "refused"),
-        };
-        if sent.is_err() {
-            self.bus = None;
-            self.mend();
-        }
+        respond(&mut self.bus, call, outcome);
+        self.mend();
     }
 
     /// 处理已到达的时刻与总线上已到达的一条消息。做了事时为真。
@@ -521,7 +492,7 @@ impl<H: Host> Agent<H> {
             return true;
         }
         // 调用迟迟没有应答：按总线不可用处理。
-        if self.calls.iter().any(|call| call.deadline <= now) {
+        if self.calls.overdue(now).is_some() {
             self.rest();
             return true;
         }
@@ -545,8 +516,8 @@ impl<H: Host> Agent<H> {
             Step::Resting(until) => Some(until),
             Step::Starting | Step::Ready => None,
         };
-        let deadlines = self.calls.iter().map(|call| call.deadline);
-        if let Some(at) = deadlines.chain(resting).min() {
+        let deadline = self.calls.earliest();
+        if let Some(at) = deadline.into_iter().chain(resting).min() {
             self.host.recall(at);
         }
     }

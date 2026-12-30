@@ -6,6 +6,7 @@
 //! 因此这条连接可以和其余套接字一样放进反应器的等待里。真实的蓝牙经本机的 `bluetoothd` 进行。
 
 pub mod bonding;
+mod calls;
 pub mod central;
 pub mod channel;
 pub mod dbus;
