@@ -45,6 +45,10 @@
 //! 达到车机声明的时限（见 [`Car::quiet`]）没有任何数据到达时，按掉线结束；画面不在显示时该时限放宽
 //! [`AWAY_MARGIN`]。
 //!
+//! 车机的每个请求与心跳均有应答，应答排队等待下层取走。车机持续发送而不读取应答时数据仍在到达，上述时限
+//! 不起作用：请求通道、下行通道或控制连接上排队的应答超过 [`MOST_UNSENT`] 时，与收到不符合协议的字节相同，
+//! 本次投屏到此结束。视频连接上待发送的至多是一帧画面，不在此列。
+//!
 //! 声音经下行通道发送：每一路开始时向车机声明格式，随后是逐包的裸 PCM，停止时通知车机（见 [`crate::audio`]）。
 //! 排队的声音有上限，链路无法及时发送时丢弃最早的。会话下达新的计划时，先前正在播放的各路全部停止。
 //!
@@ -119,6 +123,9 @@ pub const PICTURE_HIDDEN_AFTER: Duration = Duration::from_millis(1500);
 /// 车机要求停止投屏之后，至多经过该时长即结束本次投屏：对它的应答通常随即被下层取走，
 /// 下层受阻时不为它一直等待。
 pub const LEAVE_WITHIN: Duration = Duration::from_secs(1);
+
+/// 请求通道、下行通道与控制连接上，车机尚未取走的应答的字节数上限。
+pub const MOST_UNSENT: usize = 1024 * 1024;
 
 /// 同时识别的手指数：编号从 0 开始。
 const SLOTS: usize = touch::MAX_SLOT as usize + 1;
@@ -558,7 +565,12 @@ impl Sink {
         while let Some(role) = self.role(id) {
             let polled = self.conn_mut(id).map(|conn| conn.decoder.poll());
             match polled {
-                Some(Ok(Some(packet))) => self.packet(now, role, id, packet),
+                Some(Ok(Some(packet))) => {
+                    self.packet(now, role, id, packet);
+                    if self.swamped(role, id) {
+                        self.end(EndReason::Internal);
+                    }
+                }
                 Some(Err(_)) => self.malformed(role, id),
                 Some(Ok(None)) | None => break,
             }
@@ -569,6 +581,13 @@ impl Sink {
         {
             self.live.heard = Some(now);
         }
+    }
+
+    /// 承载应答的连接 `id` 上，车机尚未取走的应答超过了 [`MOST_UNSENT`]。视频连接上待发送的是画面，
+    /// 至多一帧，其大小不受该上限约束。
+    fn swamped(&mut self, role: Role, id: ConnId) -> bool {
+        let unsent = |conn: &mut Conn| conn.outbox.bytes();
+        !matches!(role, Role::Video) && self.conn_mut(id).map(unsent) > Some(MOST_UNSENT)
     }
 
     /// 车机可以没有数据到达的最长时间。

@@ -26,8 +26,8 @@ use proto_easyconn::client_info::PhoneInfo;
 use proto_easyconn::command::{c2p, p2c, sys};
 use proto_easyconn::microphone;
 use proto_easyconn::sink::{
-    Settings, Sink, BUSINESS, CONTROL, LEAVE_WITHIN, PICTURE_HIDDEN_AFTER, PICTURE_RETURN_LIMIT,
-    PULL_HOLD, VIDEO,
+    Settings, Sink, BUSINESS, CONTROL, LEAVE_WITHIN, MOST_UNSENT, PICTURE_HIDDEN_AFTER,
+    PICTURE_RETURN_LIMIT, PULL_HOLD, VIDEO,
 };
 use proto_easyconn::status::{focus_body, run_body, Focus, Run};
 use video_framing::annex_b::units;
@@ -4094,4 +4094,88 @@ fn once_under_way_sound_goes_to_the_car_without_allocating() {
 
     assert_eq!(sent, 1000 * (16 + SILENT.len()));
     assert_eq!(usage.allocations, 0, "{usage:?}");
+}
+
+/// 车机在 `conn` 上反复发送 `packet` 而不取走应答：状态机第一次有所动作时已发送的个数，以及这些动作。
+/// 应答的积压无论如何应当已经超过上限时仍无动作，用例失败。
+fn unread(driven: &mut Driven, conn: ConnId, kind: Kind, packet: &Packet) -> (usize, Vec<Out>) {
+    driven.send(conn, kind, packet);
+    let (replies, outputs) = driven.taken(conn, kind);
+    assert_eq!((replies.len(), outputs.len()), (1, 0));
+    let mut wire = BytesMut::new();
+    business::encode(kind, &replies[0], &mut wire).expect("可以容纳");
+    let most = MOST_UNSENT / wire.len() + 1;
+    for sent in 1..=most {
+        let outputs = driven.send(conn, kind, packet);
+        if !outputs.is_empty() {
+            return (sent, outputs);
+        }
+    }
+    panic!("应答的积压已超过上限，投屏仍未结束");
+}
+
+#[test]
+fn replies_the_car_does_not_take_pile_up_only_to_a_limit_on_each_connection_that_carries_them() {
+    assert_eq!(MOST_UNSENT, 1 << 20);
+    // 请求通道与控制端口上的心跳、下行通道上重复的建链，连同各自的应答的字节数。
+    let flooding = [
+        (0, Kind::Business, 0x7000_0000, 16),
+        (1, Kind::Business, 0x0002_0000, 16),
+        (2, Kind::Control, 0x0040, 8),
+    ];
+    for (which, kind, command, reply) in flooding {
+        let mut driven = Driven::new();
+        let (c2p, p2c, control) = driven.linked(1280, 720);
+        let conn = [c2p, p2c, control][which];
+
+        let (sent, outputs) = unread(&mut driven, conn, kind, &Packet::command(command));
+
+        // 积压恰好超过上限的那一个应答使投屏结束，结束的原因与车机发来不符合协议的字节时相同。
+        assert_eq!(sent, MOST_UNSENT / reply + 1, "{command:#x}");
+        assert_eq!(closed(&outputs), [c2p, p2c, control]);
+        assert_eq!(ended(&outputs), [EndReason::Internal]);
+        assert_eq!(outputs.len(), 4, "{outputs:?}");
+        // 积压的应答随连接一同丢弃。
+        assert_eq!(driven.replies(conn, kind), []);
+    }
+}
+
+#[test]
+fn a_car_that_takes_its_replies_is_never_held_to_have_left_them_unread() {
+    let mut driven = Driven::new();
+    let (c2p, _p2c, control) = driven.linked(1280, 720);
+
+    // 应答的总量是上限的两倍，而每一批均被取走。
+    for _ in 0..128 {
+        for _ in 0..1024 {
+            let heartbeat = Packet::command(0x7000_0000);
+            assert_eq!(driven.send(c2p, Kind::Business, &heartbeat), []);
+            assert_eq!(
+                driven.send(control, Kind::Control, &Packet::command(0x0040)),
+                []
+            );
+        }
+        assert_eq!(driven.replies(c2p, Kind::Business).len(), 1024);
+        assert_eq!(driven.replies(control, Kind::Control).len(), 1024);
+    }
+}
+
+#[test]
+fn a_frame_larger_than_the_limit_of_unread_replies_waiting_on_the_video_connection_ends_nothing() {
+    let mut driven = Driven::new();
+    let (_c2p, _p2c, _control) = driven.linked(1280, 720);
+    let video = driven.connect(VIDEO);
+    driven.command(SinkRequest::Start(picture_plan()));
+    let large = vec![0x55; MOST_UNSENT + 1];
+    let large = frame(&large, true, driven.now);
+    driven.command(SinkRequest::Content(Content::Video(large)));
+
+    // 视频连接上待发送的是一帧画面，不是应答：它尚未被取走时车机再次请求，投屏不结束。
+    let first = Output::Above(SinkNotice::Progress(Progress::FirstPicture));
+    assert_eq!(driven.send(video, Kind::Control, &pull()), [first]);
+    assert_eq!(driven.send(video, Kind::Control, &pull()), []);
+
+    let bodies = driven.bodies(video);
+    assert_eq!(bodies.len(), 1);
+    assert!(bodies[0].len() > MOST_UNSENT);
 }
