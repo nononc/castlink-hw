@@ -62,12 +62,21 @@ fn more_silent_connections_or_more_frames_than_allowed_do_not_pass() {
     );
     assert_eq!(
         broken(|sink| {
-            for _ in 0..=sink.settings.backlog {
+            for _ in 0..=sink.most_frames() {
                 sink.live.backlog.push_back(kept());
             }
         }),
         Err(String::from("缓存的帧超过了上限"))
     );
+    let large = || {
+        let data = Bytes::from(alloc::vec![0; MOST_WAITING / 2 + 1]);
+        Waiting::with(VideoFrame { data, ..frame() }, &Bytes::new())
+    };
+    assert_eq!(
+        broken(|sink| sink.live.backlog.extend([large(), large()])),
+        Err(String::from("缓存的帧的字节数超过了上限"))
+    );
+    assert_eq!(broken(|sink| sink.live.backlog.push_back(large())), Ok(()));
 }
 
 #[test]

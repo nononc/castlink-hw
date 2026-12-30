@@ -16,7 +16,7 @@ use core::time::Duration;
 use crate::business::Packet;
 use crate::video;
 
-use super::{Picture, Sink, Waiting};
+use super::{Picture, Sink, Waiting, MOST_WAITING};
 
 /// 视频端口上车机请求一帧。
 const VIDEO_PULL: u32 = 0x0072;
@@ -98,7 +98,8 @@ impl Sink {
         self.live.hold = (self.live.wanted > 0).then_some(now + PULL_HOLD);
     }
 
-    /// 缓存一帧。缓存已满时丢弃已缓存的全部帧并请求一个关键帧，此后只等待关键帧。
+    /// 缓存一帧。缓存已满（帧数达到上限，或加入该帧之后字节数超过 [`MOST_WAITING`]）时丢弃已缓存的全部帧：
+    /// 到达的是关键帧时画面自它继续，否则请求一个关键帧，此后只等待关键帧。
     pub(super) fn queue(&mut self, frame: VideoFrame) {
         if self.live.picture != Picture::Showing {
             return;
@@ -106,7 +107,10 @@ impl Sink {
         if self.live.awaiting_keyframe && !frame.keyframe {
             return;
         }
-        if self.live.backlog.len() == self.settings.backlog {
+        let bytes = self.live.waiting() + frame.data.len();
+        let full = self.live.backlog.len() >= self.most_frames()
+            || (bytes > MOST_WAITING && !self.live.backlog.is_empty());
+        if full {
             if !frame.keyframe {
                 return self.await_keyframe();
             }

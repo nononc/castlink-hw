@@ -49,6 +49,12 @@
 //! 不起作用：请求通道、下行通道或控制连接上排队的应答超过 [`MOST_UNSENT`] 时，与收到不符合协议的字节相同，
 //! 本次投屏到此结束。视频连接上待发送的至多是一帧画面，不在此列。
 //!
+//! 画面到达的间隔有起伏：链路短暂停顿之后，其间的各帧一同到达，而车机每收到一帧才请求下一帧。
+//! 已到达而车机尚未请求的帧留在缓存之中，缓存以时长计（[`Settings::backlog`]，按计划的帧率换算为帧数），
+//! 另有字节数的上限（[`MOST_WAITING`]）：不超过该时长的一批帧由车机逐帧请求、按序追上，不丢弃任何一帧；
+//! 车机请求下一帧不受帧率约束，缓存因此在它追上之后排空。超过时缓存的帧全部作废，向上层请求一个关键帧，
+//! 此后只等待关键帧：车机持续无法及时接收时，画面落后的时长因此不超过该上限与正在发送的一帧。
+//!
 //! 声音经下行通道发送：每一路开始时向车机声明格式，随后是逐包的裸 PCM，停止时通知车机（见 [`crate::audio`]）。
 //! 排队的声音有上限，链路无法及时发送时丢弃最早的。会话下达新的计划时，先前正在播放的各路全部停止。
 //!
@@ -127,6 +133,19 @@ pub const LEAVE_WITHIN: Duration = Duration::from_secs(1);
 /// 请求通道、下行通道与控制连接上，车机尚未取走的应答的字节数上限。
 pub const MOST_UNSENT: usize = 1024 * 1024;
 
+/// 为车机缓存的画面的时长上限的通常取值。
+///
+/// 无线链路上其他无线电占用射频时，画面的到达停顿一两百毫秒，其间的各帧随后一同到达；停顿期间车机的请求
+/// 得到空帧，它稍后才再次请求，其间又有帧到达。上限容纳 200 毫秒的停顿与车机再次请求之前到达的帧，
+/// 而车机持续无法及时接收时画面落后的时长仍以它为限。每秒 60 帧时为 15 帧，30 帧时为 8 帧。
+pub const BACKLOG: Duration = Duration::from_millis(250);
+
+/// 为车机缓存的帧的字节数上限：缓存中已有帧时，加入一帧之后的字节数不得超过该值。
+///
+/// 缓存的字节数约为码率与 [`Settings::backlog`] 之积：码率为 20 Mbit/s、时长为 250 毫秒时约 0.6 MiB。
+/// 该上限是其三倍有余，容纳其中较大的关键帧。缓存中只有一帧时不受该上限约束：缓存所占的内存不超过该值与单独一帧二者中较大的。
+pub const MOST_WAITING: usize = 2 * 1024 * 1024;
+
 /// 同时识别的手指数：编号从 0 开始。
 const SLOTS: usize = touch::MAX_SLOT as usize + 1;
 /// 业务端口上已建立而尚未发来数据的连接的保留数量上限。车机一次投屏只在业务端口上建立两条连接。
@@ -197,12 +216,21 @@ pub struct Settings {
     pub medium: Medium,
     /// 向车机声明的每秒帧数上限。
     pub max_frame_rate: u8,
-    /// 车机不能及时接收时为它缓存的帧数上限。
-    pub backlog: usize,
+    /// 车机不能及时接收时为它缓存的画面的时长上限：按画面的帧率换算为帧数，至少一帧。
+    pub backlog: Duration,
     /// 下行通道无法及时发送时为它排队的声音包数上限。
     pub sound_backlog: usize,
     /// 一条音轨起播之前垫入的静音时长。`None` 表示不垫入。
     pub cushion: Option<Cushion>,
+}
+
+impl Settings {
+    /// 画面为每秒 `frame_rate` 帧时缓存的帧数上限：[`Settings::backlog`] 之内的帧数，不足一帧的部分计为一帧，至少一帧。
+    fn frames(&self, frame_rate: u8) -> usize {
+        let micros = self.backlog.as_micros() * u128::from(frame_rate);
+        let frames = micros.div_ceil(1_000_000);
+        usize::try_from(frames).unwrap_or(usize::MAX).max(1)
+    }
 }
 
 impl Default for Settings {
@@ -211,7 +239,7 @@ impl Default for Settings {
             phone: PhoneInfo::default(),
             medium: Medium::default(),
             max_frame_rate: 30,
-            backlog: 3,
+            backlog: BACKLOG,
             sound_backlog: 50,
             cushion: Some(Cushion::STANDARD),
         }
@@ -346,6 +374,11 @@ impl Live {
         }
     }
 
+    /// 缓存的各帧的字节数之和。
+    fn waiting(&self) -> usize {
+        self.backlog.iter().map(|kept| kept.frame.data.len()).sum()
+    }
+
     fn conns_mut(&mut self) -> impl Iterator<Item = &mut Conn> {
         [
             &mut self.c2p,
@@ -421,6 +454,13 @@ impl Sink {
     /// 当前所连接的车机在握手中的报告，包括它的身份与未被识别的键。尚未收到时为 `None`。
     pub fn reported(&self) -> Option<&CarInfo> {
         self.live.reported.as_ref()
+    }
+
+    /// 缓存的帧数上限：按计划中画面的帧率换算；尚无计划时按向车机声明的帧率上限，计划的帧率不高于它。
+    fn most_frames(&self) -> usize {
+        let planned = self.live.plan.as_ref().and_then(|plan| plan.video);
+        let frame_rate = planned.map_or(self.settings.max_frame_rate, |video| video.frame_rate);
+        self.settings.frames(frame_rate)
     }
 
     fn report(&mut self, notice: SinkNotice) {
@@ -729,8 +769,11 @@ impl Machine for Sink {
         if self.fresh.len() > FRESH {
             return Err(String::from("业务端口上保留的新连接超过了上限"));
         }
-        if self.live.backlog.len() > self.settings.backlog {
+        if self.live.backlog.len() > self.most_frames() {
             return Err(String::from("缓存的帧超过了上限"));
+        }
+        if self.live.backlog.len() > 1 && self.live.waiting() > MOST_WAITING {
+            return Err(String::from("缓存的帧的字节数超过了上限"));
         }
         if self.live.awaiting_keyframe && !self.live.backlog.is_empty() {
             return Err(String::from("等待关键帧期间仍缓存有帧"));

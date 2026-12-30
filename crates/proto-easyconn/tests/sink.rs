@@ -26,8 +26,8 @@ use proto_easyconn::client_info::PhoneInfo;
 use proto_easyconn::command::{c2p, p2c, sys};
 use proto_easyconn::microphone;
 use proto_easyconn::sink::{
-    Settings, Sink, BUSINESS, CONTROL, LEAVE_WITHIN, MOST_UNSENT, PICTURE_HIDDEN_AFTER,
-    PICTURE_RETURN_LIMIT, PULL_HOLD, VIDEO,
+    Settings, Sink, BACKLOG, BUSINESS, CONTROL, LEAVE_WITHIN, MOST_UNSENT, MOST_WAITING,
+    PICTURE_HIDDEN_AFTER, PICTURE_RETURN_LIMIT, PULL_HOLD, VIDEO,
 };
 use proto_easyconn::status::{focus_body, run_body, Focus, Run};
 use video_framing::annex_b::units;
@@ -65,7 +65,8 @@ fn settings() -> Settings {
         },
         medium: Medium::Wireless,
         max_frame_rate: 30,
-        backlog: 3,
+        // 每秒 30 帧时为 3 帧。
+        backlog: Duration::from_millis(100),
         sound_backlog: 4,
         cushion: None,
     }
@@ -1003,6 +1004,11 @@ fn stopping_closes_the_connections_without_reporting_an_end_and_the_car_can_come
 }
 
 fn picture_plan() -> Plan {
+    picture_plan_at(30)
+}
+
+/// 画面为每秒 `frame_rate` 帧的计划。
+fn picture_plan_at(frame_rate: u8) -> Plan {
     use box_model::audio::PerLane;
     use box_model::capability::VideoPlan;
     Plan {
@@ -1012,7 +1018,7 @@ fn picture_plan() -> Plan {
                 width: 1280,
                 height: 720,
             },
-            frame_rate: 30,
+            frame_rate,
         }),
         audio: PerLane::default(),
         microphone: Vec::new(),
@@ -1020,6 +1026,111 @@ fn picture_plan() -> Plan {
             touch: true,
             ..InputKinds::default()
         },
+    }
+}
+
+/// 没有车机的请求时，接连到达而不致请求关键帧的非关键帧的帧数。
+fn held(settings: Settings, frame_rate: u8, frame: &Bytes) -> usize {
+    let mut driven = Driven::with(settings);
+    let (_c2p, _p2c, _control) = driven.linked(1280, 720);
+    let _video = driven.connect(VIDEO);
+    driven.command(SinkRequest::Start(picture_plan_at(frame_rate)));
+    let mut count = 0;
+    loop {
+        let outputs = driven.command(picture(frame.clone(), false));
+        if outputs == [keyframe_needed()] {
+            return count;
+        }
+        assert_eq!(outputs, [], "第 {count} 帧");
+        count += 1;
+    }
+}
+
+#[test]
+fn the_backlog_is_a_length_of_time_counted_in_frames_at_the_planned_rate() {
+    assert_eq!(Settings::default().backlog, BACKLOG);
+    assert_eq!(BACKLOG, Duration::from_millis(250));
+
+    let small = annex_b(&[SLICE]);
+    for (millis, frame_rate, frames) in [
+        (250, 60, 15),
+        (250, 30, 8),
+        (200, 60, 12),
+        (200, 30, 6),
+        (150, 60, 9),
+        // 不足一帧的部分计为一帧。
+        (200, 24, 5),
+        (101, 30, 4),
+        (100, 30, 3),
+        // 至少一帧。
+        (10, 30, 1),
+        (0, 60, 1),
+        (200, 0, 1),
+        (200, 255, 51),
+    ] {
+        let settings = Settings {
+            backlog: Duration::from_millis(millis),
+            max_frame_rate: 60,
+            ..settings()
+        };
+        assert_eq!(
+            held(settings, frame_rate, &small),
+            frames,
+            "{millis} 毫秒，每秒 {frame_rate} 帧"
+        );
+    }
+}
+
+#[test]
+fn the_backlog_never_holds_more_bytes_than_its_limit_unless_in_a_single_frame() {
+    assert_eq!(MOST_WAITING, 2 * 1024 * 1024);
+    let long = Settings {
+        backlog: Duration::from_secs(1),
+        ..settings()
+    };
+    let sized = |len: usize| annex_b(&[&vec![0x41; len - 4]]);
+
+    // 恰为上限时仍可容纳，多一个字节时不可。
+    assert_eq!(held(long.clone(), 30, &sized(MOST_WAITING / 2)), 2);
+    assert_eq!(held(long.clone(), 30, &sized(MOST_WAITING / 2 + 1)), 1);
+    assert_eq!(held(long.clone(), 30, &sized(MOST_WAITING / 8)), 8);
+    // 单独一帧不受该上限约束：它在缓存之中等待车机请求，其后的一帧到达时作废。
+    assert_eq!(held(long, 30, &sized(MOST_WAITING + 1)), 1);
+}
+
+#[test]
+fn a_keyframe_that_finds_the_backlog_full_takes_the_place_of_what_waited() {
+    let mut driven = Driven::new();
+    let showing = showing_with(&mut driven, annex_b(&[SPS, PPS]));
+    for index in 0..3u8 {
+        driven.command(picture(annex_b(&[&[0x41, index]]), false));
+    }
+
+    assert_eq!(driven.command(picture(annex_b(&[IDR]), true)), []);
+    driven.command(picture(annex_b(&[&[0x41, 9]]), false));
+    for _ in 0..4 {
+        driven.send(showing.video, Kind::Control, &pull());
+    }
+    let sent = driven.bodies(showing.video);
+    assert_eq!(sent, [annex_b(&[SPS, PPS, IDR]), annex_b(&[&[0x41, 9]])]);
+}
+
+#[test]
+fn a_whole_backlog_is_handed_to_the_car_in_order_as_it_asks() {
+    let mut driven = Driven::new();
+    let showing = showing_with(&mut driven, annex_b(&[SPS, PPS]));
+    let frames: Vec<Bytes> = (0..3u8).map(|index| annex_b(&[&[0x41, index]])).collect();
+    for frame in &frames {
+        assert_eq!(driven.command(picture(frame.clone(), false)), []);
+    }
+
+    for frame in &frames {
+        driven.send(showing.video, Kind::Control, &pull());
+        assert_eq!(driven.bodies(showing.video), std::slice::from_ref(frame));
+    }
+    // 缓存排空之后可再容纳同样多的帧。
+    for frame in &frames {
+        assert_eq!(driven.command(picture(frame.clone(), false)), []);
     }
 }
 
@@ -3993,7 +4104,7 @@ fn while_only_a_keyframe_will_do_requests_are_still_answered_with_empty_frames()
     // 缓存已满：已缓存的帧作废，此后只等待关键帧。
     driven.command(picture(unit(0x65, b"key"), true));
     let mut asked = Vec::new();
-    for _ in 0..settings().backlog {
+    for _ in 0..3 {
         asked.extend(driven.command(picture(unit(0x41, b"delta"), false)));
     }
     assert_eq!(

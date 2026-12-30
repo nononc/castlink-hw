@@ -17,9 +17,9 @@ use proto_easyconn::business::Packet;
 use proto_easyconn::car::QUIET_WIRELESS;
 use proto_easyconn::client_info::PhoneInfo;
 use proto_easyconn::command::c2p;
-use proto_easyconn::head_unit::{Car, Command, Event, Manner};
+use proto_easyconn::head_unit::{Car, Command, Event, Manner, EMPTY_BACKOFF};
 use proto_easyconn::microphone::Recording;
-use proto_easyconn::sink::{Settings, Sink};
+use proto_easyconn::sink::{Settings, Sink, BACKLOG, PULL_HOLD};
 use proto_easyconn::status::{focus_body, run_body, Focus, Run};
 use proto_easyconn::touch;
 use video_framing::annex_b::units;
@@ -46,6 +46,11 @@ fn scene(mut sim: Sim, manner: Manner) -> Scene {
 }
 
 fn plan() -> Plan {
+    plan_at(30)
+}
+
+/// 画面为每秒 `frame_rate` 帧的计划。
+fn plan_at(frame_rate: u8) -> Plan {
     Plan {
         video: Some(VideoPlan {
             codec: Codec::H264,
@@ -53,7 +58,7 @@ fn plan() -> Plan {
                 width: 1904,
                 height: 672,
             },
-            frame_rate: 30,
+            frame_rate,
         }),
         audio: PerLane::default(),
         microphone: Vec::new(),
@@ -1015,12 +1020,19 @@ fn pictures(events: Vec<Event>) -> Vec<Bytes> {
 
 /// 车机已接入，计划已下达，参数集已给出。
 fn projecting(sim: Sim) -> Scene {
+    projecting_at(sim, 30)
+}
+
+/// 车机已接入，画面为每秒 `frame_rate` 帧的计划已下达，参数集已给出。
+fn projecting_at(sim: Sim, frame_rate: u8) -> Scene {
     let mut scene = scene(sim, Manner::default());
     scene.sim.command(scene.car, Command::Dial);
     scene.sim.run_for(Duration::from_secs(10));
     scene.sim.take_events(scene.car);
     scene.sim.take_events(scene.boxed);
-    scene.sim.command(scene.boxed, SinkRequest::Start(plan()));
+    scene
+        .sim
+        .command(scene.boxed, SinkRequest::Start(plan_at(frame_rate)));
     let config = VideoConfig {
         codec: Codec::H264,
         parameter_sets: sets(b"PS"),
@@ -1100,4 +1112,166 @@ fn in_harsh_worlds_a_still_picture_is_waited_out_and_the_next_one_arrives() {
             "种子 {seed}"
         );
     });
+}
+
+/// 码流的帧率，以及相邻两帧的间隔。
+const RATE: u8 = 60;
+const EVERY: Duration = Duration::from_micros(1_000_000 / RATE as u64);
+/// 一帧的长度：每秒 60 帧时约合 8 Mbit/s。
+const FRAME: usize = 16 * 1024;
+/// 内容源在被请求之后经过该时长给出关键帧。
+const KEYFRAME_AFTER: Duration = Duration::from_millis(400);
+
+/// 码流中的第 `index` 帧：内容以它的序号（八位十进制数字）开头。
+fn numbered(index: usize, keyframe: bool, now: box_types::Instant) -> Content {
+    let mut content = format!("{index:08}").into_bytes();
+    content.resize(FRAME, 0x5A);
+    let header = if keyframe { 0x65 } else { 0x41 };
+    Content::Video(VideoFrame {
+        data: unit(header, &content),
+        keyframe,
+        received: now,
+    })
+}
+
+/// 车机收到的一帧在码流中的序号。
+fn number_of(frame: &Bytes) -> usize {
+    let content = inner(frame);
+    let digits = &content[content.len() - FRAME..][..8];
+    let digits = std::str::from_utf8(digits).expect("序号是十进制数字");
+    digits.parse().expect("序号是十进制数字")
+}
+
+/// 一段码流经转接盒到达车机的经过。
+#[derive(Debug, Default)]
+struct Watched {
+    /// 车机收到的各帧的序号。
+    shown: Vec<usize>,
+    /// 车机相邻两次收到画面的最长间隔。
+    longest_gap: Duration,
+    /// 一帧自交给转接盒至到达车机的最长时间。
+    longest_wait: Duration,
+    /// 转接盒请求关键帧的次数。
+    keyframes_asked: usize,
+}
+
+/// 每秒 [`RATE`] 帧的码流持续 `length`：其中 `paused` 一段之内应到的帧在该段结束时一同到达。
+/// 车机收到一帧之后经过 `decoding` 请求下一帧。内容源被请求关键帧之后经过 [`KEYFRAME_AFTER`] 给出。
+fn watch(length: Duration, paused: std::ops::Range<Duration>, decoding: Duration) -> Watched {
+    let mut scene = projecting_at(Sim::new(1), RATE);
+    let start = scene.sim.now();
+    let step = Duration::from_millis(1);
+    let mut watched = Watched::default();
+    let mut given = Vec::new();
+    let mut keyframe_at = Some(start);
+    let mut last_shown = None;
+    let mut pulls: Vec<box_types::Instant> = vec![start];
+    let mut index = 0;
+    while scene.sim.now() < start + length {
+        let now = scene.sim.now();
+        let elapsed = now - start;
+        while EVERY * index as u32 <= elapsed && !paused.contains(&elapsed) {
+            let keyframe = keyframe_at.is_some_and(|at| now >= at);
+            if keyframe {
+                keyframe_at = None;
+            }
+            content(&mut scene, numbered(index, keyframe, now));
+            given.push(now);
+            index += 1;
+        }
+        for at in std::mem::take(&mut pulls) {
+            if at <= now {
+                scene.sim.command(scene.car, Command::Pull);
+            } else {
+                pulls.push(at);
+            }
+        }
+        scene.sim.run_for(step);
+        let now = scene.sim.now();
+        for event in scene.sim.take_events(scene.car) {
+            let Event::Picture(frame) = event else {
+                panic!("车机一侧只应有画面：{event:?}");
+            };
+            let number = number_of(&frame);
+            watched.shown.push(number);
+            watched.longest_wait = watched.longest_wait.max(now - given[number]);
+            if let Some(last) = last_shown.replace(now) {
+                watched.longest_gap = watched.longest_gap.max(now - last);
+            }
+            pulls.push(now + decoding);
+        }
+        for notice in scene.sim.take_events(scene.boxed) {
+            match notice {
+                SinkNotice::Progress(Progress::FirstPicture) => {}
+                SinkNotice::Feedback(Feedback::KeyframeNeeded) => {
+                    watched.keyframes_asked += 1;
+                    keyframe_at = Some(now + KEYFRAME_AFTER);
+                }
+                other => panic!("转接盒一侧不应有其他报告：{other:?}"),
+            }
+        }
+    }
+    watched
+}
+
+/// 码流持续三秒，其中自第一秒起停顿 `stall`。车机收到一帧之后随即请求下一帧。
+fn stalled_for(stall: Duration) -> Watched {
+    let from = Duration::from_secs(1);
+    watch(Duration::from_secs(3), from..from + stall, Duration::ZERO)
+}
+
+#[test]
+fn frames_that_arrive_together_after_a_short_stall_all_reach_the_car_in_order() {
+    for stall in [70, 100, 150, 200].map(Duration::from_millis) {
+        let watched = stalled_for(stall);
+
+        assert_eq!(watched.keyframes_asked, 0, "停顿 {stall:?}");
+        assert_eq!(
+            watched.shown,
+            (0..180).collect::<Vec<_>>(),
+            "停顿 {stall:?}"
+        );
+        // 停顿期间车机的请求得到空帧，它稍后再次请求：无画面的间隔至多是停顿、等待空帧与再次请求之前的间隔之和。
+        let most = stall + PULL_HOLD + EMPTY_BACKOFF;
+        assert!(watched.longest_gap <= most, "停顿 {stall:?}：{watched:?}");
+        // 车机追上之后画面不再落后：最后到达的各帧随到随发。
+        assert!(watched.longest_wait < stall, "停顿 {stall:?}：{watched:?}");
+    }
+}
+
+#[test]
+fn a_stall_longer_than_the_backlog_costs_one_keyframe() {
+    for stall in [300, 400].map(Duration::from_millis) {
+        let watched = stalled_for(stall);
+
+        assert_eq!(watched.keyframes_asked, 1, "停顿 {stall:?}");
+        assert!(watched.longest_gap >= KEYFRAME_AFTER, "{watched:?}");
+        // 停顿之后缓存的帧作废，画面自关键帧继续，此后的各帧俱在。
+        let skipped = 180 - watched.shown.len();
+        let resumed = watched.shown[watched.shown.len() - 60];
+        assert!((15..60).contains(&skipped), "停顿 {stall:?}：{watched:?}");
+        assert_eq!(
+            watched.shown[watched.shown.len() - 60..],
+            (resumed..180).collect::<Vec<_>>()
+        );
+    }
+}
+
+#[test]
+fn a_car_slower_than_the_stream_falls_no_further_behind_than_the_backlog() {
+    let never = Duration::ZERO..Duration::ZERO;
+    for decoding in [15, 20, 25, 40].map(Duration::from_millis) {
+        let watched = watch(Duration::from_secs(10), never.clone(), decoding);
+
+        // 一帧在缓存之中等待的时间不超过缓存的时长；此外是正在发送的一帧与链路上的往返。
+        let most = BACKLOG + Duration::from_millis(5);
+        assert!(
+            watched.longest_wait <= most,
+            "间隔 {decoding:?}：{watched:?}"
+        );
+        assert!(watched.shown.is_sorted(), "间隔 {decoding:?}");
+        if decoding > EVERY {
+            assert!(watched.keyframes_asked > 0, "间隔 {decoding:?}");
+        }
+    }
 }
