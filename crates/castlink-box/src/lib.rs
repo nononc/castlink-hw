@@ -77,7 +77,7 @@ use box_types::radio::Radio;
 use box_types::{Both, Control, Either, Machine, Missing, Passthrough};
 use mfi_identity::{Attestor, Signer};
 
-use bluetooth::{Controllers, SystemBus};
+use bluetooth::{forgotten, recalled, Controllers, Remembered, SystemBus};
 pub use config::Config;
 use config::{CarPlay, CarProtocol, Casting, Common, Phone};
 
@@ -103,6 +103,8 @@ pub const INVITING: &str = "蓝牙：手机经配件通道邀请，连接热点 
 pub const HUSHING: &str = "投屏期间蓝牙安静：停止查找，放慢寻呼扫描，经典连接处于 sniff，间隔 ";
 /// 投屏期间不改变蓝牙时说明的一行。
 pub const UNHUSHED: &str = "投屏期间不改变蓝牙";
+/// 使用者要求忘记手机之后的一次组装中、设备具备蓝牙时说明的一行。
+pub const FORGETTING: &str = "蓝牙：移除系统中已配对的各台设备";
 /// 手机一侧的协议是 Android Auto 时说明的一行的开头，其后是证书与私钥所在的目录。
 pub const HOSTING: &str = "手机一侧的协议是 Android Auto：握手所用的证书与私钥取自 ";
 /// 手机一侧的协议是 CarLife 时说明的一行的开头，其后是转接盒等待手机发来数据报的端口，
@@ -185,6 +187,11 @@ impl<H: radio::Host> Airwaves for Sniffer<H> {
 trait TowardPhone {
     /// 配对记录的存放处。手机一侧的协议没有配对记录时没有。
     fn records(&self) -> Option<&Keeper<Records, Folder>>;
+
+    /// 最近一次经配件通道接入的手机。设备不具备蓝牙、或尚没有手机接入时没有。
+    fn dialed(&self) -> Option<&str> {
+        None
+    }
 }
 
 impl<I> TowardPhone for Network<I> {
@@ -196,6 +203,10 @@ impl<I> TowardPhone for Network<I> {
 impl TowardPhone for Wireless {
     fn records(&self) -> Option<&Keeper<Records, Folder>> {
         self.0.records()
+    }
+
+    fn dialed(&self) -> Option<&str> {
+        self.1 .0.last()
     }
 }
 
@@ -301,18 +312,26 @@ impl Troubles {
     }
 }
 
+/// 一次运行的条件。
+struct Terms<'a> {
+    /// 运行到该时长为止；没有时一直运行。
+    limit: Option<Duration>,
+    /// 存放处所在的目录：最近接入的手机有变化时保存到其中。
+    data: &'a Path,
+    /// 组装期间已经交给 `report` 的各行：记入运行日志。
+    preface: &'a [String],
+}
+
 /// 驱动组装好的转接盒 `machine`：`ports` 自左至右是朝手机的各个端口、朝车机的各个端口、
 /// 浏览器接收端的字节流、配置页的各个端口与公布服务所用的数据报。
-/// 给出 `publish` 时先下达该命令；`preface` 是组装期间已经交给 `report` 的各行，记入运行日志；
-/// 运行到 `limit`，没有时一直运行；其间得知的每一件事交给 `report`。
+/// 给出 `publish` 时先下达该命令；按 `terms` 运行，其间得知的每一件事交给 `report`。
 /// 使用者在配置页上提出更改时不再运行，返回该项更改。
 fn attend<M, P, Q, A, G>(
     machine: M,
     ports: Ports<P, Q, A, G>,
     reactor: Reactor,
     publish: Option<Command>,
-    limit: Option<Duration>,
-    preface: &[String],
+    terms: Terms,
     report: &mut dyn FnMut(Seen),
 ) -> Option<Change>
 where
@@ -321,20 +340,23 @@ where
     A: Airwaves,
     Ports<P, Q, A, G>: Port<M::Down>,
 {
+    let ((((toward_phone, _), _), _), _) = &ports;
+    let mut remembered = Remembered::new(Folder::new(terms.data), toward_phone.dialed());
     let mut driver = Driver::new(machine, ports, reactor);
     if let Some(publish) = publish {
         driver.command(Either::Right(publish));
     }
-    if let Some(note) = M::note(Seen::Told(preface)) {
+    if let Some(note) = M::note(Seen::Told(terms.preface)) {
         driver.command(note);
     }
-    let until = limit.map(|limit| driver.now() + limit);
+    let until = terms.limit.map(|limit| driver.now() + limit);
     let mut troubles = Troubles::default();
     let inspect = |ports: &Ports<P, Q, A, G>| {
         let ((((toward_phone, (_, viewers)), airwaves), (page, _)), _) = ports;
         let mut news = troubles.news(toward_phone.records(), page);
         news.append(&mut troubles.unwatched(viewers));
         news.append(&mut airwaves.aired(&mut troubles));
+        news.append(&mut remembered.news(toward_phone.dialed()));
         news
     };
     watch_with(&mut driver, until, inspect, &mut *report)
@@ -358,13 +380,23 @@ pub fn serve(
     let mut carried = Vec::new();
     // CarLife 内容加密所用的私钥：第一次用到时生成，此后各次组装共用。
     let mut private = None;
+    // 上一次组装因使用者要求忘记手机而结束：下一次组装一并移除系统中的蓝牙配对。
+    let mut forget = false;
     loop {
         let left = limit.map(|limit| limit.saturating_sub(began.elapsed()));
-        let Some(change) = assemble(config, left, carried, &mut private, &mut report)? else {
+        let changed = assemble(config, left, carried, forget, &mut private, &mut report)?;
+        let Some(change) = changed else {
             return Ok(());
         };
         carried = lines(Seen::Asked(&change));
-        if let Err(error) = amend(&mut Folder::new(&config.common.data), &change) {
+        forget = change == Change::Forget;
+        let mut folder = Folder::new(&config.common.data);
+        let saved = amend(&mut folder, &change);
+        let saved = saved.and_then(|()| match forget {
+            true => forgotten(&mut folder),
+            false => Ok(()),
+        });
+        if let Err(error) = saved {
             let unsaved = format!("更改未能保存：{error}");
             report(Seen::Told(std::slice::from_ref(&unsaved)));
             carried.push(unsaved);
@@ -485,8 +517,11 @@ impl Assembly<'_> {
                 ports,
                 reactor,
                 publish,
-                self.limit,
-                preface,
+                Terms {
+                    limit: self.limit,
+                    data: &config.data,
+                    preface,
+                },
                 self.report,
             );
             return Ok(told);
@@ -515,8 +550,11 @@ impl Assembly<'_> {
                 ports,
                 reactor,
                 publish,
-                self.limit,
-                preface,
+                Terms {
+                    limit: self.limit,
+                    data: &config.data,
+                    preface,
+                },
                 self.report,
             );
             return Ok(told);
@@ -537,8 +575,11 @@ impl Assembly<'_> {
                     ports,
                     reactor,
                     publish,
-                    self.limit,
-                    preface,
+                    Terms {
+                        limit: self.limit,
+                        data: &config.data,
+                        preface,
+                    },
                     self.report,
                 )
             }
@@ -567,8 +608,11 @@ impl Assembly<'_> {
                     ports,
                     reactor,
                     publish,
-                    self.limit,
-                    preface,
+                    Terms {
+                        limit: self.limit,
+                        data: &config.data,
+                        preface,
+                    },
                     self.report,
                 )
             }
@@ -579,12 +623,13 @@ impl Assembly<'_> {
 
 /// 读回须保留的内容，按 `config` 与其中使用者更改过的设定组装并运行，至 `limit` 为止；
 /// 使用者在配置页上提出更改时不再运行，返回该项更改。`preface` 是此前已经交给 `report` 的各行，
-/// 连同组装期间说明的各行记入运行日志。`private` 是 CarLife 内容加密所用的私钥：要求内容加密而尚未生成时
-/// 生成并保存于其中。
+/// 连同组装期间说明的各行记入运行日志。`forget` 为真时，设备具备蓝牙则一并移除系统中已配对的各台设备。
+/// `private` 是 CarLife 内容加密所用的私钥：要求内容加密而尚未生成时生成并保存于其中。
 fn assemble(
     config: &Config,
     limit: Option<Duration>,
     preface: Vec<String>,
+    forget: bool,
     private: &mut Option<carlife_host::Private>,
     report: &mut dyn FnMut(Seen),
 ) -> io::Result<Option<Change>> {
@@ -687,6 +732,7 @@ fn assemble(
     };
     assembly.say(&restored_lines);
 
+    let last = recalled(&mut folder);
     let records: Keeper<Records, Folder> = Keeper::new(folder, PHONES);
     let network = (assembly.reactor.streams()?, assembly.reactor.datagrams());
     let Some(bluetooth) = &carplay.bluetooth else {
@@ -724,9 +770,18 @@ fn assemble(
     assembly.say(&[told]);
     let bus =
         |reactor: &Reactor| Ok::<_, io::Error>(SystemBus::new(reactor.outlet()?, &bluetooth.bus));
-    let channel = Channel::new(bus(&assembly.reactor)?, true);
+    // 由本机连接手机时，首先连接上一次运行中最近接入的一台。
+    let channel = Channel::new(bus(&assembly.reactor)?, true).preferring(last);
     // 使用者在手机上按转接盒的名称找到它：适配器在蓝牙上显示的名称取同一个名称。
     let pairing = Agent::new(bus(&assembly.reactor)?).named(&common.name);
+    // 忘记手机时连同系统中的蓝牙配对：否则手机仍可经蓝牙接入，而转接盒已不接纳它。
+    let pairing = match forget {
+        true => {
+            assembly.say(&[FORGETTING.to_string()]);
+            pairing.forgetting()
+        }
+        false => pairing,
+    };
     let toward_phone = ((network, (records, for_phone)), (channel, for_channel));
     let bonding = Passthrough::<Bonding>::new();
     match bluetooth.casting {

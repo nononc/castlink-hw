@@ -1144,3 +1144,64 @@ fn when_the_bus_goes_away_a_dial_that_was_due_is_dropped() {
     recovers(&mut scene, true);
     assert_eq!(scene.recalled_in(), Some(DIAL_AFTER));
 }
+
+/// 端口接连由本机连接手机一侧的服务而没有成功时，依次要求连接的各台设备；可连接的另有 `other`。
+fn dialed_in_turn(scene: &mut Scene, other: &str, waits: &[Duration]) -> Vec<String> {
+    let mut dialed = Vec::new();
+    for wait in waits {
+        scene.pass(*wait);
+        let dialing = lists(scene, &[other]);
+        dialed.push(target(&dialing).0);
+        scene.refuses(&dialing);
+        scene.quiet();
+    }
+    dialed
+}
+
+#[test]
+fn the_phone_that_connected_last_in_the_previous_run_is_dialed_first() {
+    let other = "/org/bluez/hci0/dev_DD";
+    let mut scene = Scene::new(true);
+    let world = Rc::clone(&scene.world);
+    scene.channel = Channel::new(Env(world), true).preferring(Some(other.to_string()));
+    assert_eq!(scene.channel.last(), Some(other));
+    scene.request(Request::Listen { port: PORT });
+    scene.registers(true);
+    let waits = [DIAL_AFTER, DIAL_AGAIN[0], DIAL_AGAIN[1]];
+    assert_eq!(
+        dialed_in_turn(&mut scene, other, &waits),
+        [other, IPHONE, other]
+    );
+
+    // 该设备不在可连接的设备之列时没有作用。
+    let mut scene = Scene::new(true);
+    let world = Rc::clone(&scene.world);
+    let gone = "/org/bluez/hci0/dev_EE".to_string();
+    scene.channel = Channel::new(Env(world), true).preferring(Some(gone));
+    scene.request(Request::Listen { port: PORT });
+    scene.registers(true);
+    assert_eq!(
+        dialed_in_turn(&mut scene, other, &waits),
+        [IPHONE, other, IPHONE]
+    );
+}
+
+#[test]
+fn the_phone_that_handed_over_a_connection_last_is_dialed_first_from_then_on() {
+    let other = "/org/bluez/hci0/dev_DD";
+    let mut scene = Scene::serving(true);
+    assert_eq!(scene.channel.last(), None);
+    // 第一次要求的是路径最先的一台；随后另一台接入。
+    assert_eq!(dialed_in_turn(&mut scene, other, &[DIAL_AFTER]), [IPHONE]);
+    let (phone, _) = scene.hands(SERVED, other);
+    assert_eq!(scene.channel.last(), Some(other));
+    reports(&mut scene);
+    drop(phone);
+    reports(&mut scene);
+    // 连接断开之后重新自最先的一台起：最近接入的一台。
+    let waits = [DIAL_AFTER, DIAL_AGAIN[0], DIAL_AGAIN[1]];
+    assert_eq!(
+        dialed_in_turn(&mut scene, other, &waits),
+        [other, IPHONE, other]
+    );
+}

@@ -6,6 +6,8 @@
 //!
 //! - 手机迟迟没有接入时，可以由本机连接手机一侧的服务（[`PHONE`]）：为此另登记一项客户端一侧的服务，
 //!   每隔一段时间列出 `bluetoothd` 的对象，对已配对且提供该服务的设备依次要求连接，直到有连接交来为止。
+//!   最近一次交来连接的设备排在最先（[`Channel::last`]；上一次运行中的由 [`Channel::preferring`] 给出），
+//!   其余的按对象路径的次序；每次有连接交来之后重新自最先的一台起。
 //! - 配对不在本模块之内：登记的服务要求链路已经过认证，只有已配对的设备可以建立连接。
 //! - 只有 `bluetoothd` 可以交来连接：登记的调用由哪一方应答，其后只认该方的调用，其他来源的调用一律拒绝。
 //! - 任何差错（无法连接总线、总线关闭连接、调用没有应答或被拒绝、`bluetoothd` 退出或撤销登记）之后，
@@ -159,8 +161,10 @@ pub struct Channel<H> {
     dial_at: Option<Instant>,
     /// 接连没有成功的次数。
     failed_dials: usize,
-    /// 已要求过连接的设备的个数：下一次自其后的一台起。
+    /// 已要求过连接的设备的个数：下一次自其后的一台起。有连接交来时清零。
     dialed: usize,
+    /// 最近一次交来连接的设备：由本机连接时排在最先。
+    favoured: Option<String>,
     notices: VecDeque<Notice>,
 }
 
@@ -181,8 +185,21 @@ impl<H: Host> Channel<H> {
             dial_at: None,
             failed_dials: 0,
             dialed: 0,
+            favoured: None,
             notices: VecDeque::new(),
         }
+    }
+
+    /// 由本机连接手机一侧的服务时，首先要求 `device` 连接：它是上一次运行中最近交来连接的设备
+    /// （`bluetoothd` 的对象路径）。该设备不在已配对且提供该服务的设备之列时没有作用。
+    pub fn preferring(mut self, device: Option<String>) -> Self {
+        self.favoured = device;
+        self
+    }
+
+    /// 最近一次交来连接的设备（`bluetoothd` 的对象路径）；尚没有连接交来时是 [`Channel::preferring`] 给出的。
+    pub fn last(&self) -> Option<&str> {
+        self.favoured.as_deref()
     }
 
     /// 此刻保留的连接的条数。
@@ -316,7 +333,9 @@ impl<H: Host> Channel<H> {
             (paired(device) && offers(device)).then(|| path.to_string())
         };
         let mut candidates: Vec<String> = objects.iter().filter_map(candidate).collect();
-        candidates.sort();
+        // 最近一次交来连接的设备排在最先，其余的按对象路径的次序。
+        let favoured = self.favoured.as_deref();
+        candidates.sort_by_key(|device| (Some(device.as_str()) != favoured, device.clone()));
         let Some(index) = self.dialed.checked_rem(candidates.len()) else {
             return self.redial();
         };
@@ -415,6 +434,8 @@ impl<H: Host> Channel<H> {
         });
         self.dial_at = None;
         self.failed_dials = 0;
+        self.dialed = 0;
+        self.favoured = Some(device.to_string());
         let from = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0);
         self.notices
             .push_back(Notice::Accepted { port, conn, from });

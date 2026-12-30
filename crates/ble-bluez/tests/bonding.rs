@@ -1037,3 +1037,91 @@ fn it_has_nothing_to_send() {
 
     assert!(!scene.agent.pull(&mut Nothing));
 }
+
+/// 一个上电的适配器 `hci0`，及各台设备与其是否已配对。
+fn paired(devices: &[(&str, bool)]) -> Objects {
+    let mut objects = adapters(&[(HCI0, true)]);
+    for (at, paired) in devices {
+        let device = properties(&[("Paired", Variant::from(*paired))]);
+        objects.insert(path(at), HashMap::from([(DEVICE.to_string(), device)]));
+    }
+    objects
+}
+
+/// 一条移除设备的调用：所在的适配器与要移除的设备。
+fn removed(call: &Message) -> (String, String) {
+    let (at, interface, member) = target(call);
+    assert_eq!(
+        (interface.as_str(), member.as_str()),
+        (ADAPTER, "RemoveDevice")
+    );
+    let body = call.body();
+    let device: OwnedObjectPath = body.deserialize().expect("内容合乎签名");
+    (at, device.to_string())
+}
+
+#[test]
+fn asked_to_forget_it_removes_the_paired_devices_of_its_adapter_once() {
+    const OTHER: &str = "/org/bluez/hci0/dev_11_22_33_44_55_66";
+    const UNPAIRED: &str = "/org/bluez/hci0/dev_77_88_99_AA_BB_CC";
+    const ELSEWHERE: &str = "/org/bluez/hci01/dev_AA_BB_CC_DD_EE_FF";
+    let listed_devices = [
+        (IPHONE, true),
+        (UNPAIRED, false),
+        (OTHER, true),
+        (ELSEWHERE, true),
+    ];
+
+    let mut scene = Scene::with(Agent::forgetting);
+    let listed = scene.registers();
+    scene.returns(&listed, &paired(&listed_devices));
+
+    // 所用的适配器上已配对的设备各移除一次，没有配对的与其他适配器上的不动。
+    let first = scene.receives();
+    let second = scene.receives();
+    assert_eq!(removed(&first), (HCI0.to_string(), OTHER.to_string()));
+    assert_eq!(removed(&second), (HCI0.to_string(), IPHONE.to_string()));
+    assert_eq!(scene.sets(2), [off("Discoverable"), off("Pairable")]);
+    assert_eq!(scene.reports(), [Notice::Usable(true)]);
+
+    // 移除不成：配对照常可用，不再重试。
+    scene.refuses(&first);
+    scene.answers(&second);
+    scene.silent();
+    assert_eq!(scene.reports(), []);
+
+    // 适配器再次出现时不再移除。
+    let adapter = properties(&[("Powered", Variant::from(true))]);
+    let added = (path(HCI0), HashMap::from([(ADAPTER.to_string(), adapter)]));
+    scene.signals(DAEMON, "/", MANAGER, "InterfacesAdded", &added);
+    let again = scene.receives();
+    assert_eq!(target(&again).2, "GetManagedObjects");
+    scene.returns(&again, &paired(&listed_devices));
+    scene.silent();
+}
+
+#[test]
+fn asked_to_forget_it_waits_for_an_adapter() {
+    let mut scene = Scene::with(Agent::forgetting);
+    let listed = scene.registers();
+    scene.returns(&listed, &Objects::new());
+    scene.silent();
+
+    let adapter = properties(&[("Powered", Variant::from(true))]);
+    let added = (path(HCI0), HashMap::from([(ADAPTER.to_string(), adapter)]));
+    scene.signals(DAEMON, "/", MANAGER, "InterfacesAdded", &added);
+    let again = scene.receives();
+    scene.returns(&again, &paired(&[(IPHONE, true)]));
+    let call = scene.receives();
+    assert_eq!(removed(&call), (HCI0.to_string(), IPHONE.to_string()));
+    scene.sets(2);
+}
+
+#[test]
+fn not_asked_to_forget_it_leaves_the_paired_devices() {
+    let mut scene = Scene::new();
+    let listed = scene.registers();
+    scene.returns(&listed, &paired(&[(IPHONE, true)]));
+    assert_eq!(scene.sets(2), [off("Discoverable"), off("Pairable")]);
+    scene.silent();
+}

@@ -6,16 +6,85 @@
 //!
 //! 射频的端口不经 `bluetoothd`，直接与蓝牙控制器往来（[`Controllers`]）：它的两种套接字取自 `hci_socket`，
 //! 同样登记到反应器的等待中。
+//!
+//! 最近一次经配件通道接入的手机保存在存放处（[`LAST_PHONE`]）：下一次运行中由本机连接手机时首先连接它。
 
 use std::io;
 use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 
+use adapters_linux::storage::Folder;
 use adapters_linux::Outlet;
 use ble_bluez::dbus::Dbus;
 use ble_bluez::{bonding, channel, radio};
+use box_ports::storage::{load, save, Disk};
+use box_ports::Format;
 use box_types::Instant;
+
+/// 保存的设备（`bluetoothd` 的对象路径）的字节数上限。
+pub const MOST_DEVICE_BYTES: usize = 128;
+
+/// 最近一次经配件通道接入的手机：`bluetoothd` 中该设备的对象路径。使用者要求忘记手机之后没有。
+pub const LAST_PHONE: Format<Option<String>> = Format {
+    name: "bluetooth-last-phone",
+    version: 1,
+    encode: |device| device.clone().unwrap_or_default().into_bytes(),
+    decode: |version, content| {
+        if version != 1 || content.len() > MOST_DEVICE_BYTES {
+            return None;
+        }
+        if content.is_empty() {
+            return Some(None);
+        }
+        let plain = content.first() == Some(&b'/') && content.iter().all(u8::is_ascii_graphic);
+        let device = String::from_utf8(content.to_vec()).ok()?;
+        plain.then_some(Some(device))
+    },
+};
+
+/// 上一次运行中最近接入的手机。没有保存过、已经忘记、或无法读回时没有：各台手机按原有的次序连接。
+pub fn recalled(disk: &mut impl Disk) -> Option<String> {
+    load(disk, &LAST_PHONE).ok().flatten().flatten()
+}
+
+/// 使用者要求忘记手机：保存过最近接入的手机时，把它清除。
+pub fn forgotten(disk: &mut impl Disk) -> io::Result<()> {
+    match disk.read(LAST_PHONE.name)? {
+        Some(_) => save(disk, &LAST_PHONE, &None),
+        None => Ok(()),
+    }
+}
+
+/// 最近接入的手机之中已经保存的一台：它有变化时保存新的一台。
+pub struct Remembered {
+    folder: Folder,
+    /// 已经保存、或已经试过保存的一台。
+    phone: Option<String>,
+}
+
+impl Remembered {
+    /// `phone` 是存放处 `folder` 中已经保存的一台。
+    pub fn new(folder: Folder, phone: Option<&str>) -> Self {
+        Remembered {
+            folder,
+            phone: phone.map(str::to_string),
+        }
+    }
+
+    /// `last` 是此刻最近接入的手机：与已经保存的不同时保存它。未能保存时给出一行说明，
+    /// 该台不再重试：转接盒继续运行，只是下一次运行中不首先连接它。没有变化时不占用堆。
+    pub fn news(&mut self, last: Option<&str>) -> Vec<String> {
+        let Some(last) = last.filter(|last| self.phone.as_deref() != Some(last)) else {
+            return Vec::new();
+        };
+        self.phone = Some(last.to_string());
+        match save(&mut self.folder, &LAST_PHONE, &self.phone) {
+            Ok(()) => Vec::new(),
+            Err(error) => vec![format!("最近接入的手机未能保存：{error}")],
+        }
+    }
+}
 
 /// 系统总线，以及反应器交给蓝牙端口的能力。
 pub struct SystemBus {

@@ -1,11 +1,12 @@
 //! 配置给出了配件身份、说明设备具备蓝牙时的运行：配件身份自给出的目录读取，无法读取时不运行，
 //! 手机要求配件认证时以其中的证书应答；设备具备蓝牙时，转接盒向 `bluetoothd` 登记配件通道的服务与配对代理，
-//! 使用者在配置页上开启配对窗口时，本机的适配器随之可被发现、可以配对。
+//! 使用者在配置页上开启配对窗口时，本机的适配器随之可被发现、可以配对。最近一次经配件通道接入的手机保存下来，
+//! 下一次运行中由本机连接手机时首先连接它；使用者要求忘记手机时，系统中已配对的各台设备一并移除。
 //!
 //! 系统总线与 `bluetoothd` 由用例扮演：在配置给出的套接字上接受转接盒的连接，应答它的各条调用并逐条记下。
 //! 手机经配件通道接入之后的过程由仿真中的用例核对，配件通道与配对的端口各自的用例见 `ble-bluez`。
 //!
-//! 各个端口由协议规定，同一台机器上同一时刻只能有一处使用，因此本文件只有一条用例。
+//! 各个端口由协议规定，同一台机器上同一时刻只能有一处使用，因此本文件中运行转接盒的用例只有一条。
 
 #[path = "../../ble-bluez/tests/support/mod.rs"]
 mod support;
@@ -13,25 +14,36 @@ mod support;
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, TcpStream};
+use std::os::fd::AsFd;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
+use adapters_linux::storage::Folder;
 use ble_bluez::radio::Interval;
+use box_ports::storage::{load, save};
 use box_runtime::hotspot::Hotspot;
 use box_runtime::journal::{lines, Seen};
+use castlink_box::bluetooth::{forgotten, recalled, Remembered, LAST_PHONE, MOST_DEVICE_BYTES};
 use castlink_box::config::{
     Bluetooth, CarPlay, CarProtocol, Casting, Common, Phone, HOST, PACKAGE,
 };
-use castlink_box::{serve, Config, HUSHING, IDENTIFIED, INVITING, UNHUSHED};
+use castlink_box::{serve, Config, FORGETTING, HUSHING, IDENTIFIED, INVITING, UNHUSHED};
 use support::{bus, target, Bus, GUID};
 use zbus::message::Message;
-use zbus::{OwnedObjectPath, OwnedVariant, Variant};
+use zbus::{Fd, OwnedObjectPath, OwnedVariant, Variant};
 
 /// 配置页监听的端口。
 const PAGE: u16 = 18475;
+/// 配件一侧的串口服务。
+const ACCESSORY: &str = "00000000-deca-fade-deca-deafdecacaff";
+/// 手机一侧的串口服务。
+const PHONE: &str = "00000000-deca-fade-deca-deafdecacafe";
+/// 已配对的两台手机在 `bluetoothd` 中的对象，按对象路径的次序。
+const EARLIER: &str = "/org/bluez/hci0/dev_11_11_11_11_11_11";
+const LATER: &str = "/org/bluez/hci0/dev_22_22_22_22_22_22";
 /// `bluetoothd` 在总线上的名称。
 const DAEMON: &str = ":1.3";
 /// 本机的适配器。
@@ -142,6 +154,16 @@ struct Heard {
     set: Vec<(String, bool)>,
     /// 为适配器设置的名称。
     named: Vec<String>,
+    /// 适配器上已配对且提供手机一侧服务的各台设备。移除的一台不再在其中。
+    devices: Vec<String>,
+    /// 配件一侧的服务登记之后，经它交来一条连接的设备。交来之后没有。
+    hands: Option<String>,
+    /// 交来的各条连接在手机的一端：予以保留，连接不断开。
+    phones: Vec<UnixStream>,
+    /// 被要求连接手机一侧服务的各台设备，按先后。
+    dialed: Vec<String>,
+    /// 被要求移除的各台设备，按先后。
+    removed: Vec<String>,
 }
 
 /// 读取握手期间客户端发来的一行，不含行尾。客户端关闭连接或迟迟没有发来时没有。
@@ -185,14 +207,27 @@ fn attend(socket: UnixStream, heard: &Mutex<Heard>) {
         bus.says(b"AGREE_UNIX_FD\r\n");
         assert_eq!(line(&mut bus.0).as_deref(), Some("BEGIN"));
     }
+    let owned = |value: Variant<'_>| OwnedVariant::try_from(value).expect("可以取得所有权");
+    let at = |path: &str| OwnedObjectPath::try_from(path).expect("路径合乎格式");
     let objects = || {
-        let powered = OwnedVariant::try_from(Variant::from(true)).expect("可以取得所有权");
-        let properties = HashMap::from([("Powered".to_string(), powered)]);
+        let properties = HashMap::from([("Powered".to_string(), owned(Variant::from(true)))]);
         let adapter = HashMap::from([("org.bluez.Adapter1".to_string(), properties)]);
-        let path = OwnedObjectPath::try_from(ADAPTER).expect("路径合乎格式");
-        HashMap::from([(path, adapter)])
+        let mut objects = HashMap::from([(at(ADAPTER), adapter)]);
+        for device in &heard.lock().expect("没有线程在持有时崩溃").devices {
+            let properties = HashMap::from([
+                ("Paired".to_string(), owned(Variant::from(true))),
+                ("UUIDs".to_string(), owned(Variant::from(vec![PHONE]))),
+            ]);
+            let device_interface = HashMap::from([("org.bluez.Device1".to_string(), properties)]);
+            objects.insert(at(device), device_interface);
+        }
+        objects
     };
     while let Some(call) = next(&mut bus.0) {
+        // 转接盒对交来的连接的答复：无须应答。
+        if call.header().reply_serial().is_some() {
+            continue;
+        }
         let (path, _, member) = target(&call);
         let body = call.body();
         match member.as_str() {
@@ -202,7 +237,33 @@ fn attend(socket: UnixStream, heard: &Mutex<Heard>) {
                 type Registration = (OwnedObjectPath, String, HashMap<String, OwnedVariant>);
                 let (object, service, _): Registration = body.deserialize().expect("内容合乎签名");
                 let mut heard = heard.lock().expect("没有线程在持有时崩溃");
+                let handed = heard.hands.take_if(|_| service == ACCESSORY);
                 heard.profiles.push((object.to_string(), service));
+                answers(&mut bus, &call, &());
+                if let Some(device) = handed {
+                    let (phone, given) = UnixStream::pair().expect("可以建立一对相连的套接字");
+                    let nothing: HashMap<String, OwnedVariant> = HashMap::new();
+                    let body = (at(&device), Fd::from(given.as_fd()), nothing);
+                    bus.calls(
+                        object.as_str(),
+                        "org.bluez.Profile1",
+                        "NewConnection",
+                        &body,
+                    );
+                    heard.phones.push(phone);
+                }
+            }
+            "ConnectProfile" => {
+                let mut heard = heard.lock().expect("没有线程在持有时崩溃");
+                heard.dialed.push(path);
+                bus.refuses(&call, "org.bluez.Error.Failed", "Host is down");
+            }
+            "RemoveDevice" => {
+                let device: OwnedObjectPath = body.deserialize().expect("内容合乎签名");
+                assert_eq!(path, ADAPTER);
+                let mut heard = heard.lock().expect("没有线程在持有时崩溃");
+                heard.devices.retain(|one| one != device.as_str());
+                heard.removed.push(device.to_string());
                 answers(&mut bus, &call, &());
             }
             "RegisterAgent" => {
@@ -230,10 +291,16 @@ fn attend(socket: UnixStream, heard: &Mutex<Heard>) {
 }
 
 /// 在 `socket` 处充当系统总线与 `bluetoothd`，接受转接盒的各条连接。给出它收到的调用。
-fn bluetoothd(socket: &Path) -> Arc<Mutex<Heard>> {
+/// 适配器上已配对的设备是 `devices`；给出 `hands` 时，配件一侧的服务登记之后该设备经它交来一条连接。
+fn bluetoothd(socket: &Path, devices: &[&str], hands: Option<&str>) -> Arc<Mutex<Heard>> {
     let _ = std::fs::remove_file(socket);
     let listener = UnixListener::bind(socket).expect("可以在该处监听");
-    let heard = Arc::new(Mutex::new(Heard::default()));
+    let heard = Heard {
+        devices: devices.iter().map(|device| device.to_string()).collect(),
+        hands: hands.map(str::to_string),
+        ..Heard::default()
+    };
+    let heard = Arc::new(Mutex::new(heard));
     let shared = Arc::clone(&heard);
     thread::spawn(move || {
         for socket in listener.incoming().flatten() {
@@ -401,7 +468,7 @@ fn the_identity_is_read_from_its_directory_and_bluetooth_is_used_through_bluetoo
     // `bluetoothd` 在总线上：转接盒登记配件通道的两项服务与配对代理，给适配器取名，并把它设为不可被发现、不可配对；
     // 使用者在配置页上开启配对窗口之后，适配器可被发现、可以配对。
     // 手机经网络要求配件认证时同样以该目录中的证书应答。
-    let heard = bluetoothd(&socket);
+    let heard = bluetoothd(&socket, &[], None);
     let (user, phone) = (open_the_window(), attested());
     told_for(&wireless, Duration::from_secs(3)).expect("可以运行");
     let answer = phone.join().expect("线程正常结束").expect("应当得到应答");
@@ -441,5 +508,128 @@ fn the_identity_is_read_from_its_directory_and_bluetooth_is_used_through_bluetoo
             set("Pairable", true),
             set("Discoverable", true),
         ]
+    );
+    assert_eq!(heard.removed, [] as [&str; 0]);
+    drop(heard);
+
+    // 两台已配对的手机之中，对象路径在后的一台经配件通道接入：它被保存下来。
+    assert_eq!(recalled(&mut Folder::new(&data)), None);
+    let heard = bluetoothd(&socket, &[EARLIER, LATER], Some(LATER));
+    let said = told_for(&wireless, Duration::from_millis(1500)).expect("可以运行");
+    assert!(!said.iter().any(|line| line == FORGETTING), "{said:?}");
+    assert_eq!(recalled(&mut Folder::new(&data)).as_deref(), Some(LATER));
+    let removed = heard.lock().expect("没有线程在持有时崩溃").removed.clone();
+    assert_eq!(removed, [] as [&str; 0]);
+
+    // 下一次运行中手机没有接入：由本机连接时首先连接保存的一台。此后使用者要求忘记手机：
+    // 系统中已配对的两台设备一并移除，保存的一台同时清除。
+    let heard = bluetoothd(&socket, &[EARLIER, LATER], None);
+    let watched = Arc::clone(&heard);
+    let user = thread::spawn(move || {
+        let dialed = || {
+            !watched
+                .lock()
+                .expect("没有线程在持有时崩溃")
+                .dialed
+                .is_empty()
+        };
+        for _ in 0..400 {
+            if dialed() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+        let before = watched
+            .lock()
+            .expect("没有线程在持有时崩溃")
+            .removed
+            .clone();
+        let forget = format!(
+            "POST /forget HTTP/1.1\r\nHost: 127.0.0.1:{PAGE}\r\nOrigin: http://127.0.0.1:{PAGE}\r\n\
+             Content-Type: application/x-www-form-urlencoded\r\nContent-Length: 0\r\n\r\n"
+        );
+        until(&forget, |answer| answer.starts_with("HTTP/1.1 303 "));
+        before
+    });
+    let said = told_for(&wireless, Duration::from_secs(7)).expect("可以运行");
+    let before = user.join().expect("线程正常结束");
+    assert_eq!(before, [] as [&str; 0]);
+    let told = said.iter().filter(|line| *line == FORGETTING).count();
+    assert_eq!(told, 1, "{said:?}");
+    let heard = heard.lock().expect("没有线程在持有时崩溃");
+    assert_eq!(heard.dialed.first().map(String::as_str), Some(LATER));
+    assert_eq!(heard.removed, [EARLIER, LATER]);
+    assert_eq!(recalled(&mut Folder::new(&data)), None);
+    let kept = load(&mut Folder::new(&data), &LAST_PHONE).expect("可以读回");
+    assert_eq!(kept, Some(None));
+}
+
+#[test]
+fn the_phone_that_connected_last_is_kept_in_the_data_folder() {
+    let data = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("bluetooth-last-phone");
+    let _ = std::fs::remove_dir_all(&data);
+    std::fs::create_dir(&data).expect("可以建立目录");
+    let folder = || Folder::new(&data);
+    let kept = || std::fs::read(data.join(LAST_PHONE.name)).ok();
+
+    // 没有保存过：没有；要求忘记时不建立文件。
+    assert_eq!(recalled(&mut folder()), None);
+    forgotten(&mut folder()).expect("可以忘记");
+    assert_eq!(kept(), None);
+
+    // 没有手机接入、或与已经保存的相同时不保存；有变化时保存。
+    let mut remembered = Remembered::new(folder(), None);
+    assert_eq!(remembered.news(None), [] as [&str; 0]);
+    assert_eq!(kept(), None);
+    assert_eq!(remembered.news(Some(EARLIER)), [] as [&str; 0]);
+    assert_eq!(recalled(&mut folder()).as_deref(), Some(EARLIER));
+    let first = kept();
+    std::fs::remove_file(data.join(LAST_PHONE.name)).expect("可以删除");
+    assert_eq!(remembered.news(Some(EARLIER)), [] as [&str; 0]);
+    assert_eq!(kept(), None);
+    assert_eq!(remembered.news(Some(LATER)), [] as [&str; 0]);
+    assert_eq!(recalled(&mut folder()).as_deref(), Some(LATER));
+    assert_ne!(kept(), first);
+
+    // 已经保存的一台由上一次运行给出时同样不重复保存。
+    std::fs::remove_file(data.join(LAST_PHONE.name)).expect("可以删除");
+    let mut remembered = Remembered::new(folder(), Some(LATER));
+    assert_eq!(remembered.news(Some(LATER)), [] as [&str; 0]);
+    assert_eq!(kept(), None);
+
+    // 要求忘记：保存的一台清除。
+    save(&mut folder(), &LAST_PHONE, &Some(LATER.to_string())).expect("可以保存");
+    forgotten(&mut folder()).expect("可以忘记");
+    assert_eq!(
+        load(&mut folder(), &LAST_PHONE).expect("可以读回"),
+        Some(None)
+    );
+
+    // 未能保存：说明一次，该台不再重试。
+    let missing = data.join("missing");
+    let mut remembered = Remembered::new(Folder::new(&missing), None);
+    let news = remembered.news(Some(EARLIER));
+    assert_eq!(news.len(), 1, "{news:?}");
+    assert!(news[0].starts_with("最近接入的手机未能保存："), "{news:?}");
+    assert_eq!(remembered.news(Some(EARLIER)), [] as [&str; 0]);
+
+    // 读回的内容须是一条对象路径，长度有上限；版本不相符时不采用。
+    let decode = LAST_PHONE.decode;
+    assert_eq!(decode(1, b""), Some(None));
+    assert_eq!(
+        decode(1, EARLIER.as_bytes()),
+        Some(Some(EARLIER.to_string()))
+    );
+    assert_eq!(decode(2, EARLIER.as_bytes()), None);
+    assert_eq!(decode(1, b"org/bluez"), None);
+    assert_eq!(decode(1, b"/org/bluez/hci0/dev 1"), None);
+    assert_eq!(decode(1, "/org/bluez/手机".as_bytes()), None);
+    let longest = format!("/{}", "a".repeat(MOST_DEVICE_BYTES - 1));
+    assert_eq!(decode(1, longest.as_bytes()), Some(Some(longest.clone())));
+    assert_eq!(decode(1, format!("{longest}a").as_bytes()), None);
+    assert_eq!((LAST_PHONE.encode)(&None), b"");
+    assert_eq!(
+        (LAST_PHONE.encode)(&Some(LATER.to_string())),
+        LATER.as_bytes()
     );
 }

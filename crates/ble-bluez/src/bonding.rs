@@ -11,6 +11,8 @@
 //! - 设备连接本机的服务、`bluetoothd` 要求准许时，只准许配件通道的服务（[`channel::ACCESSORY`]）：
 //!   转接盒不提供其他服务，手机把通话或媒体的声音经蓝牙交给本机时，声音便不再经投屏送出。
 //! - 一台设备由未配对变为已配对时，向上报告与它完成了配对，及它的名称；名称无法取得时以它的地址代替。
+//! - 要求忘记已配对的设备时（[`Agent::forgetting`]），第一次取得适配器之后要求 `bluetoothd` 移除该适配器上
+//!   已配对的各台设备：此后它们须重新配对方能连接。
 //! - 给出了名称时（[`Agent::named`]），每次成为可用时把适配器在蓝牙上显示的名称设为该名称：
 //!   使用者在对方的设备上按它找到本机。没有给出、或适配器不接受该名称时，沿用系统设定的名称。
 //! - 每次成为可用时，首先按窗口此刻的状态设置适配器：上一次运行留下的「可被发现」由此清除。
@@ -103,6 +105,8 @@ enum Role {
     Powered,
     /// 取一台刚完成配对的设备的名称；其中是该设备的对象路径。
     Named(String),
+    /// 移除一台已配对的设备。
+    Removed,
 }
 
 /// 与 `bluetoothd` 往来的进展。
@@ -134,6 +138,8 @@ pub struct Agent<H> {
     open: bool,
     /// 适配器在蓝牙上显示的名称。没有给出时沿用系统设定的名称。
     name: Option<String>,
+    /// 取得适配器之后须移除它上面已配对的各台设备。移除的调用发出之后为假。
+    forgets: bool,
     notices: VecDeque<Notice>,
 }
 
@@ -152,6 +158,7 @@ impl<H: Host> Agent<H> {
             usable: false,
             open: false,
             name: None,
+            forgets: false,
             notices: VecDeque::new(),
         }
     }
@@ -159,6 +166,12 @@ impl<H: Host> Agent<H> {
     /// 每次成为可用时，把适配器在蓝牙上显示的名称设为 `name`。
     pub fn named(mut self, name: &str) -> Self {
         self.name = Some(name.to_string());
+        self
+    }
+
+    /// 第一次取得适配器之后，要求 `bluetoothd` 移除该适配器上已配对的各台设备。
+    pub fn forgetting(mut self) -> Self {
+        self.forgets = true;
         self
     }
 
@@ -276,12 +289,14 @@ impl<H: Host> Agent<H> {
                 Role::Powered => {}
                 // 适配器不接受给出的名称：沿用系统设定的名称，配对不受影响。
                 Role::Aliased => {}
+                // 设备已不存在，或无法移除：配对不受影响。
+                Role::Removed => {}
                 _ => self.rest(),
             };
         }
         match role {
             // 适配器上电之后，`bluetoothd` 以信号告知。
-            Role::Matched | Role::Set | Role::Powered | Role::Aliased => {}
+            Role::Matched | Role::Set | Role::Powered | Role::Aliased | Role::Removed => {}
             Role::Registered => {
                 let sender = reply.header().sender().map(|name| name.to_string());
                 self.daemon = sender;
@@ -334,12 +349,40 @@ impl<H: Host> Agent<H> {
         self.powered = chosen.as_ref().is_some_and(|(_, powered)| *powered);
         self.adapter = chosen.map(|(path, _)| path);
         self.step = Step::Ready;
+        self.forget(objects);
         if let Some(adapter) = self.adapter.clone().filter(|_| !self.powered) {
             let body = (ADAPTER, "Powered", Variant::from(true));
             self.call(BLUEZ, &adapter, PROPERTIES, "Set", &body, Role::Powered);
             self.mend();
         }
         self.tell();
+    }
+
+    /// 须忘记已配对的设备时，要求 `bluetoothd` 移除所用的适配器上已配对的各台设备。只办理一次。
+    fn forget(&mut self, objects: &Objects) {
+        let Some(adapter) = self.adapter.clone().filter(|_| self.forgets) else {
+            return;
+        };
+        self.forgets = false;
+        let under = format!("{adapter}/");
+        let paired = |(path, interfaces): (&OwnedObjectPath, &Interfaces)| {
+            let device = interfaces.get(DEVICE)?;
+            let ours = path.as_str().starts_with(&under);
+            (ours && truth(device, "Paired") == Some(true)).then(|| path.clone())
+        };
+        let mut devices: Vec<OwnedObjectPath> = objects.iter().filter_map(paired).collect();
+        devices.sort_by(|one, other| one.as_str().cmp(other.as_str()));
+        for device in devices {
+            self.call(
+                BLUEZ,
+                &adapter,
+                ADAPTER,
+                "RemoveDevice",
+                &device,
+                Role::Removed,
+            );
+        }
+        self.mend();
     }
 
     /// 与一台设备完成了配对。
