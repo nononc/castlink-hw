@@ -6,12 +6,15 @@
 //! 参照 CastLink 的 `Sources/Protocols/EasyConnProtocol/EasyConnFraming.swift`、`ChannelReader.swift`
 //! 写成，见仓库根目录的 `THIRD_PARTY_NOTICES.md`。
 
+use box_types::Inbox;
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 
 /// 一个包的正文的字节数上限。
 pub const MAX_BODY: usize = 4 * 1024 * 1024;
 
-const BUSINESS_HEADER: usize = 16;
+/// 业务包的包头的字节数。
+pub const HEADER: usize = 16;
+const BUSINESS_HEADER: usize = HEADER;
 const CONTROL_HEADER: usize = 8;
 
 /// 封包的两种格式。同一条连接上只使用一种。
@@ -108,45 +111,60 @@ pub enum Error {
 }
 
 /// 累积一条连接上到达的字节，并逐个取出包。
+///
+/// 送入的各段不复制：取出的包的正文位于送入的字节所在的内存中，只有跨越内存中不相连的两段的包才被
+/// 拼接到另一块内存中。
 pub struct Decoder {
     kind: Kind,
-    buffer: BytesMut,
+    inbox: Inbox,
+    /// 已报告过头部损坏。
+    failed: bool,
 }
 
 impl Decoder {
     pub fn new(kind: Kind) -> Self {
         Decoder {
             kind,
-            buffer: BytesMut::new(),
+            inbox: Inbox::new(),
+            failed: false,
         }
     }
 
-    /// 到达一段字节。
-    pub fn push(&mut self, bytes: &[u8]) {
-        self.buffer.extend_from_slice(bytes);
+    /// 到达一段字节。报告过头部损坏之后不再接收。
+    pub fn push(&mut self, bytes: BytesMut) {
+        if !self.failed {
+            self.inbox.push(bytes);
+        }
     }
 
     /// 尚未取走的字节数。
     pub fn pending(&self) -> usize {
-        self.buffer.len()
+        self.inbox.len()
     }
 
-    /// 已到齐的下一个包。不足一个时为 `Ok(None)`；头部损坏时为 `Err`，已到达的字节随之丢弃：
-    /// 流已经失去同步，其后的字节没有意义。此后不再给出任何包，反复取包的一方因此不会陷入空转。
+    /// 因包跨越内存中不相连的两段送入的字节而被复制过的字节数，自创建起累计。
+    pub fn copied(&self) -> u64 {
+        self.inbox.joined()
+    }
+
+    /// 已到齐的下一个包。不足一个时为 `Ok(None)`；头部损坏时为 `Err`，只报告一次，已到达的字节随之丢弃，
+    /// 此后也不再接收字节：流已经失去同步，其后的字节没有意义。此后不再给出任何包，反复取包的一方
+    /// 因此不会陷入空转。
     pub fn poll(&mut self) -> Result<Option<Packet>, Error> {
         let polled = match self.kind {
             Kind::Business => self.poll_business(),
             Kind::Control => self.poll_control(),
         };
         if polled.is_err() {
-            self.buffer.clear();
+            self.failed = true;
+            self.inbox.clear();
         }
         polled
     }
 
     fn poll_business(&mut self) -> Result<Option<Packet>, Error> {
-        let Some(&[c0, c1, c2, c3, s0, s1, s2, s3, k0, k1, k2, k3, e0, e1, e2, e3]) =
-            self.buffer.first_chunk::<BUSINESS_HEADER>()
+        let Some([c0, c1, c2, c3, s0, s1, s2, s3, k0, k1, k2, k3, e0, e1, e2, e3]) =
+            self.inbox.peek::<BUSINESS_HEADER>()
         else {
             return Ok(None);
         };
@@ -165,10 +183,9 @@ impl Decoder {
             return Err(Error::Checksum);
         }
         let total = usize::try_from(size).unwrap_or(usize::MAX);
-        if self.buffer.len() < total {
+        let Some(mut packet) = self.inbox.take(total) else {
             return Ok(None);
-        }
-        let mut packet = self.buffer.split_to(total);
+        };
         packet.advance(BUSINESS_HEADER);
         Ok(Some(Packet {
             command,
@@ -178,18 +195,15 @@ impl Decoder {
     }
 
     fn poll_control(&mut self) -> Result<Option<Packet>, Error> {
-        let Some(&[c0, c1, s0, s1, e0, e1, e2, e3]) = self.buffer.first_chunk::<CONTROL_HEADER>()
-        else {
+        let Some([c0, c1, s0, s1, e0, e1, e2, e3]) = self.inbox.peek::<CONTROL_HEADER>() else {
             return Ok(None);
         };
         let command = u32::from(u16::from_le_bytes([c0, c1]));
         let size = usize::from(u16::from_le_bytes([s0, s1]));
         let extra = u32::from_le_bytes([e0, e1, e2, e3]);
-        let total = CONTROL_HEADER + size;
-        if self.buffer.len() < total {
+        let Some(mut packet) = self.inbox.take(CONTROL_HEADER + size) else {
             return Ok(None);
-        }
-        let mut packet = self.buffer.split_to(total);
+        };
         packet.advance(CONTROL_HEADER);
         Ok(Some(Packet {
             command,
@@ -201,7 +215,7 @@ impl Decoder {
 
 /// 视频拉帧的应答在线上的格式：四字节小端长度，其后是相应长度的帧体。长度为零表示本次没有帧。
 pub mod pull {
-    use super::{Buf, BufMut, Bytes, BytesMut, MAX_BODY};
+    use super::{Buf, BufMut, Bytes, BytesMut, Inbox, MAX_BODY};
 
     /// 向 `out` 追加一帧的字节。
     pub fn encode(frame: &[u8], out: &mut BytesMut) {
@@ -213,10 +227,12 @@ pub mod pull {
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub struct TooLarge;
 
-    /// 累积一条连接上到达的字节，并逐帧取出。
+    /// 累积一条连接上到达的字节，并逐帧取出。送入的各段不复制，与 [`super::Decoder`] 相同。
     #[derive(Default)]
     pub struct Decoder {
-        buffer: BytesMut,
+        inbox: Inbox,
+        /// 已报告过帧长超限。
+        failed: bool,
     }
 
     impl Decoder {
@@ -224,31 +240,32 @@ pub mod pull {
             Decoder::default()
         }
 
-        pub fn push(&mut self, bytes: &[u8]) {
-            self.buffer.extend_from_slice(bytes);
+        /// 到达一段字节。报告过帧长超限之后不再接收。
+        pub fn push(&mut self, bytes: BytesMut) {
+            if !self.failed {
+                self.inbox.push(bytes);
+            }
         }
 
         pub fn pending(&self) -> usize {
-            self.buffer.len()
+            self.inbox.len()
         }
 
-        /// 已到齐的下一帧（可能为空）。不足一帧时为 `Ok(None)`；长度超限时为 `Err`，
-        /// 已到达的字节随之丢弃，此后不再给出任何帧。
+        /// 已到齐的下一帧（可能为空）。不足一帧时为 `Ok(None)`；长度超限时为 `Err`，只报告一次，
+        /// 已到达的字节随之丢弃，此后也不再接收字节，不再给出任何帧。
         pub fn poll(&mut self) -> Result<Option<Bytes>, TooLarge> {
-            let Some(&[l0, l1, l2, l3]) = self.buffer.first_chunk::<4>() else {
+            let Some(length) = self.inbox.peek::<4>() else {
                 return Ok(None);
             };
-            let length =
-                usize::try_from(u32::from_le_bytes([l0, l1, l2, l3])).unwrap_or(usize::MAX);
+            let length = usize::try_from(u32::from_le_bytes(length)).unwrap_or(usize::MAX);
             if length > MAX_BODY {
-                self.buffer.clear();
+                self.failed = true;
+                self.inbox.clear();
                 return Err(TooLarge);
             }
-            let total = 4 + length;
-            if self.buffer.len() < total {
+            let Some(mut frame) = self.inbox.take(4 + length) else {
                 return Ok(None);
-            }
-            let mut frame = self.buffer.split_to(total);
+            };
             frame.advance(4);
             Ok(Some(frame.freeze()))
         }

@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use box_sim::Rng;
 use box_types::{Instant, Segments};
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
 use proto_easyconn::audio::{
     data_command, formats, parse_stop, stop_body, track_for, track_of, Cushion, Outgoing, Routing,
     Start, Track, Unreadable, FLOW_STARTS_AFTER_QUIET, FORMAT_S16LE, GAPS_CLOSE_TOGETHER,
@@ -198,7 +198,7 @@ fn released(outgoing: &mut Outgoing) -> Vec<Packet> {
     let mut out = Segments::new();
     outgoing.release(Instant::ORIGIN, usize::MAX, &mut out);
     let mut decoder = business::Decoder::new(Kind::Business);
-    decoder.push(&out.parts().concat());
+    decoder.push(BytesMut::from(&out.parts().concat()[..]));
     let packets = std::iter::from_fn(|| decoder.poll().expect("各包均合乎格式")).collect();
     assert_eq!(decoder.pending(), 0, "没有不完整的包");
     packets
@@ -575,7 +575,7 @@ impl Padded {
         let mut out = Segments::new();
         self.outgoing.release(self.now, usize::MAX, &mut out);
         let mut decoder = business::Decoder::new(Kind::Business);
-        decoder.push(&out.parts().concat());
+        decoder.push(BytesMut::from(&out.parts().concat()[..]));
         let own = data_command(track_for(self.lane));
         std::iter::from_fn(|| decoder.poll().expect("各包均合乎格式"))
             .filter(|packet| track_of(packet.command).is_some())
@@ -1019,4 +1019,43 @@ fn what_is_asked_about_the_tracks_round_trips_through_its_bytes() {
     for routing in [all, some, Routing::default()] {
         assert_eq!(Routing::parse(&routing.encode()), Some(routing));
     }
+}
+
+#[global_allocator]
+static ALLOCATOR: box_budget::MeteredAllocator = box_budget::MeteredAllocator;
+
+#[test]
+fn once_under_way_sound_and_the_silence_before_it_are_queued_and_released_without_allocating() {
+    static SILENT: [u8; 3840] = [0; 3840];
+    let mut outgoing = Outgoing::new(8, Some(Cushion::STANDARD));
+    outgoing.start(Lane::Media, CD);
+    let mut out = Segments::new();
+    let mut now = Instant::ORIGIN;
+    // 每 500 毫秒到达不足 22 毫秒的声音：车机的缓存接连耗尽，每一段之前都垫入静音。
+    let mut round = |outgoing: &mut Outgoing| {
+        now = now + Duration::from_millis(500);
+        outgoing.sound(AudioFrame {
+            lane: Lane::Media,
+            data: Bytes::from_static(&SILENT),
+            received: now,
+        });
+        out.clear();
+        outgoing.release(now, usize::MAX, &mut out);
+        out.bytes()
+    };
+    // 预热期间存放包头的块更换过几轮。
+    for _ in 0..1000 {
+        assert!(round(&mut outgoing) >= 16 + SILENT.len());
+    }
+
+    let (sent, usage) = box_budget::measure(|| {
+        let mut sent = 0;
+        for _ in 0..1000 {
+            sent += round(&mut outgoing);
+        }
+        sent
+    });
+
+    assert!(sent > 1000 * (16 + SILENT.len() + 16), "共 {sent} 字节");
+    assert_eq!(usage.allocations, 0, "{usage:?}");
 }

@@ -213,7 +213,7 @@ impl Inviter {
         };
     }
 
-    fn received(&mut self, now: Instant, from: ConnId, bytes: &[u8]) {
+    fn received(&mut self, now: Instant, from: ConnId, bytes: BytesMut) {
         let Attempt::Asking { conn, decoder, .. } = &mut self.attempt else {
             return;
         };
@@ -298,7 +298,7 @@ impl Machine for Inviter {
                     self.fail(now, Failure::Unreachable);
                 }
             }
-            Input::Below(Notice::Data { conn, bytes }) => self.received(now, conn, &bytes),
+            Input::Below(Notice::Data { conn, bytes }) => self.received(now, conn, bytes),
             Input::Below(Notice::Closed { conn }) => {
                 if matches!(self.attempt, Attempt::Asking { conn: current, .. } if current == conn)
                 {

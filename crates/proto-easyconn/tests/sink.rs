@@ -163,7 +163,7 @@ impl Driven {
             .poll_transmit(self.now, conn, 1 << 20, &mut out, &mut Top);
         let outputs = self.drain();
         let mut decoder = business::Decoder::new(kind);
-        decoder.push(&out.parts().concat());
+        decoder.push(BytesMut::from(&out.parts().concat()[..]));
         let packets = std::iter::from_fn(|| decoder.poll().expect("各包均合乎格式")).collect();
         (packets, outputs)
     }
@@ -179,7 +179,7 @@ impl Driven {
             if out.is_empty() {
                 break;
             }
-            decoder.push(&out.parts().concat());
+            decoder.push(BytesMut::from(&out.parts().concat()[..]));
         }
         std::iter::from_fn(|| decoder.poll().expect("长度不超限")).collect()
     }
@@ -1600,7 +1600,7 @@ fn a_slow_downlink_is_handed_sound_only_as_fast_as_it_sends() {
     driven.drain();
 
     let mut decoder = business::Decoder::new(Kind::Business);
-    decoder.push(&sent.parts().concat());
+    decoder.push(BytesMut::from(&sent.parts().concat()[..]));
     let bodies: Vec<Bytes> = std::iter::from_fn(|| decoder.poll().expect("各包均合乎格式"))
         .map(|packet| packet.body)
         .collect();
@@ -3727,7 +3727,7 @@ fn a_frame_that_arrives_while_the_one_before_is_still_going_out_follows_it_in_or
             break;
         }
         assert!(out.bytes() <= 700);
-        decoder.push(&out.parts().concat());
+        decoder.push(BytesMut::from(&out.parts().concat()[..]));
     }
     let sent: Vec<Bytes> = std::iter::from_fn(|| decoder.poll().expect("长度不超限")).collect();
 
@@ -4058,5 +4058,40 @@ fn answering_with_empty_frames_takes_no_allocations() {
     });
 
     assert_eq!(sent, 32 * 4);
+    assert_eq!(usage.allocations, 0, "{usage:?}");
+}
+
+#[test]
+fn once_under_way_sound_goes_to_the_car_without_allocating() {
+    static SILENT: [u8; 3840] = [0; 3840];
+    let mut driven = Driven::new();
+    let (_c2p, p2c, _control) = driven.linked(1280, 720);
+    driven.command(sound_start(Lane::Media));
+    let now = driven.now;
+    let mut out = Segments::new();
+    let mut round = |driven: &mut Driven| {
+        let piece = sound(Lane::Media, &SILENT);
+        driven.sink.handle(now, Input::Above(piece));
+        out.clear();
+        driven
+            .sink
+            .poll_transmit(now, p2c, 1 << 20, &mut out, &mut Top);
+        while driven.sink.poll_output(now).is_some() {}
+        out.bytes()
+    };
+    // 预热期间存放包头的块更换过几轮。
+    for _ in 0..1000 {
+        assert!(round(&mut driven) >= 16 + SILENT.len());
+    }
+
+    let (sent, usage) = box_budget::measure(|| {
+        let mut sent = 0;
+        for _ in 0..1000 {
+            sent += round(&mut driven);
+        }
+        sent
+    });
+
+    assert_eq!(sent, 1000 * (16 + SILENT.len()));
     assert_eq!(usage.allocations, 0, "{usage:?}");
 }

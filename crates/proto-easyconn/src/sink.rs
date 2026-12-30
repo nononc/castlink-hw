@@ -554,7 +554,7 @@ impl Sink {
         let Some(conn) = self.conn_mut(id) else {
             return;
         };
-        conn.decoder.push(&bytes);
+        conn.decoder.push(bytes);
         while let Some(role) = self.role(id) {
             let polled = self.conn_mut(id).map(|conn| conn.decoder.poll());
             match polled {

@@ -103,7 +103,7 @@ fn a_header_written_alone_is_the_packet_without_its_body() {
 fn a_business_packet_comes_back_from_its_bytes() {
     let packet = business(0x1_0350, &[1, 2, 3, 4, 5], 7);
     let mut decoder = Decoder::new(Kind::Business);
-    decoder.push(&wire(Kind::Business, &packet));
+    decoder.push(BytesMut::from(&wire(Kind::Business, &packet)[..]));
 
     assert_eq!(decoder.poll(), Ok(Some(packet)));
     assert_eq!(decoder.pending(), 0);
@@ -114,7 +114,7 @@ fn a_business_packet_comes_back_from_its_bytes() {
 fn a_control_packet_comes_back_from_its_bytes() {
     let packet = Packet::new(0x0010, Bytes::from_static(&[0xAA, 0xBB]));
     let mut decoder = Decoder::new(Kind::Control);
-    decoder.push(&wire(Kind::Control, &packet));
+    decoder.push(BytesMut::from(&wire(Kind::Control, &packet)[..]));
 
     assert_eq!(decoder.poll(), Ok(Some(packet)));
 }
@@ -125,7 +125,7 @@ fn the_trailing_word_of_a_control_header_is_carried_not_rejected() {
     let mut bytes = wire(Kind::Control, &Packet::command(0x0072));
     bytes[4..8].copy_from_slice(&[0x78, 0x56, 0x34, 0x12]);
     let mut decoder = Decoder::new(Kind::Control);
-    decoder.push(&bytes);
+    decoder.push(BytesMut::from(&bytes[..]));
 
     assert_eq!(
         decoder.poll(),
@@ -143,7 +143,7 @@ fn a_business_header_whose_checksum_is_wrong_is_refused() {
     let mut bytes = wire(Kind::Business, &business(0x1_0350, &[9], 0));
     bytes[8] ^= 0xFF;
     let mut decoder = Decoder::new(Kind::Business);
-    decoder.push(&bytes);
+    decoder.push(BytesMut::from(&bytes[..]));
 
     assert_eq!(decoder.poll(), Err(Error::Checksum));
 }
@@ -158,7 +158,7 @@ fn a_business_header_claiming_too_much_is_refused() {
     header.extend(le(command ^ size, 4));
     header.extend(le(0, 4));
     let mut decoder = Decoder::new(Kind::Business);
-    decoder.push(&header);
+    decoder.push(BytesMut::from(&header[..]));
 
     assert_eq!(decoder.poll(), Err(Error::TooLarge));
 }
@@ -173,7 +173,7 @@ fn a_business_header_claiming_less_than_the_header_is_refused() {
         header.extend(le(command ^ size, 4));
         header.extend(le(0, 4));
         let mut decoder = Decoder::new(Kind::Business);
-        decoder.push(&header);
+        decoder.push(BytesMut::from(&header[..]));
 
         assert_eq!(decoder.poll(), Err(Error::TooLarge), "总长 {size}");
     }
@@ -185,18 +185,25 @@ fn a_refusal_takes_the_arrived_bytes_with_it_and_nothing_more_comes_out() {
     let mut damaged = good.clone();
     damaged[8] ^= 0xFF;
     let mut decoder = Decoder::new(Kind::Business);
-    decoder.push(&damaged);
-    decoder.push(&good);
+    decoder.push(BytesMut::from(&damaged[..]));
+    decoder.push(BytesMut::from(&good[..]));
 
     assert_eq!(decoder.poll(), Err(Error::Checksum));
     assert_eq!(decoder.pending(), 0);
     assert_eq!(decoder.poll(), Ok(None));
+    // 此后到达的字节不再接收，即使其中是完好的包。
+    decoder.push(BytesMut::from(&good[..]));
+    assert_eq!(decoder.pending(), 0);
+    assert_eq!(decoder.poll(), Ok(None));
 
     let mut frames = pull::Decoder::new();
-    frames.push(&((MAX_BODY as u32 + 1).to_le_bytes()));
-    frames.push(&[0, 0, 0, 0]);
+    frames.push(BytesMut::from(&((MAX_BODY as u32 + 1).to_le_bytes())[..]));
+    frames.push(BytesMut::from(&[0, 0, 0, 0][..]));
 
     assert_eq!(frames.poll(), Err(pull::TooLarge));
+    assert_eq!(frames.pending(), 0);
+    assert_eq!(frames.poll(), Ok(None));
+    frames.push(BytesMut::from(&[1, 0, 0, 0, 7][..]));
     assert_eq!(frames.pending(), 0);
     assert_eq!(frames.poll(), Ok(None));
 }
@@ -205,11 +212,11 @@ fn a_refusal_takes_the_arrived_bytes_with_it_and_nothing_more_comes_out() {
 fn a_partial_buffer_yields_nothing_and_keeps_its_bytes() {
     let full = wire(Kind::Business, &business(0x1_0350, &[1, 2, 3], 0));
     let mut decoder = Decoder::new(Kind::Business);
-    decoder.push(&full[..full.len() - 2]);
+    decoder.push(BytesMut::from(&full[..full.len() - 2][..]));
 
     assert_eq!(decoder.poll(), Ok(None));
     assert_eq!(decoder.pending(), full.len() - 2);
-    decoder.push(&full[full.len() - 2..]);
+    decoder.push(BytesMut::from(&full[full.len() - 2..][..]));
     assert_eq!(decoder.poll(), Ok(Some(business(0x1_0350, &[1, 2, 3], 0))));
 }
 
@@ -236,7 +243,7 @@ fn packets_come_back_however_the_bytes_are_cut() {
     let mut rest = &stream[..];
     while !rest.is_empty() {
         let size = (1 + rng.below(50) as usize).min(rest.len());
-        decoder.push(&rest[..size]);
+        decoder.push(BytesMut::from(&rest[..size][..]));
         rest = &rest[size..];
         while let Some(packet) = decoder.poll().expect("各包均合乎格式") {
             got.push(packet);
@@ -259,7 +266,7 @@ fn a_pulled_frame_is_a_length_prefix_and_a_body() {
     let mut decoder = pull::Decoder::new();
     let mut got: Vec<Vec<u8>> = Vec::new();
     for byte in &stream {
-        decoder.push(&[*byte]);
+        decoder.push(BytesMut::from(&[*byte][..]));
         while let Some(frame) = decoder.poll().expect("长度不超限") {
             got.push(frame.to_vec());
         }
@@ -271,7 +278,7 @@ fn a_pulled_frame_is_a_length_prefix_and_a_body() {
 #[test]
 fn a_pulled_frame_claiming_too_much_is_refused() {
     let mut decoder = pull::Decoder::new();
-    decoder.push(&((MAX_BODY as u32 + 1).to_le_bytes()));
+    decoder.push(BytesMut::from(&((MAX_BODY as u32 + 1).to_le_bytes())[..]));
 
     assert_eq!(decoder.poll(), Err(pull::TooLarge));
 }
@@ -286,7 +293,7 @@ fn whatever_the_bytes_taking_packets_until_none_is_left_comes_to_an_end() {
             let mut taken = 0;
             for _ in 0..8 {
                 let len = rng.below(40) as usize;
-                decoder.push(&rng.bytes(len));
+                decoder.push(BytesMut::from(&rng.bytes(len)[..]));
                 arrived += len;
                 while decoder.poll() != Ok(None) {
                     taken += 1;
@@ -298,4 +305,57 @@ fn whatever_the_bytes_taking_packets_until_none_is_left_comes_to_an_end() {
             }
         }
     }
+}
+
+#[test]
+fn a_packet_s_body_lies_inside_the_bytes_that_were_pushed() {
+    for (kind, header) in [(Kind::Business, 16), (Kind::Control, 8)] {
+        let packet = Packet::new(0x0350, Bytes::from(vec![0x5A; 600]));
+        let mut arrived = BytesMut::from(&wire(kind, &packet)[..]);
+        arrived.extend_from_slice(&wire(kind, &packet));
+        let lies = arrived.as_ptr() as usize;
+        let mut decoder = Decoder::new(kind);
+
+        decoder.push(arrived);
+        let first = decoder.poll().expect("合乎格式").expect("已到齐");
+        let second = decoder.poll().expect("合乎格式").expect("已到齐");
+
+        assert_eq!((&first, &second), (&packet, &packet));
+        assert_eq!(first.body.as_ptr() as usize, lies + header);
+        assert_eq!(second.body.as_ptr() as usize, lies + 2 * header + 600);
+        assert_eq!(decoder.copied(), 0);
+    }
+}
+
+#[test]
+fn a_packet_cut_across_two_blocks_is_copied_once_and_the_next_one_is_not() {
+    let packet = business(0x1_0350, &[0x5A; 600], 0);
+    let stream = [wire(Kind::Business, &packet), wire(Kind::Business, &packet)].concat();
+    // 两次读入各位于一块互不相连的内存中，第一个包跨越二者。
+    let second_read = BytesMut::from(&stream[400..]);
+    let second_start = second_read.as_ptr() as usize;
+    let mut decoder = Decoder::new(Kind::Business);
+
+    decoder.push(BytesMut::from(&stream[..400]));
+    decoder.push(second_read);
+    let first = decoder.poll().expect("合乎格式").expect("已到齐");
+    let second = decoder.poll().expect("合乎格式").expect("已到齐");
+
+    assert_eq!((&first, &second), (&packet, &packet));
+    assert_eq!(second.body.as_ptr() as usize, second_start + 616 - 400 + 16);
+    assert_eq!(decoder.copied(), 616);
+}
+
+#[test]
+fn a_pulled_frame_lies_inside_the_bytes_that_were_pushed() {
+    let mut arrived = BytesMut::new();
+    pull::encode(&[0xAB; 300], &mut arrived);
+    let lies = arrived.as_ptr() as usize;
+    let mut decoder = pull::Decoder::new();
+
+    decoder.push(arrived);
+    let frame = decoder.poll().expect("长度不超限").expect("已到齐");
+
+    assert_eq!(frame[..], [0xAB; 300]);
+    assert_eq!(frame.as_ptr() as usize, lies + 4);
 }

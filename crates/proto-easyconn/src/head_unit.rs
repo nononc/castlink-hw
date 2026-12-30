@@ -394,7 +394,7 @@ impl Car {
     }
 
     /// 读取一条连接上到达的字节。
-    fn received(&mut self, now: Instant, conn: ConnId, bytes: &[u8]) {
+    fn received(&mut self, now: Instant, conn: ConnId, bytes: BytesMut) {
         if self.video.as_ref().is_some_and(|wire| wire.conn == conn) {
             if let Some(video) = self.video.as_mut() {
                 video.frames.push(bytes);
@@ -623,7 +623,7 @@ impl Machine for Car {
                     self.hang_up();
                 }
             }
-            Input::Below(Notice::Data { conn, bytes }) => self.received(now, conn, &bytes),
+            Input::Below(Notice::Data { conn, bytes }) => self.received(now, conn, bytes),
             Input::Below(Notice::Closed { conn }) => {
                 self.inviter.take_if(|wire| wire.conn == conn);
                 if self.drop_wire(conn) {

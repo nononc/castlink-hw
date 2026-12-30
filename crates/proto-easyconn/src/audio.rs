@@ -24,8 +24,8 @@ use alloc::vec::Vec;
 use core::time::Duration;
 
 use box_model::audio::{AudioFrame, Format, Lane};
-use box_types::{Instant, Segments};
-use bytes::{Bytes, BytesMut};
+use box_types::{Instant, Pool, Segments};
+use bytes::Bytes;
 use serde_json::Value;
 
 use crate::business::{self, Kind, Packet};
@@ -371,7 +371,12 @@ pub struct Outgoing {
     queue: VecDeque<Queued>,
     limit: usize,
     cushion: Option<Cushion>,
+    /// 各个包的包头，以及开始与停止的整个包，取自其中。
+    heads: Pool,
 }
+
+/// 存放包头的池中每个块的容量。
+const HEADS: usize = 4096;
 
 impl Outgoing {
     /// `cushion` 为 `None` 时不垫入静音。
@@ -381,6 +386,7 @@ impl Outgoing {
             queue: VecDeque::new(),
             limit,
             cushion,
+            heads: Pool::new(HEADS),
         }
     }
 
@@ -390,13 +396,10 @@ impl Outgoing {
             body,
             extra: 0,
         };
-        let mut wire = BytesMut::new();
-        if business::encode(Kind::Business, &packet, &mut wire).is_ok() {
-            self.queue.push_back(Queued {
-                track,
-                what,
-                head: wire.freeze(),
-            });
+        let wire = self.heads.reserve(business::HEADER + packet.body.len());
+        if business::encode(Kind::Business, &packet, wire).is_ok() {
+            let head = wire.split().freeze();
+            self.queue.push_back(Queued { track, what, head });
         }
     }
 
@@ -446,11 +449,12 @@ impl Outgoing {
         if frame.data.is_empty() {
             return;
         }
-        let mut head = BytesMut::new();
+        let head = self.heads.reserve(business::HEADER);
         let command = data_command(track);
-        if business::header(Kind::Business, command, frame.data.len(), 0, &mut head).is_err() {
+        if business::header(Kind::Business, command, frame.data.len(), 0, head).is_err() {
             return;
         }
+        let head = head.split().freeze();
         self.queue.push_back(Queued {
             track,
             what: What::Sound {
@@ -459,7 +463,7 @@ impl Outgoing {
                 format,
                 flow: started,
             },
-            head: head.freeze(),
+            head,
         });
         if self.waiting() > self.limit {
             if let Some(oldest) = self.queue.iter().position(Queued::is_sound) {
@@ -573,11 +577,9 @@ impl Outgoing {
                     if let Some(pad) = self.pad(now, lane, length, flow) {
                         let command = data_command(queued.track);
                         for bytes in silence(pad, data.len(), format) {
-                            let mut head = BytesMut::new();
-                            if business::header(Kind::Business, command, bytes, 0, &mut head)
-                                .is_ok()
-                            {
-                                out.push(head.freeze());
+                            let head = self.heads.reserve(business::HEADER);
+                            if business::header(Kind::Business, command, bytes, 0, head).is_ok() {
+                                out.push(head.split().freeze());
                                 out.push(Bytes::from_static(&SILENCE).slice(..bytes));
                             }
                         }

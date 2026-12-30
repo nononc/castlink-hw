@@ -370,7 +370,7 @@ mod teller {
                     self.conn = Some(conn);
                 }
                 Input::Below(Notice::Data { bytes, .. }) => {
-                    self.decoder.push(&bytes);
+                    self.decoder.push(bytes);
                     while let Ok(Some(packet)) = self.decoder.poll() {
                         self.outputs
                             .push_back(Output::Above(Heard::Answer(packet.command)));

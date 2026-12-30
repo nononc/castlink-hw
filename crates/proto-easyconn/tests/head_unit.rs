@@ -99,7 +99,7 @@ impl Driven {
             .poll_transmit(self.now, conn, 1 << 20, &mut out, &mut Top);
         assert!(self.drain().is_empty(), "拉取不应产生其他动作");
         let mut decoder = business::Decoder::new(kind);
-        decoder.push(&out.parts().concat());
+        decoder.push(BytesMut::from(&out.parts().concat()[..]));
         std::iter::from_fn(|| decoder.poll().expect("各包均合乎格式")).collect()
     }
 
