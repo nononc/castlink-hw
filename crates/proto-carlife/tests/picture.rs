@@ -8,7 +8,7 @@ use box_model::display::Presence;
 use box_model::endpoint::{Feedback, SinkNotice, SinkRequest};
 use box_model::status::{EndReason, Progress};
 use proto_carlife::message::{car, phone, Encoder, Version};
-use proto_carlife::sink::{Settings, BEAT};
+use proto_carlife::sink::{Settings, BACKLOG, BEAT, MOST_WAITING};
 use proto_carlife::video::MOST;
 use proto_carlife::wire::Channel;
 use support::{
@@ -259,27 +259,92 @@ fn a_keyframe_that_finds_the_backlog_full_takes_the_place_of_what_waited() {
     assert_eq!(pictures(&mut driven), [delta(10), key(100), delta(20)]);
 }
 
-#[test]
-fn the_backlog_is_as_long_as_the_settings_say() {
-    // 设定为零时按一帧对待：待发送的一帧须先经过缓存。
-    for (backlog, held) in [(0, 1), (1, 1), (2, 2), (5, 5)] {
-        let mut driven = Driven::with(Settings {
-            backlog,
-            ..settings()
-        });
-        driven.projecting(1280, 720);
-        driven.command(config(&SETS));
-        driven.command(frame(true, &key(200)));
-        assert_eq!(pictures(&mut driven).len(), 1);
-
-        // 一帧在连接上，其后恰有 `held` 帧可以等待。
-        for index in 0..=held {
-            let outputs = driven.command(frame(false, &delta(10 + index)));
-            assert!(outputs.is_empty(), "上限 {backlog}，第 {index} 帧");
+/// 一帧在连接上、下层不取走数据时，接连到达而不致请求关键帧的非关键帧的帧数。
+fn held(settings: Settings, frame_rate: u8, data: &[u8]) -> usize {
+    let mut driven = Driven::with(settings);
+    driven.greet();
+    driven.offered_after_greeting(1280, 720);
+    let mut plan = plan(1280, 720);
+    plan.video.as_mut().expect("计划中有画面").frame_rate = frame_rate;
+    driven.command(SinkRequest::Start(plan));
+    driven.said(Channel::Command);
+    driven.say(Channel::Command, car::START, &[]);
+    driven.command(config(&SETS));
+    assert_eq!(notices(&driven.command(frame(true, &key(200)))), [FIRST]);
+    let mut count = 0;
+    loop {
+        let outputs = driven.command(frame(false, data));
+        if notices(&outputs) == [ASKED] {
+            assert_eq!(pictures(&mut driven), [with_sets(&SETS, &key(200))]);
+            return count;
         }
-        let outputs = driven.command(frame(false, &delta(99)));
-        assert_eq!(notices(&outputs), [ASKED], "上限 {backlog}");
-        assert_eq!(pictures(&mut driven), [delta(10)]);
+        assert!(outputs.is_empty(), "第 {count} 帧");
+        count += 1;
+    }
+}
+
+#[test]
+fn the_backlog_is_a_length_of_time_counted_in_frames_at_the_planned_rate() {
+    assert_eq!(Settings::new([0; 32]).backlog, BACKLOG);
+    assert_eq!(BACKLOG, Duration::from_millis(250));
+
+    for (millis, frame_rate, frames) in [
+        (250, 60, 15),
+        (250, 30, 8),
+        (200, 60, 12),
+        (200, 30, 6),
+        (150, 60, 9),
+        // 不足一帧的部分计为一帧。
+        (200, 24, 5),
+        (101, 30, 4),
+        (100, 30, 3),
+        // 待发送的一帧须先经过缓存：至少一帧。
+        (10, 30, 1),
+        (0, 60, 1),
+        (200, 0, 1),
+        (200, 255, 51),
+    ] {
+        let settings = Settings {
+            backlog: Duration::from_millis(millis),
+            max_frame_rate: 60,
+            ..settings()
+        };
+        assert_eq!(
+            held(settings, frame_rate, &delta(50)),
+            frames,
+            "{millis} 毫秒，每秒 {frame_rate} 帧"
+        );
+    }
+}
+
+#[test]
+fn the_backlog_never_holds_more_bytes_than_its_limit_unless_in_a_single_frame() {
+    assert_eq!(MOST_WAITING, 2 * 1024 * 1024);
+    let long = Settings {
+        backlog: Duration::from_secs(1),
+        ..settings()
+    };
+    let sized = |len: usize| delta(len - 5);
+
+    // 恰为上限时仍可容纳，多一个字节时不可。
+    assert_eq!(held(long.clone(), 30, &sized(MOST_WAITING / 2)), 2);
+    assert_eq!(held(long.clone(), 30, &sized(MOST_WAITING / 2 + 1)), 1);
+    assert_eq!(held(long.clone(), 30, &sized(MOST_WAITING / 8)), 8);
+    // 单独一帧不受该上限约束：它在缓存之中等待下层取尽上一帧，其后的一帧到达时作废。
+    assert_eq!(held(long, 30, &sized(MOST_WAITING + 1)), 1);
+}
+
+#[test]
+fn a_whole_backlog_goes_out_in_order_and_leaves_room_for_as_many_frames_again() {
+    let mut driven = shown();
+    for round in 0..2 {
+        // 一帧在连接上，其后的三帧在缓存之中。
+        for index in 10..14 {
+            let outputs = driven.command(frame(false, &delta(index)));
+            assert!(outputs.is_empty(), "第 {round} 轮，第 {index} 帧");
+        }
+        let all: Vec<_> = (10..14).map(delta).collect();
+        assert_eq!(pictures(&mut driven), all, "第 {round} 轮");
     }
 }
 

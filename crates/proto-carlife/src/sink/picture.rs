@@ -19,7 +19,7 @@ use crate::message::phone;
 use crate::video::{self, Lead};
 use crate::wire::Channel;
 
-use super::{enqueue, place, Live, Sink, BEAT};
+use super::{enqueue, place, Live, Sink, BEAT, MOST_WAITING};
 
 /// 车机对画面的要求。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -82,9 +82,17 @@ impl Picture {
         self.missed = false;
     }
 
+    /// 缓存的各帧的字节数之和。
+    fn waiting(&self) -> usize {
+        self.backlog.iter().map(|frame| frame.data.len()).sum()
+    }
+
     pub(super) fn check(&self, most: usize) -> Result<(), String> {
         if self.backlog.len() > most {
             return Err(String::from("缓存的帧超过了上限"));
+        }
+        if self.backlog.len() > 1 && self.waiting() > MOST_WAITING {
+            return Err(String::from("缓存的帧的字节数超过了上限"));
         }
         if self.awaiting_keyframe && !self.backlog.is_empty() {
             return Err(String::from("等待关键帧期间仍缓存有帧"));
@@ -97,6 +105,13 @@ impl Picture {
 }
 
 impl Sink {
+    /// 缓存的帧数上限：按计划中画面的帧率换算；尚无计划时按向车机声明的帧率上限，计划的帧率不高于它。
+    pub(super) fn most_frames(&self) -> usize {
+        let planned = self.live.plan.as_ref().and_then(|plan| plan.video);
+        let frame_rate = planned.map_or(self.settings.max_frame_rate, |video| video.frame_rate);
+        self.settings.frames(frame_rate)
+    }
+
     /// 内容源给出参数集。保存参数集的车机在本次连接之内已得到另一份参数集时，无法改用新的一份：
     /// 本次投屏到此结束。
     pub(super) fn configure(&mut self, sets: Bytes) {
@@ -175,9 +190,10 @@ impl Sink {
     }
 
     /// 缓存一帧。画面的大小尚未告知车机、车机要求暂停时不接收；尚无参数集时到达的关键帧无从发送，同样不接收。
-    /// 缓存已满时丢弃已缓存的全部帧，此后只等待关键帧。
+    /// 缓存已满（帧数达到上限，或加入该帧之后字节数超过 [`MOST_WAITING`]）时丢弃已缓存的全部帧：
+    /// 到达的是可以发送的关键帧时画面自它继续，否则此后只等待关键帧。
     pub(super) fn queue(&mut self, frame: VideoFrame) {
-        let most = self.settings.frames();
+        let most = self.most_frames();
         let picture = &mut self.live.picture;
         if self.live.view.is_none() || picture.flow == Flow::Paused {
             return;
@@ -186,7 +202,10 @@ impl Sink {
         if picture.awaiting_keyframe && !usable {
             return self.miss();
         }
-        if picture.backlog.len() >= most {
+        let bytes = picture.waiting() + frame.data.len();
+        let full =
+            picture.backlog.len() >= most || (bytes > MOST_WAITING && !picture.backlog.is_empty());
+        if full {
             picture.backlog.clear();
             if !usable {
                 picture.awaiting_keyframe = true;
@@ -315,7 +334,7 @@ pub(super) mod tests {
     }
 
     /// 自关键帧起缓存有 `frames` 帧的画面通路。
-    fn holding(frames: usize) -> Picture {
+    pub(in crate::sink) fn holding(frames: usize) -> Picture {
         Picture {
             awaiting_keyframe: false,
             backlog: (0..frames).map(|_| frame()).collect(),
@@ -324,8 +343,32 @@ pub(super) mod tests {
     }
 
     /// 缓存的帧比上限 `most` 多一帧的画面通路。
-    pub(in crate::sink) fn overfull(most: usize) -> Picture {
+    fn overfull(most: usize) -> Picture {
         holding(most + 1)
+    }
+
+    /// 缓存的各帧长度如 `sizes` 的画面通路。
+    fn weighing(sizes: &[usize]) -> Picture {
+        let sized = |len: &usize| VideoFrame {
+            data: Bytes::from(alloc::vec![0; *len]),
+            ..frame()
+        };
+        Picture {
+            awaiting_keyframe: false,
+            backlog: sizes.iter().map(sized).collect(),
+            ..Picture::default()
+        }
+    }
+
+    #[test]
+    fn more_bytes_than_the_limit_do_not_pass_unless_in_a_single_frame() {
+        let half = MOST_WAITING / 2;
+        assert_eq!(weighing(&[half, half]).check(3), Ok(()));
+        assert_eq!(
+            weighing(&[half, half + 1]).check(3),
+            Err(String::from("缓存的帧的字节数超过了上限"))
+        );
+        assert_eq!(weighing(&[MOST_WAITING + 1]).check(3), Ok(()));
     }
 
     #[test]

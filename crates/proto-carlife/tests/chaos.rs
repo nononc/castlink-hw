@@ -324,7 +324,7 @@ impl World {
         let mut rng = Rng::new(seed);
         let settings = Settings {
             medium: pick(&mut rng, &[Medium::Network, Medium::Multiplexed]),
-            backlog: pick(&mut rng, &[1, 3, 3]),
+            backlog: Duration::from_millis(pick(&mut rng, &[0, 100, 250])),
             sound_backlog: pick(&mut rng, &[0, 2, 50]),
             ..Settings::new([seed as u8; 32])
         };

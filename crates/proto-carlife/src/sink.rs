@@ -17,8 +17,11 @@
 //! 向上层报告的能力与本端的各项做法均由它得出。
 //!
 //! 画面在画面通道上逐帧推送（见 [`crate::video`]）。该通道的连接上待发送的至多是一帧，上一帧被下层取尽之后
-//! 才交出下一帧；其间到达的帧留在缓存之中，缓存满时作废并向上层请求一个关键帧。车机只凭画面通道判断手机是否
-//! 仍在：该通道上 [`BEAT`] 之内没有发出任何内容时，发出一个心跳。车机切换到其他界面时要求暂停，
+//! 才交出下一帧；其间到达的帧留在缓存之中。缓存以时长计（[`Settings::backlog`]，按计划的帧率换算为帧数），
+//! 另有字节数的上限（[`MOST_WAITING`]）：链路短暂停顿之后一同到达的各帧不超过该时长时按序发送，不丢弃任何一帧；
+//! 下层取尽一帧随即得到下一帧，不受帧率约束，缓存因此在链路恢复之后排空。超过时缓存的帧全部作废，
+//! 向上层请求一个关键帧，此后只等待关键帧：链路持续无法及时发送时，画面落后的时长因此不超过该上限与
+//! 正在发送的一帧。车机只凭画面通道判断手机是否仍在：该通道上 [`BEAT`] 之内没有发出任何内容时，发出一个心跳。车机切换到其他界面时要求暂停，
 //! 向上层报告画面不再显示；返回时要求开始，画面从一个关键帧恢复。
 //!
 //! 保存参数集的车机（见 [`crate::car::Profile`]）在一次连接之内只接受一份参数集。会话要求停止时，本端告知车机
@@ -74,6 +77,20 @@ pub const FEATURES_WITHIN: Duration = Duration::from_secs(1);
 /// 向车机告别之后，至多经过该时长即关闭各条连接：车机收到最后一条消息之后通常随即自行断开，
 /// 它迟迟不断开时不为它一直等待。
 pub const LEAVE_WITHIN: Duration = Duration::from_secs(2);
+
+/// 为画面通道缓存的画面的时长上限的通常取值。
+///
+/// 无线链路上其他无线电占用射频时，画面的到达或发送停顿一两百毫秒，其间的各帧随后一同到达或一同等待发送。
+/// 上限容纳 200 毫秒的停顿与缓存排空期间到达的帧，而链路持续无法及时发送时画面落后的时长仍以它为限。
+/// 每秒 60 帧时为 15 帧，30 帧时为 8 帧。
+pub const BACKLOG: Duration = Duration::from_millis(250);
+
+/// 为画面通道缓存的帧的字节数上限：缓存中已有帧时，加入一帧之后的字节数不得超过该值。
+///
+/// 缓存的字节数约为码率与 [`Settings::backlog`] 之积：码率为 20 Mbit/s、时长为 250 毫秒时约 0.6 MiB。
+/// 该上限是其三倍有余，容纳其中较大的关键帧。缓存中只有一帧时不受该上限约束：缓存所占的内存不超过该值与
+/// 单独一帧二者中较大的。
+pub const MOST_WAITING: usize = 2 * 1024 * 1024;
 
 /// 一次连接中的通道数。
 const CHANNELS: usize = Channel::ALL.len();
@@ -143,8 +160,9 @@ pub struct Settings {
     pub medium: Medium,
     /// 向车机声明的每秒帧数上限。
     pub max_frame_rate: u8,
-    /// 画面通道的连接无法及时发送时为它缓存的帧数上限。待发送的一帧须先经过缓存：设定为零时按一帧对待。
-    pub backlog: usize,
+    /// 画面通道的连接无法及时发送时为它缓存的画面的时长上限：按画面的帧率换算为帧数。
+    /// 待发送的一帧须先经过缓存：至少一帧。
+    pub backlog: Duration,
     /// 一条声音通道的连接无法及时发送时为它排队的声音包数上限。
     pub sound_backlog: usize,
     /// 随机数的种子，取自操作系统：内容加密的密钥由它生成。
@@ -167,15 +185,17 @@ impl Settings {
             },
             medium: Medium::default(),
             max_frame_rate: 30,
-            backlog: 3,
+            backlog: BACKLOG,
             sound_backlog: 50,
             seed,
         }
     }
 
-    /// 缓存的帧数上限：至少一帧。
-    fn frames(&self) -> usize {
-        self.backlog.max(1)
+    /// 画面为每秒 `frame_rate` 帧时缓存的帧数上限：[`Settings::backlog`] 之内的帧数，不足一帧的部分计为一帧，至少一帧。
+    fn frames(&self, frame_rate: u8) -> usize {
+        let micros = self.backlog.as_micros() * u128::from(frame_rate);
+        let frames = micros.div_ceil(1_000_000);
+        usize::try_from(frames).unwrap_or(usize::MAX).max(1)
     }
 }
 
@@ -697,7 +717,7 @@ impl Machine for Sink {
         if live.beat.is_some() != live.matched {
             return Err(String::from("发出心跳的时刻与协议的版本是否相符不一致"));
         }
-        live.picture.check(self.settings.frames())?;
+        live.picture.check(self.most_frames())?;
         for track in &live.tracks {
             track.check(self.settings.sound_backlog)?;
         }

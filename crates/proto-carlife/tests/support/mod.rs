@@ -45,6 +45,8 @@ fn place(channel: Channel) -> usize {
 
 pub fn settings() -> Settings {
     Settings {
+        // 每秒 30 帧时为 3 帧。
+        backlog: Duration::from_millis(100),
         sound_backlog: 4,
         ..Settings::new([7; 32])
     }

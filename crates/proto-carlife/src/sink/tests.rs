@@ -3,7 +3,9 @@
 use alloc::vec::Vec;
 
 use box_model::audio::PerLane;
+use box_model::capability::VideoPlan;
 use box_model::input::{InputKinds, Ratio};
+use box_model::video::Codec;
 
 use super::*;
 use crate::message::Encoder;
@@ -167,11 +169,34 @@ fn a_heartbeat_that_does_not_go_with_the_match_of_versions_does_not_pass() {
 #[test]
 fn what_the_picture_and_the_sound_find_wrong_does_not_pass() {
     assert_eq!(
-        broken(|sink| sink.settings.backlog = 0),
+        broken(|sink| sink.settings.backlog = Duration::ZERO),
         Ok(()),
         "没有缓存的帧时，上限为零同样成立"
     );
-    assert!(broken(|sink| sink.live.picture = picture::tests::overfull(3)).is_err());
+    // 尚无计划时按向车机声明的帧率上限换算：每秒 30 帧、250 毫秒为 8 帧。
+    assert_eq!(
+        broken(|sink| sink.live.picture = picture::tests::holding(8)),
+        Ok(())
+    );
+    assert_eq!(
+        broken(|sink| sink.live.picture = picture::tests::holding(9)),
+        Err(String::from("缓存的帧超过了上限"))
+    );
+    // 计划中有画面时按它的帧率换算：每秒 60 帧为 15 帧。
+    let at_sixty = |frames: usize| {
+        broken(|sink| {
+            planned(sink);
+            let video = VideoPlan {
+                codec: Codec::H264,
+                size: VIEW,
+                frame_rate: 60,
+            };
+            sink.live.plan.as_mut().expect("计划已下达").video = Some(video);
+            sink.live.picture = picture::tests::holding(frames);
+        })
+    };
+    assert_eq!(at_sixty(15), Ok(()));
+    assert_eq!(at_sixty(16), Err(String::from("缓存的帧超过了上限")));
     assert!(broken(|sink| sink.live.tracks[2] = sound::tests::overfull(50)).is_err());
     // 三条声音通道逐一核对。
     assert!(broken(|sink| sink.live.tracks[0] = sound::tests::overfull(50)).is_err());
