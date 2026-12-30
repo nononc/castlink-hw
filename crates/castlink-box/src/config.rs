@@ -4,10 +4,10 @@
 //!
 //! | 名称 | 含义 | 未给出时 |
 //! | --- | --- | --- |
-//! | `name` | 在手机上显示的名称；使用者在配置页上更改之后以更改的为准 | 必须给出 |
+//! | `name` | 在手机上显示的名称，至多 63 字节，不含控制字符；使用者在配置页上更改之后以更改的为准 | 必须给出 |
 //! | `phone-protocol` | 手机一侧的协议：`carplay`、`androidauto` 或 `carlife` | `carplay` |
 //! | `device-id` | 设备标识：六个字节的十六进制，以冒号分隔 | CarPlay：必须给出 |
-//! | `pin` | 配对口令；使用者在配置页上更改之后以更改的为准 | CarPlay：必须给出 |
+//! | `pin` | 配对口令，4 至 8 位数字；使用者在配置页上更改之后以更改的为准 | CarPlay：必须给出 |
 //! | `data` | 保存配件的身份、已配对的手机与使用者更改过的设定的目录，须已存在 | 必须给出 |
 //! | `androidauto-identity` | Android Auto 握手时出示的证书与私钥所在的目录，其中是证书 `certificate.pem` 与私钥 `key.pem` | Android Auto：必须给出 |
 //! | `androidauto-phone` | 手机的地址与端口，形如 `192.0.2.7:5277`：给出时由转接盒主动连接手机，用于调试 | 在端口 5288 上等待手机连接 |
@@ -24,7 +24,7 @@
 //! | `right-hand-drive` | 方向盘是否位于右侧：`yes` 或 `no` | `no` |
 //! | `host` | 转接盒在网络上的主机名 | [`HOST`] |
 //! | `announce` | 转接盒在手机所处网络上的地址；给出时在该网络上公布服务。设备具备蓝牙时，邀请中告知手机的即该地址 | 不公布 |
-//! | `multicast` | 公布服务与查找车机所用的多播经该本机地址所在的接口收发，通常与 `announce` 相同 | 由操作系统按路由选取接口 |
+//! | `multicast` | 公布服务与查找车机所用的多播经该本机地址所在的接口收发 | 给出了 `announce` 时与它相同；否则由操作系统按路由选取接口 |
 //! | `page` | 配置页监听的端口；给出时可以用浏览器打开转接盒的地址，查看它的状态并更改设定 | 不提供配置页 |
 //! | `browser` | 浏览器接收端监听的端口；给出时可以用浏览器打开转接盒的地址加该端口，观看投屏并以触摸或鼠标操作 | 不提供浏览器接收端 |
 //! | `identity` | 配件身份所在的目录，其中是证书链 `certificate.p7b` 与私钥 `private.x963` | 没有配件身份：手机要求配件认证时答复无法认证 |
@@ -41,6 +41,8 @@
 //! 否则不得给出；协议是 CarLife 时须给出 `car` 与 `neighbours` 之一。`car-usb` 只在车机一侧的协议是亿连时使用，
 //! 给出时不得给出 `car` 与 `neighbours`；`car-usb-attachment` 与 `car-usb-controller` 只与 `car-usb` 一并给出。
 //!
+//! `name` 与 `pin` 的规则与配置页上更改它们时的相同。`host` 与 `package` 给出时不能为空，`host` 至多 63 字节。
+//!
 //! `device-id`、`pin`、`announce`、`identity` 与 `bluetooth` 只在手机一侧的协议是 CarPlay 时使用，
 //! 以 `androidauto-` 开头的三项只在协议是 Android Auto 时使用，`carlife-encryption` 只在协议是 CarLife 时使用，
 //! 否则均不得给出。手机一侧的协议是 CarLife 时，`screen-width-mm` 与 `right-hand-drive` 没有作用：
@@ -51,6 +53,7 @@ use std::path::PathBuf;
 
 use ble_bluez::radio::Interval;
 use box_runtime::carplay::{hardware, Preferences};
+use box_runtime::console::{name, pin, MOST_NAME_BYTES, PIN_DIGITS};
 use box_runtime::hotspot::Hotspot;
 
 /// 未给出时邀请车机所报告的应用包名。
@@ -175,6 +178,7 @@ pub struct Common {
     /// 转接盒在网络上的主机名。
     pub host: String,
     /// 给出时，公布服务与查找车机所用的多播经该本机地址所在的接口收发；没有给出时由操作系统按路由选取接口。
+    /// 配置文件没有给出该项而给出了公布服务的地址时，取该地址。
     pub multicast: Option<Ipv4Addr>,
     /// 给出时，在该端口上提供配置页。
     pub page: Option<u16>,
@@ -360,7 +364,9 @@ impl Config {
             None | Some("carplay") => {
                 given.unused(&WITH_ANDROID_AUTO, "phone-protocol 为 androidauto")?;
                 given.unused(&WITH_CARLIFE, "phone-protocol 为 carlife")?;
-                let (device_id, pin) = (given.needed("device-id")?, given.needed("pin")?);
+                let (device_id, given_pin) = (given.needed("device-id")?, given.needed("pin")?);
+                let (least, most) = (PIN_DIGITS.start(), PIN_DIGITS.end());
+                let pin = pin(&given_pin).ok_or(format!("pin 应当是 {least} 至 {most} 位数字"))?;
                 if hardware(&device_id).is_none() {
                     let example = "device-id 应当是以冒号分隔的六个字节，例如 02:00:5E:10:00:01";
                     return Err(example.to_string());
@@ -433,6 +439,13 @@ impl Config {
             }
         }
         let package = given.take("package");
+        if package.as_deref() == Some("") {
+            return Err("package 不能为空".to_string());
+        }
+        let host = given.take("host").unwrap_or(HOST.to_string());
+        if host.is_empty() || host.len() > MOST_NAME_BYTES {
+            return Err(format!("host 不能为空，至多 {MOST_NAME_BYTES} 个字节"));
+        }
         if car_protocol == CarProtocol::CarLife {
             if package.is_some() {
                 return Err("package 只在 car-protocol 为 easyconn 时使用".to_string());
@@ -500,8 +513,10 @@ impl Config {
             carplay.identity = identity;
             carplay.bluetooth = bluetooth;
         }
+        let shown = name(&given.needed("name")?)
+            .ok_or(format!("name 至多 {MOST_NAME_BYTES} 个字节，不含控制字符"))?;
         let common = Common {
-            name: given.needed("name")?,
+            name: shown,
             data: given.needed("data")?.into(),
             car_protocol,
             car,
@@ -510,8 +525,10 @@ impl Config {
             package: package.unwrap_or(PACKAGE.to_string()),
             width_mm,
             right_hand_drive,
-            host: given.take("host").unwrap_or(HOST.to_string()),
-            multicast,
+            host,
+            // 服务公布在 `announce` 所在的网络上：没有另行给出时，多播经同一个接口收发。
+            // 只提供热点、没有上行网络的设备上，操作系统无法按路由选取接口。
+            multicast: multicast.or(announce),
             page,
             browser,
         };

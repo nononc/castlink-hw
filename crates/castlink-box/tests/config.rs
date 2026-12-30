@@ -104,7 +104,7 @@ fn every_item_can_be_given_in_any_order_among_comments_and_blank_lines() {
         neighbours = /proc/net/arp
         car = 2001:db8::7
         data = kept here
-        pin = 48 26
+        pin = 48260000
         device-id = 02:00:5e:10:00:02
         name = Rear Screen = 2
         identity = /etc/castlink/identity
@@ -117,7 +117,7 @@ fn every_item_can_be_given_in_any_order_among_comments_and_blank_lines() {
         Config {
             phone: Phone::CarPlay(CarPlay {
                 device_id: "02:00:5e:10:00:02".to_string(),
-                pin: "48 26".to_string(),
+                pin: "48260000".to_string(),
                 announce: Some(Ipv4Addr::new(192, 168, 50, 1)),
                 identity: Some(PathBuf::from("/etc/castlink/identity")),
                 bluetooth: None,
@@ -310,6 +310,56 @@ fn the_items_used_only_with_bluetooth_are_refused_without_it() {
         let explicit = format!("bluetooth = no\n{line}");
         assert_eq!(with(&explicit).expect_err("应当无法采用"), said);
     }
+}
+
+#[test]
+fn the_name_and_the_pin_follow_the_rules_of_the_page_and_the_host_and_package_are_not_empty() {
+    let replaced = |name: &str, value: &str| format!("{}{name} = {value}\n", without(name));
+    // 名称至多 63 字节，不含控制字符。
+    let longest = "屏".repeat(21);
+    let kept = Config::parse(&replaced("name", &longest)).expect("可以采用");
+    assert_eq!(kept.common.name, longest);
+    let said = "name 至多 63 个字节，不含控制字符";
+    assert_eq!(reason(&replaced("name", &format!("{longest}x"))), said);
+    assert_eq!(reason(&replaced("name", "前\u{7}排")), said);
+    // 配对口令是 4 至 8 位数字。
+    for pin in ["1234", "12345678"] {
+        assert!(Config::parse(&replaced("pin", pin)).is_ok(), "{pin}");
+    }
+    for pin in ["123", "123456789", "48 26", "abcd", "１２３４"] {
+        let said = "pin 应当是 4 至 8 位数字";
+        assert_eq!(reason(&replaced("pin", pin)), said, "{pin}");
+    }
+    // 主机名与应用包名给出时不能为空；主机名至多 63 字节。
+    assert_eq!(
+        with("host =").expect_err("应当无法采用"),
+        "host 不能为空，至多 63 个字节"
+    );
+    let long = format!("host = {}", "h".repeat(64));
+    assert_eq!(
+        with(&long).expect_err("应当无法采用"),
+        "host 不能为空，至多 63 个字节"
+    );
+    let fits = with(&format!("host = {}", "h".repeat(63))).expect("可以采用");
+    assert_eq!(fits.common.host.len(), 63);
+    assert_eq!(
+        with("package =").expect_err("应当无法采用"),
+        "package 不能为空"
+    );
+}
+
+#[test]
+fn multicast_goes_through_the_announced_address_unless_given_otherwise() {
+    let multicast = |more: &str| with(more).expect("可以采用").common.multicast;
+    let announced = Ipv4Addr::new(192, 168, 50, 1);
+    assert_eq!(multicast(""), None);
+    assert_eq!(multicast("announce = 192.168.50.1\n"), Some(announced));
+    let both = "announce = 192.168.50.1\nmulticast = 10.0.0.1\n";
+    assert_eq!(multicast(both), Some(Ipv4Addr::new(10, 0, 0, 1)));
+    assert_eq!(
+        multicast("multicast = 10.0.0.1\n"),
+        Some(Ipv4Addr::new(10, 0, 0, 1))
+    );
 }
 
 #[test]

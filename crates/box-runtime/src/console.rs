@@ -26,6 +26,8 @@ use crate::supervisor::{Command, Event};
 
 /// 使用者在配置页上提出的一项更改。
 pub use box_console::page::Change;
+/// 名称与配对口令可用与否的判断，以及其中的上限：配置文件给出的取值按同样的规则核对。
+pub use box_console::page::{name, pin, MOST_NAME_BYTES, PIN_DIGITS};
 
 /// 配置页：服务一侧的状态机之上是配置页的状态机。
 pub type Paged = Stack<Server, Page>;

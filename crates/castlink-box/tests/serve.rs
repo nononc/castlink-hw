@@ -516,7 +516,7 @@ fn with_nobody_there_the_box_restores_what_it_keeps_and_waits_for_both_sides() {
     std::fs::write(&written, "name = x\n").expect("可以写入");
     assert_eq!(failed(&[path]), (2, format!("{path}：缺少 device-id\n")));
     let text = format!(
-        "name = x\ndevice-id = 02:00:5E:10:00:01\npin = 1\ncar = 127.0.0.1\ndata = {}\n",
+        "name = x\ndevice-id = 02:00:5E:10:00:01\npin = 3939\ncar = 127.0.0.1\ndata = {}\n",
         missing.display()
     );
     std::fs::write(&written, text).expect("可以写入");
