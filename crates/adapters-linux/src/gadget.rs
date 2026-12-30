@@ -5,19 +5,19 @@
 //! 随后把控制器的名称写入设备的配置，由此连接总线；端口不再使用时从总线上断开，各线程随之结束。
 
 use std::fs::{self, OpenOptions};
-use std::io::{self, Read, Write};
+use std::io::{self, IoSlice, Read, Write};
 use std::os::fd::AsFd;
 use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, JoinHandle};
 
 use box_ports::Port;
 use box_types::usb::{Function, Interface, Notice, Request, ToHost};
-use box_types::{Segments, Supply};
+use box_types::{Pool, Segments, Supply};
 use bytes::BytesMut;
 
 use crate::reactor::Outlet;
@@ -26,11 +26,20 @@ use crate::reactor::Outlet;
 ///
 /// 部分设备控制器把较长的读取拆成几段，主机的传输以短包结束在第一段时读取并不完成；
 /// 该长度之内的读取在这些控制器上只占一段。
-const TRANSFER: usize = 16384;
+pub const TRANSFER: usize = 16384;
 
 /// 已拉取而尚未写完的传输的个数上限：写入的线程写出一次传输期间，其后的几次传输已在等待，
 /// 不必等端口再次被询问。
 const MOST_WAITING: usize = 4;
+
+/// 已读到而端口尚未取走的主机数据的段数上限。达到上限时读取的线程不再读取，主机的传输由总线的流量控制推迟。
+pub const MOST_HELD: usize = 8;
+
+/// 存放主机数据的缓冲池的块的大小。
+const BLOCK: usize = 4 * TRANSFER;
+
+/// 一次传输在一次写入中交出的段数上限。段数更多的传输先拼接为一块。
+const MOST_SLICES: usize = 16;
 
 /// 高速总线上批量端点的包长。传输的长度恰为它的整数倍时补发一个空包。
 const PACKET: usize = 512;
@@ -170,17 +179,21 @@ impl Attachment {
 
 /// 以 FunctionFS 提供一个 USB 功能的边界。
 ///
-/// 发往主机的数据每次拉取至多一次传输的量，尚未写完的传输达到上限时不再拉取；传输的长度恰为高速总线
-/// 包长的整数倍时补发一个空包。发给接口的控制请求一律不予支持。主机取消配置之后随即再次配置、其间端口未被询问时，
-/// 两次配置之间的不可用仍被报告，更早的往来不再报告。
+/// 发往主机的数据每次拉取至多一次传输的量，尚未写完的传输达到上限时不再拉取；一次传输的各段在一次写入中
+/// 交给端点，不先拼接为一块；传输的长度恰为高速总线包长的整数倍时补发一个空包。主机的数据读入一块反复使用的
+/// 缓冲区，读到的再抄入缓冲池的块中；已读到而尚未取走的数据达到 [`MOST_HELD`] 段时不再读取。
+/// 主机的数据随即被取走并释放时，稳定之后收发均不分配内存。发给接口的控制请求一律不予支持。
+/// 主机取消配置之后随即再次配置、其间端口未被询问时，两次配置之间的不可用仍被报告，更早的往来不再报告。
 pub struct Gadget {
     shared: Arc<Shared>,
-    /// 主机发来的各段字节，各带读到它时功能处于第几次配置之中。
-    received: Receiver<(u32, BytesMut)>,
+    /// 主机发来的各段字节，各带读到它时功能处于第几次配置之中。端口不再使用时先行关闭。
+    received: Option<Receiver<(u32, BytesMut)>>,
     /// 唤醒用的套接字中由端口读取的一端。
     woken: UnixStream,
     /// 交给写入线程的传输。端口不再使用时先行关闭。
-    transfers: Option<Sender<Vec<u8>>>,
+    transfers: Option<SyncSender<Segments>>,
+    /// 写入线程写完后交还的传输：其中不再有数据，存放各段的内存留待下一次传输使用。
+    spent: Receiver<Segments>,
     /// 交给写入线程而尚未写完的传输的个数。
     waiting: Arc<AtomicUsize>,
     attachment: Attachment,
@@ -191,6 +204,8 @@ pub struct Gadget {
     enabled: bool,
     /// 已取出而尚未交付的一段字节。
     held: Option<(u32, BytesMut)>,
+    /// 一次不含数据的传输，留待下一次拉取使用。
+    spare: Option<Segments>,
 }
 
 impl Gadget {
@@ -239,8 +254,9 @@ impl Gadget {
             changed: Condvar::new(),
             wake,
         });
-        let (deliveries, received) = mpsc::channel();
-        let (transfers, queued) = mpsc::channel();
+        let (deliveries, received) = mpsc::sync_channel(MOST_HELD);
+        let (transfers, queued) = mpsc::sync_channel(MOST_WAITING);
+        let (returns, spent) = mpsc::sync_channel(MOST_WAITING);
         let waiting = Arc::new(AtomicUsize::new(0));
         let attending = {
             let shared = Arc::clone(&shared);
@@ -259,13 +275,14 @@ impl Gadget {
             let waiting = Arc::clone(&waiting);
             thread::Builder::new()
                 .name("usb-to-host".into())
-                .spawn(move || send(to_host, &queued, &waiting, &shared))?
+                .spawn(move || send(to_host, &queued, &returns, &waiting, &shared))?
         };
         let gadget = Gadget {
             shared,
-            received,
+            received: Some(received),
             woken,
             transfers: Some(transfers),
+            spent,
             waiting,
             attachment: Attachment {
                 file: attachment,
@@ -275,6 +292,7 @@ impl Gadget {
             generation: 0,
             enabled: false,
             held: None,
+            spare: None,
         };
         // 无法连接总线时端口随即不再使用，各线程随之结束。
         gadget.attachment.attach()?;
@@ -287,6 +305,8 @@ impl Drop for Gadget {
     /// 无法断开时不等待：阻塞在读写中的线程不会结束。
     fn drop(&mut self) {
         self.transfers = None;
+        // 读取的线程可能正等待端口取走数据：队列关闭之后它不再等待。
+        self.received = None;
         self.shared.change(|course| course.closing = true);
         if self.attachment.detach().is_ok() {
             for thread in self.threads.drain(..) {
@@ -327,18 +347,24 @@ fn attend<C: Read + Write>(mut control: C, shared: &Shared) {
 }
 
 /// 在功能被配置期间读取主机发来的数据。取消配置的一刻进行中的读取出错，此后等待下一次配置。
-fn receive<F: Read>(mut from_host: F, deliveries: &Sender<(u32, BytesMut)>, shared: &Shared) {
+///
+/// 每次读取用同一块缓冲区，读到的字节抄入缓冲池的块中：不必在每次读取之前分配并清零一整段内存。
+/// 端口尚未取走的数据达到上限时，线程等待端口取走之后再读取。
+fn receive<F: Read>(mut from_host: F, deliveries: &SyncSender<(u32, BytesMut)>, shared: &Shared) {
+    let mut scratch = vec![0; TRANSFER].into_boxed_slice();
+    let mut pool = Pool::new(BLOCK);
     let mut generation = 0;
     while let Some(current) = shared.enabled_after(generation) {
         generation = current;
         let mut errors = 0;
         while errors < MOST_ERRORS {
-            let mut bytes = BytesMut::zeroed(TRANSFER);
-            match from_host.read(&mut bytes) {
+            match from_host.read(&mut scratch) {
                 Ok(length) if length > 0 => {
                     errors = 0;
-                    bytes.truncate(length);
-                    if deliveries.send((generation, bytes)).is_err() {
+                    let read = scratch.get(..length).unwrap_or_default();
+                    let buffer = pool.reserve(read.len());
+                    buffer.extend_from_slice(read);
+                    if deliveries.send((generation, buffer.split())).is_err() {
                         return;
                     }
                     shared.wake();
@@ -359,21 +385,54 @@ fn receive<F: Read>(mut from_host: F, deliveries: &Sender<(u32, BytesMut)>, shar
     }
 }
 
-/// 逐次写出交来的传输。写入出错时该次传输作废：功能不可用时上层另行得到报告。
+/// 逐次写出交来的传输，写完后把它交还端口。写入出错时该次传输作废：功能不可用时上层另行得到报告。
 fn send<T: Write>(
     mut to_host: T,
-    queued: &Receiver<Vec<u8>>,
+    queued: &Receiver<Segments>,
+    returns: &SyncSender<Segments>,
     waiting: &AtomicUsize,
     shared: &Shared,
 ) {
-    while let Ok(transfer) = queued.recv() {
-        if to_host.write_all(&transfer).is_ok() && transfer.len().is_multiple_of(PACKET) {
+    let mut joined = Vec::with_capacity(TRANSFER);
+    while let Ok(mut transfer) = queued.recv() {
+        let length = transfer.bytes();
+        if write(&mut to_host, &mut transfer, &mut joined) && length.is_multiple_of(PACKET) {
             let _ = to_host.write(&[]);
         }
+        transfer.advance(transfer.bytes());
+        // 交还的个数不超过已拉取而尚未写完的个数，队列因此不会已满。
+        let _ = returns.try_send(transfer);
         waiting.fetch_sub(1, Ordering::SeqCst);
         // 端口此后可以再次拉取。
         shared.wake();
     }
+}
+
+/// 写出一次传输。各段在一次写入中交给端点，端点把一次写入作为一次传输发出；段数超过 [`MOST_SLICES`] 时
+/// 先在 `joined` 中拼接为一块。一次写入只写出一部分时，其余部分接着写出。全部写出时返回 `true`。
+fn write<T: Write>(to_host: &mut T, transfer: &mut Segments, joined: &mut Vec<u8>) -> bool {
+    if transfer.count() > MOST_SLICES {
+        joined.clear();
+        for part in transfer.parts() {
+            joined.extend_from_slice(part);
+        }
+        return to_host.write_all(joined).is_ok();
+    }
+    while !transfer.is_empty() {
+        let mut slices = [IoSlice::new(&[]); MOST_SLICES];
+        let parts = transfer.parts();
+        for (slice, part) in slices.iter_mut().zip(parts) {
+            *slice = IoSlice::new(part);
+        }
+        let filled = slices.get(..parts.len()).unwrap_or(&slices);
+        match to_host.write_vectored(filled) {
+            Ok(0) => return false,
+            Ok(written) => transfer.advance(written.min(transfer.bytes())),
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(_) => return false,
+        }
+    }
+    true
 }
 
 impl Port<Function> for Gadget {
@@ -393,7 +452,8 @@ impl Port<Function> for Gadget {
         loop {
             // 先取数据，再看配置：数据所属的配置此时必已记录，可用与否因此先于属于它的数据报告。
             if self.held.is_none() {
-                self.held = self.received.try_recv().ok();
+                let received = self.received.as_ref();
+                self.held = received.and_then(|received| received.try_recv().ok());
             }
             let course = *self.shared.course();
             let superseded = course.enables > self.generation;
@@ -422,14 +482,17 @@ impl Port<Function> for Gadget {
         };
         let mut pulled = false;
         while self.enabled && self.waiting.load(Ordering::SeqCst) < MOST_WAITING {
-            let mut segments = Segments::default();
-            supply.pull(ToHost, TRANSFER, &mut segments);
-            if segments.is_empty() {
+            let spare = self.spare.take().or_else(|| self.spent.try_recv().ok());
+            let mut transfer = spare.unwrap_or_default();
+            supply.pull(ToHost, TRANSFER, &mut transfer);
+            if transfer.is_empty() {
+                self.spare = Some(transfer);
                 break;
             }
             pulled = true;
             self.waiting.fetch_add(1, Ordering::SeqCst);
-            if transfers.send(segments.parts().concat()).is_err() {
+            // 尚未写完的传输不超过队列的容量，队列因此不会已满；写入的线程已结束时该次传输作废。
+            if transfers.try_send(transfer).is_err() {
                 self.waiting.fetch_sub(1, Ordering::SeqCst);
                 break;
             }

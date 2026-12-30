@@ -1,16 +1,17 @@
 //! 以 FunctionFS 提供的 USB 功能：描述符的内容；主机配置与取消配置时的报告；主机的数据按所属的配置交付；
-//! 发往主机的数据逐次传输，长度恰为包长的整数倍时补发空包；控制请求不予支持；
+//! 尚未取走的数据达到上限时不再读取；发往主机的数据逐次传输，各段在一次写入中交出，
+//! 长度恰为包长的整数倍时补发空包；控制请求不予支持；
 //! 创建时连接总线，被要求时重新连接，不再使用时断开并结束各线程。
 
 use std::fs;
-use std::io::{self, Read, Write};
+use std::io::{self, IoSlice, Read, Write};
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::mpsc::{self, Receiver, Sender, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use adapters_linux::gadget::{descriptors, strings, Gadget};
+use adapters_linux::gadget::{descriptors, strings, Gadget, MOST_HELD};
 use adapters_linux::Reactor;
 use box_ports::{Port, Reactor as _};
 use box_types::usb::{Interface, Notice, Request, ToHost};
@@ -73,6 +74,12 @@ impl Write for Endpoint {
             .expect("未中毒")
             .push(Io::Write(bytes.to_vec()));
         Ok(bytes.len())
+    }
+
+    /// 一次写入交出的各段记为一次写入：端点把它们作为一次传输发出。
+    fn write_vectored(&mut self, parts: &[IoSlice<'_>]) -> io::Result<usize> {
+        let whole: Vec<u8> = parts.iter().flat_map(|part| part.to_vec()).collect();
+        self.write(&whole)
     }
 
     fn flush(&mut self) -> io::Result<()> {
@@ -378,6 +385,53 @@ fn what_the_host_sends_is_delivered_in_order_while_configured() {
     assert_eq!(bench.from_host.log()[0], Io::Read(16384));
 }
 
+/// 对来自主机的端点已开始的读取次数。
+fn reads(bench: &Bench) -> usize {
+    let log = bench.from_host.log();
+    log.iter().filter(|io| matches!(io, Io::Read(_))).count()
+}
+
+#[test]
+fn reading_from_the_host_stops_while_as_many_pieces_as_allowed_wait_to_be_taken() {
+    let mut bench = Bench::new("held");
+    bench.enable();
+    let pieces: Vec<Vec<u8>> = (0..MOST_HELD as u8 + 5)
+        .map(|index| vec![index; 3])
+        .collect();
+    for piece in &pieces {
+        bench.from_host.give(piece.clone());
+    }
+
+    // 排满之后又读到的一段等待端口取走，此前不再读取。
+    bench.read_by_thread(&Side::FromHost, MOST_HELD + 1);
+    let soon = bench.reactor.now() + Duration::from_millis(150);
+    while bench.reactor.now() < soon {
+        bench.reactor.wait(Some(soon));
+    }
+    assert_eq!(reads(&bench), MOST_HELD + 1);
+
+    for piece in &pieces {
+        assert_eq!(bench.next(), received(piece));
+    }
+    bench.read_by_thread(&Side::FromHost, pieces.len() + 1);
+}
+
+#[test]
+fn the_threads_end_when_the_port_is_dropped_while_pieces_wait_to_be_taken() {
+    let mut bench = Bench::new("held-dropped");
+    bench.enable();
+    for _ in 0..MOST_HELD + 1 {
+        bench.from_host.give(b"kept");
+    }
+    bench.read_by_thread(&Side::FromHost, MOST_HELD + 1);
+
+    bench.close();
+
+    let ended = reads(&bench);
+    std::thread::sleep(Duration::from_millis(50));
+    assert_eq!(reads(&bench), ended, "各线程结束之后不再读取");
+}
+
 #[test]
 fn what_the_host_sent_before_being_unconfigured_is_not_delivered_afterwards() {
     let mut bench = Bench::new("stale");
@@ -518,6 +572,26 @@ fn each_time_at_most_one_transfer_is_asked_for_and_its_parts_are_written_togethe
     // 第二次没有取到数据，此后不再索取。
     assert_eq!(asked, [(ToHost, 16384), (ToHost, 16384)]);
     assert_eq!(bench.written(1), [b"headbody".to_vec()]);
+}
+
+#[test]
+fn a_transfer_of_very_many_parts_is_still_written_in_one_write() {
+    let mut bench = Bench::new("many-parts");
+    bench.enable();
+
+    let pulled = bench
+        .gadget()
+        .pull(&mut |_: ToHost, _: usize, out: &mut Segments| {
+            if out.is_empty() {
+                for letter in b'a'..=b't' {
+                    out.push(Bytes::copy_from_slice(&[letter]));
+                }
+            }
+        });
+    bench.release.send(()).expect("线程在运行");
+
+    assert!(pulled);
+    assert_eq!(bench.written(1), [b"abcdefghijklmnopqrst".to_vec()]);
 }
 
 #[test]

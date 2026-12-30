@@ -105,7 +105,8 @@ unsafe impl GlobalAlloc for MeteredAllocator {
     }
 }
 
-fn allocations_so_far() -> u64 {
+/// 当前线程自启动以来的分配次数。线程上无法包裹在 [`measure`] 中的代码，由相继两次读数之差得知其分配次数。
+pub fn allocations_so_far() -> u64 {
     COUNTERS.with(|counters| counters.allocations.get())
 }
 
