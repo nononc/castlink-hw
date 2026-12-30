@@ -1,9 +1,10 @@
 //! 反应器交给外部端口的能力：时钟与反应器一致；登记的套接字有动静时等待结束；
-//! 要求的时刻到达时等待结束，该要求只对下一次等待有效。
+//! 要求的时刻到达时等待结束，该要求只对下一次等待有效。其他线程经反应器给出的句柄结束等待。
 
 use std::io::Write;
 use std::os::fd::AsFd;
 use std::os::unix::net::UnixStream;
+use std::sync::mpsc;
 use std::thread;
 use std::time::Duration;
 
@@ -77,4 +78,39 @@ fn a_time_asked_for_ends_the_next_wait_and_only_that_one() {
     outlet.recall(now + PATIENCE);
     reactor.wait(None);
     assert!(reactor.now() < now + PATIENCE);
+}
+
+#[test]
+fn another_thread_ends_a_wait_through_the_waker() {
+    let mut reactor = Reactor::new().expect("可以创建反应器");
+    let waker = reactor.waker();
+    let (started, waiting) = mpsc::channel();
+
+    let rouser = thread::spawn(move || {
+        waiting.recv().expect("等待即将开始");
+        waker.wake();
+    });
+    let before = reactor.now();
+    started.send(()).expect("线程正在等待");
+    reactor.wait(Some(before + PATIENCE));
+
+    assert!(reactor.now() < before + PATIENCE, "被唤醒时等待结束");
+    rouser.join().expect("线程正常结束");
+}
+
+#[test]
+fn a_wake_before_the_wait_ends_the_next_wait_and_only_that_one() {
+    let mut reactor = Reactor::new().expect("可以创建反应器");
+    reactor.waker().wake();
+
+    let before = reactor.now();
+    reactor.wait(Some(before + PATIENCE));
+    assert!(
+        reactor.now() < before + PATIENCE,
+        "此前的唤醒使等待随即结束"
+    );
+
+    let quiet = reactor.now();
+    reactor.wait(Some(quiet + Duration::from_millis(60)));
+    assert!(reactor.now() >= quiet + Duration::from_millis(60));
 }

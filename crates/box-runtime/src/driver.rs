@@ -2,20 +2,23 @@
 //!
 //! 驱动按状态机约定的次序调用它（见 `box_types::Machine`）：交付一项输入，取尽动作，向各条可以发出数据的通道
 //! 拉取，直到二者均不再有所得，然后才交付下一项输入。状态机提出的要求交给端口执行，上报的事件留待调用方取走，
-//! 交出的计算立即执行、结果作为下一项输入送回。输入依次取自：已完成的计算、端口的报告、到期的唤醒。
+//! 交出的计算在另一个线程上执行，其间状态机正常处理其他输入；结果得出时唤醒等待，并先于端口的报告送回。
+//! 输入依次取自：已完成的计算、端口的报告、到期的唤醒。
 //!
 //! 各方的输入接连不断时，任何一方都不会一直等待：下方由几个端口组成时，各个端口轮流被先询问
 //! （`box_ports::Port::poll_turn`）；端口的报告每交付 [`MOST_BEFORE_WAKE`] 项，到期的唤醒即获得一次交付的机会。
 //!
-//! 驱动自身不等待任何事物：无事可做时调用 [`Reactor::wait`]，等到端口可能有新的动静或状态机要求的唤醒时刻。
-//! 整个过程在一个线程内进行。
+//! 驱动自身不等待任何事物：无事可做时调用 [`Reactor::wait`]，等到端口可能有新的动静、计算得出结果
+//! 或状态机要求的唤醒时刻。状态机只在调用驱动的线程内被调用。
 
-use std::collections::VecDeque;
+use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
+use std::task::Waker;
+use std::thread;
 
 use box_ports::{Port, Reactor};
 use box_types::{
-    Boundary, DoneOf, Input, Instant, Job, LaneOf, Machine, Never, NoticeOf, Output, RequestOf,
-    Segments, Strict, Top,
+    Boundary, Input, Instant, Job, LaneOf, Machine, Never, NoticeOf, Output, RequestOf, Segments,
+    Strict, Top,
 };
 
 /// 端口的报告接连交付至多该项数之后，到期的唤醒先于下一项报告交付。
@@ -32,8 +35,77 @@ pub struct Driver<M: Machine, P, R> {
     since_wake: u32,
     /// 状态机已上报、调用方尚未取走的事件。
     events: Vec<NoticeOf<M::Up>>,
-    /// 已执行完毕、尚未送回状态机的计算结果。
-    finished: VecDeque<DoneOf<M>>,
+    /// 执行计算的线程。状态机交出第一项计算时创建。
+    workshop: Option<Workshop<M::Job>>,
+}
+
+/// 执行计算的线程：各项计算按交出的先后逐项执行，结果按同样的先后返回。
+struct Workshop<J: Job> {
+    /// 交给线程的计算。驱动不再使用时关闭，线程执行完进行中的一项之后结束。
+    jobs: Sender<J>,
+    /// 线程得出的结果。
+    finished: Receiver<J::Done>,
+    /// 已交出而结果尚未取回的计算的项数。
+    outstanding: usize,
+}
+
+/// 线程结束时唤醒等待：计算 panic 时，驱动由此得知线程已结束。
+struct Parting(Waker);
+
+impl Drop for Parting {
+    fn drop(&mut self) {
+        self.0.wake_by_ref();
+    }
+}
+
+impl<J: Job> Workshop<J> {
+    /// 创建执行计算的线程，每得出一项结果以 `waker` 唤醒等待。
+    fn open(waker: Waker) -> Self {
+        let (jobs, queued) = mpsc::channel::<J>();
+        let (results, finished) = mpsc::channel();
+        let run = move || {
+            // 结果的发送端先于唤醒关闭：驱动被唤醒时已能得知线程结束。
+            let parting = Parting(waker);
+            let results = results;
+            while let Ok(job) = queued.recv() {
+                if results.send(job.run()).is_err() {
+                    return;
+                }
+                parting.0.wake_by_ref();
+            }
+        };
+        let spawned = thread::Builder::new().name("jobs".into()).spawn(run);
+        if let Err(error) = spawned {
+            panic!("无法创建执行计算的线程：{error}");
+        }
+        Workshop {
+            jobs,
+            finished,
+            outstanding: 0,
+        }
+    }
+
+    fn start(&mut self, job: J) {
+        self.outstanding += 1;
+        if self.jobs.send(job).is_err() {
+            panic!("执行计算的线程已结束");
+        }
+    }
+
+    /// 取回下一项已得出的结果。
+    fn take(&mut self) -> Option<J::Done> {
+        if self.outstanding == 0 {
+            return None;
+        }
+        match self.finished.try_recv() {
+            Ok(done) => {
+                self.outstanding -= 1;
+                Some(done)
+            }
+            Err(TryRecvError::Empty) => None,
+            Err(TryRecvError::Disconnected) => panic!("执行计算的线程已结束"),
+        }
+    }
 }
 
 impl<M, P, R> Driver<M, P, R>
@@ -51,7 +123,7 @@ where
             turn: 0,
             since_wake: 0,
             events: Vec::new(),
-            finished: VecDeque::new(),
+            workshop: None,
         };
         let now = driver.reactor.now();
         driver.settle(now);
@@ -121,7 +193,7 @@ where
     /// 下一项输入：已完成的计算先于端口的报告，端口的报告先于到期的唤醒；报告接连交付了
     /// [`MOST_BEFORE_WAKE`] 项时，到期的唤醒先交付一次。
     fn next_input(&mut self) -> Option<Input<M::Down, M::Up, M::Job>> {
-        if let Some(done) = self.finished.pop_front() {
+        if let Some(done) = self.workshop.as_mut().and_then(Workshop::take) {
             return Some(Input::Done(done));
         }
         if self.since_wake >= MOST_BEFORE_WAKE {
@@ -179,7 +251,13 @@ where
             match output {
                 Output::Below(request) => self.ports.request(request),
                 Output::Above(event) => self.events.push(event),
-                Output::Job(job) => self.finished.push_back(job.run()),
+                Output::Job(job) => {
+                    let reactor = &self.reactor;
+                    let workshop = self
+                        .workshop
+                        .get_or_insert_with(|| Workshop::open(reactor.waker()));
+                    workshop.start(job);
+                }
             }
         }
         acted

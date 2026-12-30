@@ -6,6 +6,10 @@ use std::collections::{BTreeMap, VecDeque};
 use std::convert::Infallible;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::rc::Rc;
+use std::sync::mpsc::{self, Receiver};
+use std::sync::{Arc, Condvar, Mutex};
+use std::task::{Wake, Waker};
+use std::thread::{self, ThreadId};
 use std::time::Duration;
 
 use box_ports::{Absent, Port, Reactor};
@@ -23,7 +27,6 @@ fn at(millis: u64) -> Instant {
     Instant::from_origin(Duration::from_millis(millis))
 }
 
-#[derive(Debug, PartialEq, Eq)]
 enum Order {
     /// 上报一个数。
     Say(u32),
@@ -31,6 +34,10 @@ enum Order {
     WakeAt(Instant),
     /// 交出一项计算：该数的平方。
     Square(u32),
+    /// 交出一项计算：该数的平方，用例放行之后才得出。
+    SquareOnceReleased(u32, Receiver<()>),
+    /// 交出一项 panic 的计算。
+    Fail,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -41,13 +48,40 @@ enum Seen {
     Squared(u32),
 }
 
-struct Squaring(u32);
+struct Squaring {
+    number: u32,
+    /// 用例放行之前计算不结束。
+    gate: Option<Receiver<()>>,
+    /// 交出该计算的线程。
+    issuer: ThreadId,
+    fails: bool,
+}
+
+impl Squaring {
+    fn of(number: u32) -> Self {
+        Squaring {
+            number,
+            gate: None,
+            issuer: thread::current().id(),
+            fails: false,
+        }
+    }
+}
 
 impl Job for Squaring {
     type Done = u32;
 
     fn run(self) -> u32 {
-        self.0 * self.0
+        assert!(!self.fails, "该计算无法完成");
+        if let Some(gate) = self.gate {
+            assert_ne!(
+                thread::current().id(),
+                self.issuer,
+                "计算在调用状态机的线程上执行"
+            );
+            gate.recv().expect("用例放行计算");
+        }
+        self.number * self.number
     }
 }
 
@@ -92,7 +126,22 @@ impl Machine for Echo {
             Input::Above(Order::Say(number)) => self.report(Seen::Said(number)),
             Input::Above(Order::WakeAt(at)) => self.wake = Some(at),
             Input::Above(Order::Square(number)) => {
-                self.outputs.push_back(Output::Job(Squaring(number)));
+                self.outputs.push_back(Output::Job(Squaring::of(number)));
+            }
+            Input::Above(Order::SquareOnceReleased(number, gate)) => {
+                let gate = Some(gate);
+                let job = Squaring {
+                    gate,
+                    ..Squaring::of(number)
+                };
+                self.outputs.push_back(Output::Job(job));
+            }
+            Input::Above(Order::Fail) => {
+                let job = Squaring {
+                    fails: true,
+                    ..Squaring::of(0)
+                };
+                self.outputs.push_back(Output::Job(job));
             }
             Input::Done(square) => self.report(Seen::Squared(square)),
             Input::Tick => {
@@ -147,6 +196,36 @@ struct World {
     arriving: VecDeque<Vec<Notice>>,
     /// 等待提前返回：时刻不拨到期限。
     early: bool,
+    /// 等待由其他线程的唤醒结束：时刻不变。
+    roused: bool,
+    bell: Arc<Bell>,
+}
+
+/// 其他线程对等待的唤醒。
+#[derive(Default)]
+struct Bell {
+    rung: Mutex<bool>,
+    ringing: Condvar,
+}
+
+impl Bell {
+    /// 等到被唤醒过，并清除该次唤醒。迟迟没有唤醒时用例失败。
+    fn heard(&self) {
+        let rung = self.rung.lock().expect("持有锁期间不 panic");
+        let (mut rung, waited) = self
+            .ringing
+            .wait_timeout_while(rung, Duration::from_secs(30), |rung| !*rung)
+            .expect("持有锁期间不 panic");
+        assert!(!waited.timed_out(), "等待没有被其他线程唤醒");
+        *rung = false;
+    }
+}
+
+impl Wake for Bell {
+    fn wake(self: Arc<Self>) {
+        *self.rung.lock().expect("持有锁期间不 panic") = true;
+        self.ringing.notify_all();
+    }
 }
 
 type Shared = Rc<RefCell<World>>;
@@ -190,12 +269,20 @@ impl Reactor for Clock {
     fn wait(&mut self, deadline: Option<Instant>) {
         let mut world = self.0.borrow_mut();
         world.waits.push(deadline);
+        if world.roused {
+            world.bell.heard();
+            return;
+        }
         if let (Some(deadline), false) = (deadline, world.early) {
             world.now = Some(deadline);
         }
         if let Some(arrived) = world.arriving.pop_front() {
             world.notices.extend(arrived);
         }
+    }
+
+    fn waker(&self) -> Waker {
+        Waker::from(Arc::clone(&self.0.borrow().bell))
     }
 }
 
@@ -348,18 +435,64 @@ fn a_wait_that_ends_early_does_not_wake_the_machine() {
 }
 
 #[test]
-fn a_computation_is_run_and_its_result_comes_back_before_the_next_notice() {
+fn the_result_of_a_computation_comes_back_before_the_next_notice() {
     let (mut driver, world) = driven();
-    world.borrow_mut().notices.push_back(accepted(1));
+    let bell = Arc::clone(&world.borrow().bell);
 
     driver.command(Order::Square(7));
-    assert_eq!(driver.take_events(), [], "结果作为下一项输入送回");
+    bell.heard();
+    world.borrow_mut().notices.push_back(accepted(1));
     driver.turn();
 
     assert_eq!(
         driver.take_events(),
         [Seen::Squared(49), Seen::Opened(ConnId(1))]
     );
+}
+
+#[test]
+fn a_computation_runs_on_another_thread_and_notices_reach_the_machine_meanwhile() {
+    let (mut driver, world) = driven();
+    let (release, gate) = mpsc::channel();
+    world.borrow_mut().notices.push_back(accepted(1));
+
+    driver.command(Order::SquareOnceReleased(7, gate));
+    driver.turn();
+    assert_eq!(driver.take_events(), [Seen::Opened(ConnId(1))]);
+
+    release.send(()).expect("计算正在等待放行");
+    world.borrow_mut().roused = true;
+    driver.turn();
+    assert_eq!(driver.take_events(), [Seen::Squared(49)]);
+}
+
+#[test]
+fn computations_are_finished_in_the_order_they_were_issued() {
+    let (mut driver, world) = driven();
+    let (release, gate) = mpsc::channel();
+
+    driver.command(Order::SquareOnceReleased(2, gate));
+    driver.command(Order::Square(3));
+    release.send(()).expect("计算正在等待放行");
+    world.borrow_mut().roused = true;
+    let mut seen = Vec::new();
+    while seen.len() < 2 {
+        driver.turn();
+        seen.extend(driver.take_events());
+    }
+
+    assert_eq!(seen, [Seen::Squared(4), Seen::Squared(9)]);
+}
+
+#[test]
+#[should_panic(expected = "执行计算的线程已结束")]
+fn a_computation_that_panics_brings_the_driver_down() {
+    let (mut driver, world) = driven();
+    let bell = Arc::clone(&world.borrow().bell);
+
+    driver.command(Order::Fail);
+    bell.heard();
+    driver.turn();
 }
 
 #[test]

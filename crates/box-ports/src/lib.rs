@@ -11,6 +11,8 @@
 
 pub mod storage;
 
+use std::task::Waker;
+
 use box_types::identity::{self, Identity};
 use box_types::{Both, Boundary, Either, Instant, Nothing, Segments, Supply};
 
@@ -137,6 +139,10 @@ pub trait Reactor {
 
     /// 等待，直到任一端口可能有新的报告、可能可以发出更多数据，或到达 `deadline`。可以提前返回。
     fn wait(&mut self, deadline: Option<Instant>);
+
+    /// 供其他线程结束等待的句柄：它被调用之后，进行中的等待随即返回；此刻没有进行中的等待时，
+    /// 下一次等待随即返回。
+    fn waker(&self) -> Waker;
 }
 
 #[cfg(test)]

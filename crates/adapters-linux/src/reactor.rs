@@ -4,6 +4,8 @@ use std::net::Ipv4Addr;
 use std::os::fd::{AsRawFd, BorrowedFd};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::Arc;
+use std::task::{Wake, Waker};
 use std::time::{Instant as Monotonic, SystemTime};
 
 use box_types::Instant;
@@ -65,6 +67,23 @@ impl Outlet {
     }
 }
 
+/// 其他线程的唤醒在等待中的标记。
+const ROUSED: Token = Token(1);
+
+/// 供其他线程结束反应器的等待。
+struct Rouse(mio::Waker);
+
+impl Wake for Rouse {
+    fn wake(self: Arc<Self>) {
+        self.wake_by_ref();
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+        // 无法写入时，此前的唤醒尚未被等待取走，等待仍会返回。
+        let _ = self.0.wake();
+    }
+}
+
 /// 操作系统的单调时钟，以及对套接字的等待。全部端口须取自同一个反应器，等待才能被它们的套接字唤醒。
 pub struct Reactor {
     poll: Poll,
@@ -77,12 +96,14 @@ pub struct Reactor {
     sockets: Rc<RefCell<Sockets>>,
     /// 端口对下一次等待的时限。
     recall: Recall,
+    rouse: Arc<Rouse>,
 }
 
 impl Reactor {
     pub fn new() -> io::Result<Self> {
         let poll = Poll::new()?;
         let sockets = Sockets::new(poll.registry().try_clone()?);
+        let rouse = Arc::new(Rouse(mio::Waker::new(poll.registry(), ROUSED)?));
         Ok(Reactor {
             poll,
             events: Events::with_capacity(EVENTS),
@@ -90,6 +111,7 @@ impl Reactor {
             started: SystemTime::now(),
             sockets: Rc::new(RefCell::new(sockets)),
             recall: Recall::default(),
+            rouse,
         })
     }
 
@@ -163,5 +185,9 @@ impl box_ports::Reactor for Reactor {
             Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
             Err(error) => panic!("等待套接字时出错：{error}"),
         }
+    }
+
+    fn waker(&self) -> Waker {
+        Waker::from(Arc::clone(&self.rouse))
     }
 }
