@@ -9,6 +9,7 @@ use std::task::{Wake, Waker};
 use std::time::{Instant as Monotonic, SystemTime};
 
 use box_types::Instant;
+use mio::event::{Event, Source};
 use mio::unix::SourceFd;
 use mio::{Events, Interest, Poll, Registry, Token};
 
@@ -16,7 +17,7 @@ use crate::tcp::Tcp;
 use crate::udp::{Sockets, Udp};
 use crate::wireless::Wireless;
 
-/// 一次等待中至多取回的事件数。事件只用于唤醒，其内容不被读取。
+/// 一次等待中至多取回的事件数。其余的事件由下一次等待取回。
 const EVENTS: usize = 64;
 
 /// 端口对下一次等待的时限：没有套接字可等的端口据此要求等待按时结束。
@@ -33,7 +34,7 @@ impl Recall {
     }
 }
 
-/// 外来的套接字在等待中的标记。事件只用于唤醒，其内容不被读取。
+/// 不逐个登记的套接字在等待中的标记。事件只用于唤醒，其内容不被读取。
 const WAKE: Token = Token(0);
 
 /// 反应器交给不由本 crate 提供的端口的能力：它的时钟，要求等待按时结束，把套接字登记到等待中。
@@ -70,6 +71,141 @@ impl Outlet {
 /// 其他线程的唤醒在等待中的标记。
 const ROUSED: Token = Token(1);
 
+/// 逐个登记的套接字在等待中的标记自该值起。
+const FIRST: usize = 2;
+
+/// 一个套接字自上次尝试以来可能有的动静。
+#[derive(Clone, Copy)]
+struct Mark {
+    /// 可能可以读取或接受。
+    readable: bool,
+    /// 可能可以写入。
+    writable: bool,
+}
+
+/// 逐个登记的套接字各自的动静：等待把操作系统报告的动静记在此处，端口据此只尝试有动静的套接字。
+///
+/// 操作系统只在套接字的状态变化时报告一次。端口因此在操作系统表示暂无可读、暂不可写之后才清除相应的记录，
+/// 此前每次被询问都继续尝试。
+pub(crate) struct Hub {
+    registry: Registry,
+    /// 各个标记的记录，以标记减去 [`FIRST`] 为下标。
+    marks: RefCell<Vec<Mark>>,
+    /// 已归还、可供再次使用的下标。
+    free: RefCell<Vec<usize>>,
+    /// 端口至此对套接字尝试的次数。
+    attempts: Cell<u64>,
+}
+
+impl Hub {
+    pub(crate) fn new(registry: Registry) -> Self {
+        Hub {
+            registry,
+            marks: RefCell::new(Vec::new()),
+            free: RefCell::new(Vec::new()),
+            attempts: Cell::new(0),
+        }
+    }
+
+    /// 登记一个套接字。它此前可能已有动静：登记之时记为可读、可写，由第一次尝试得知实情。
+    pub(crate) fn watch(
+        self: &Rc<Self>,
+        source: &mut impl Source,
+        interests: Interest,
+    ) -> io::Result<Watch> {
+        let fresh = Mark {
+            readable: true,
+            writable: true,
+        };
+        let mut marks = self.marks.borrow_mut();
+        let index = self.free.borrow_mut().pop().unwrap_or(marks.len());
+        // 先占用下标再登记：登记失败时下标随返回的 `Watch` 归还。
+        match marks.get_mut(index) {
+            Some(mark) => *mark = fresh,
+            None => marks.push(fresh),
+        }
+        let watch = Watch {
+            hub: Rc::clone(self),
+            index,
+        };
+        self.registry
+            .register(source, Token(FIRST + index), interests)?;
+        Ok(watch)
+    }
+
+    /// 记下操作系统报告的一项动静。连接出错或被关闭时，读取与写入都应当再尝试一次以得知结果。
+    fn note(&self, event: &Event) {
+        let Some(index) = event.token().0.checked_sub(FIRST) else {
+            return;
+        };
+        let ended = event.is_error() || event.is_read_closed() || event.is_write_closed();
+        if let Some(mark) = self.marks.borrow_mut().get_mut(index) {
+            mark.readable |= event.is_readable() || ended;
+            mark.writable |= event.is_writable() || ended;
+        }
+    }
+
+    fn mark(&self, index: usize) -> Mark {
+        let marks = self.marks.borrow();
+        let absent = Mark {
+            readable: false,
+            writable: false,
+        };
+        marks.get(index).copied().unwrap_or(absent)
+    }
+
+    fn amend(&self, index: usize, amend: impl FnOnce(&mut Mark)) {
+        if let Some(mark) = self.marks.borrow_mut().get_mut(index) {
+            amend(mark);
+        }
+    }
+}
+
+/// 一个已登记的套接字的动静。与套接字一同保存，不再使用时它的标记随之归还。
+pub(crate) struct Watch {
+    hub: Rc<Hub>,
+    index: usize,
+}
+
+impl Watch {
+    /// 套接字可能可以读取或接受。
+    pub(crate) fn readable(&self) -> bool {
+        self.hub.mark(self.index).readable
+    }
+
+    /// 套接字可能可以写入。
+    pub(crate) fn writable(&self) -> bool {
+        self.hub.mark(self.index).writable
+    }
+
+    /// 操作系统表示暂无可读：下一次报告之前不再尝试读取。
+    pub(crate) fn drained(&self) {
+        self.hub.amend(self.index, |mark| mark.readable = false);
+    }
+
+    /// 操作系统表示暂不可写：下一次报告之前不再尝试写入。
+    pub(crate) fn blocked(&self) {
+        self.hub.amend(self.index, |mark| mark.writable = false);
+    }
+
+    /// 下一次被询问时再次尝试读取，不等操作系统报告。
+    pub(crate) fn revisit(&self) {
+        self.hub.amend(self.index, |mark| mark.readable = true);
+    }
+
+    /// 计入对套接字的一次尝试。
+    pub(crate) fn attempt(&self) {
+        let attempts = &self.hub.attempts;
+        attempts.set(attempts.get().wrapping_add(1));
+    }
+}
+
+impl Drop for Watch {
+    fn drop(&mut self) {
+        self.hub.free.borrow_mut().push(self.index);
+    }
+}
+
 /// 供其他线程结束反应器的等待。
 struct Rouse(mio::Waker);
 
@@ -88,6 +224,8 @@ impl Wake for Rouse {
 pub struct Reactor {
     poll: Poll,
     events: Events,
+    /// 逐个登记的套接字各自的动静。
+    hub: Rc<Hub>,
     /// 时刻的起点：反应器创建之时。
     origin: Monotonic,
     /// 创建之时的日历时刻。
@@ -102,11 +240,13 @@ pub struct Reactor {
 impl Reactor {
     pub fn new() -> io::Result<Self> {
         let poll = Poll::new()?;
-        let sockets = Sockets::new(poll.registry().try_clone()?);
+        let hub = Rc::new(Hub::new(poll.registry().try_clone()?));
+        let sockets = Sockets::new(Rc::clone(&hub));
         let rouse = Arc::new(Rouse(mio::Waker::new(poll.registry(), ROUSED)?));
         Ok(Reactor {
             poll,
             events: Events::with_capacity(EVENTS),
+            hub,
             origin: Monotonic::now(),
             started: SystemTime::now(),
             sockets: Rc::new(RefCell::new(sockets)),
@@ -122,7 +262,13 @@ impl Reactor {
 
     /// 一个提供字节流的端口，它的套接字有动静时唤醒该反应器的等待。
     pub fn streams(&self) -> io::Result<Tcp> {
-        Ok(Tcp::new(self.poll.registry().try_clone()?))
+        Ok(Tcp::new(Rc::clone(&self.hub)))
+    }
+
+    /// 取自该反应器的字节流与数据报端口至此对套接字尝试读取、写入、接受与查看连接结果的次数。
+    /// 没有动静的套接字不被尝试：该数目与持有的套接字数量无关。
+    pub fn attempts(&self) -> u64 {
+        self.hub.attempts.get()
     }
 
     /// 多播经本机地址 `address` 所在的接口收发：此后各个数据报端口经该接口加入多播组，
@@ -182,8 +328,11 @@ impl box_ports::Reactor for Reactor {
         match self.poll.poll(&mut self.events, timeout) {
             Ok(()) => {}
             // 被信号打断等同于提前返回。
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => return,
             Err(error) => panic!("等待套接字时出错：{error}"),
+        }
+        for event in &self.events {
+            self.hub.note(event);
         }
     }
 

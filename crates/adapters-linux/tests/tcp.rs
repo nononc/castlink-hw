@@ -558,9 +558,10 @@ fn a_closed_connection_still_sending_is_dropped_when_its_peer_resets_it() {
     served.streams.request(Request::Close { conn });
     assert_eq!(served.streams.census().lingering, 1);
 
-    thread::sleep(Duration::from_millis(100));
+    // 端口经反应器的等待得知套接字的动静。
+    served.lets_arrive();
     served.peers.remove(0);
-    thread::sleep(Duration::from_millis(100));
+    served.lets_arrive();
     let mut nothing = |_: ConnId, _: usize, _: &mut Segments| {};
     served.streams.pull(&mut nothing);
 

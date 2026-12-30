@@ -10,11 +10,10 @@ use box_types::datagram::{Datagrams, Notice, Request, MAX_PAYLOAD};
 use box_types::{Pool, Supply};
 use bytes::BytesMut;
 use mio::net::UdpSocket;
-use mio::{Interest, Registry, Token};
+use mio::Interest;
 use socket2::SockRef;
 
-/// 全部套接字登记时使用的标记：事件只用于唤醒等待，不据此区分套接字。
-const WAKE: Token = Token(0);
+use crate::reactor::{Hub, Watch};
 
 /// 一个端口对象尚未取走的报告。
 type Inbox = Rc<RefCell<VecDeque<Notice>>>;
@@ -22,6 +21,8 @@ type Inbox = Rc<RefCell<VecDeque<Notice>>>;
 /// 一个本地端口上的套接字。
 struct Bound {
     socket: UdpSocket,
+    /// 套接字的动静：据此决定是否尝试读取。
+    watch: Watch,
     /// 绑定该端口的各个端口对象各自的收件处，先绑定的在前。
     holders: Vec<Inbox>,
     /// 该端口已加入的多播组。
@@ -37,7 +38,7 @@ impl Bound {
 
 /// 同一个反应器给出的各个数据报端口共用的套接字：每个本地端口只有一个套接字。
 pub(crate) struct Sockets {
-    registry: Registry,
+    hub: Rc<Hub>,
     bound: BTreeMap<u16, Bound>,
     pool: Pool,
     /// 读取时所用的缓冲区：读到的数据报随后抄入 `pool` 中的块。
@@ -47,9 +48,9 @@ pub(crate) struct Sockets {
 }
 
 impl Sockets {
-    pub(crate) fn new(registry: Registry) -> Self {
+    pub(crate) fn new(hub: Rc<Hub>) -> Self {
         Sockets {
-            registry,
+            hub,
             bound: BTreeMap::new(),
             pool: Pool::new(MAX_PAYLOAD),
             scratch: vec![0; MAX_PAYLOAD].into_boxed_slice(),
@@ -58,23 +59,33 @@ impl Sockets {
     }
 
     /// 在本地端口上建立套接字，并登记它：它有动静时唤醒等待。
-    fn open(&self, port: u16) -> io::Result<UdpSocket> {
+    fn open(&self, port: u16) -> io::Result<(UdpSocket, Watch)> {
         let address = SocketAddr::new(Ipv4Addr::UNSPECIFIED.into(), port);
         let mut socket = UdpSocket::bind(address)?;
-        self.registry
-            .register(&mut socket, WAKE, Interest::READABLE)?;
-        Ok(socket)
+        let watch = self.hub.watch(&mut socket, Interest::READABLE)?;
+        Ok((socket, watch))
     }
 
-    /// 每个本地端口读取一个已到达的数据报，绑定该端口的各个端口对象各得一份。
+    /// 有动静的每个本地端口读取一个已到达的数据报，绑定该端口的各个端口对象各得一份。
+    /// 一个本地端口在操作系统表示暂无数据报之前，每次都再被读取。
     ///
     /// 数据报先读入一块反复使用的缓冲区，读到的再抄入缓冲池的块中：没有数据报到达的端口不占用块，
     /// 每次读取之前也不必把一整段内存清零；很短的数据报不各占一个块。
     fn read(&mut self) {
         for (port, bound) in &self.bound {
-            // 没有数据报、或读取出错时，该端口本次没有可交付的内容。
-            let Ok((len, from)) = bound.socket.recv_from(&mut self.scratch) else {
+            if !bound.watch.readable() {
                 continue;
+            }
+            bound.watch.attempt();
+            let (len, from) = match bound.socket.recv_from(&mut self.scratch) {
+                Ok(read) => read,
+                Err(error) => {
+                    // 读取出错时该端口本次没有可交付的内容，下一次被询问时再试。
+                    if error.kind() == io::ErrorKind::WouldBlock {
+                        bound.watch.drained();
+                    }
+                    continue;
+                }
             };
             let read = self.scratch.get(..len).unwrap_or_default();
             let buffer = self.pool.reserve(read.len());
@@ -108,7 +119,8 @@ impl Sockets {
 ///   它们各得一份；各自只能从自身绑定的端口发出。最后一个解除绑定时套接字才关闭。
 /// - 数据报不排队等待发出：操作系统暂不接收、目的地址无法到达或本地端口未绑定时，该数据报被丢弃，
 ///   与途中丢失相同。
-/// - 每次被询问时各个本地端口各读取一个已到达的数据报，各端口因此轮流交付。
+/// - 每次被询问时，等待得知有动静的各个本地端口各读取一个已到达的数据报，各端口因此轮流交付；
+///   没有报告可给时，有动静的本地端口均已读空。
 /// - 多播组按本地端口加入；无法加入时 panic。发往多播组的数据报以 255 为存活跳数：
 ///   链路本地的多播协议要求如此，接收方据此确认数据报未经转发。
 /// - 反应器指定了多播所经的本机地址时（`Reactor::multicast_via`），多播组经该地址所在的接口加入，
@@ -169,12 +181,13 @@ impl Port<Datagrams> for Udp {
                     "无法绑定端口 {port}：已经绑定"
                 );
                 if held.is_none() {
-                    let socket = match sockets.open(port) {
-                        Ok(socket) => socket,
+                    let (socket, watch) = match sockets.open(port) {
+                        Ok(opened) => opened,
                         Err(error) => panic!("无法绑定端口 {port}：{error}"),
                     };
                     let fresh = Bound {
                         socket,
+                        watch,
                         holders: Vec::new(),
                         groups: Vec::new(),
                     };
@@ -247,6 +260,7 @@ mod tests {
     use socket2::SockRef;
 
     use super::{Sockets, Udp};
+    use crate::reactor::Hub;
 
     /// 本机通往其他主机时所用的地址。
     fn local() -> Ipv4Addr {
@@ -264,7 +278,8 @@ mod tests {
     /// 在一个空闲的端口上加入多播组之后，该端口的套接字发出多播时所用的接口地址。
     fn outgoing(interface: Option<Ipv4Addr>) -> Ipv4Addr {
         let poll = Poll::new().expect("可以创建");
-        let mut sockets = Sockets::new(poll.registry().try_clone().expect("可以复制"));
+        let registry = poll.registry().try_clone().expect("可以复制");
+        let mut sockets = Sockets::new(Rc::new(Hub::new(registry)));
         sockets.interface = interface;
         let sockets = Rc::new(RefCell::new(sockets));
         let mut udp = Udp::new(&sockets);
