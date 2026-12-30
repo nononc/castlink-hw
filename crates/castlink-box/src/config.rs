@@ -33,7 +33,7 @@
 //! | `hotspot-name` | 转接盒自设的热点的名称：经配件通道告知手机。热点由操作系统提供 | `bluetooth` 为 `yes` 时必须给出 |
 //! | `hotspot-password` | 该热点的密码 | `bluetooth` 为 `yes` 时必须给出 |
 //! | `hotspot-channel` | 该热点所在的信道 | `bluetooth` 为 `yes` 时必须给出 |
-//! | `bluetooth-while-casting` | 投屏期间蓝牙的策略：`quiet` 或 `keep`。`quiet`：画面在送达期间停止进行中的查找，并使各条经典蓝牙连接处于 sniff，投屏结束时恢复；`keep`：不改变蓝牙 | `quiet` |
+//! | `bluetooth-while-casting` | 投屏期间蓝牙的策略：`quiet` 或 `keep`。`quiet`：画面在送达期间停止进行中的查找，放慢寻呼扫描，使各条经典蓝牙连接处于 sniff，并要求低功耗连接的间隔不小于 100 毫秒，投屏结束时恢复；`keep`：不改变蓝牙 | `quiet` |
 //! | `bluetooth-sniff-interval` | sniff 的间隔，单位为毫秒，100 至 1280 的整数 | 500 |
 //!
 //! `bus`、热点的三项与 `bluetooth-while-casting` 只在 `bluetooth` 为 `yes` 时使用，否则不得给出；
@@ -68,7 +68,8 @@ pub const BUS: &str = "/run/dbus/system_bus_socket";
 pub enum Casting {
     /// 不改变蓝牙。
     Keep,
-    /// 画面在送达期间停止进行中的查找，并使各条经典连接处于 sniff：其中是 sniff 的间隔。
+    /// 画面在送达期间停止进行中的查找、放慢寻呼扫描，使各条经典连接处于 sniff，
+    /// 并要求低功耗连接采用较长的间隔：其中是 sniff 的间隔。
     Quiet(Interval),
 }
 

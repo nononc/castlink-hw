@@ -3,20 +3,32 @@
 //! 下层是本机的蓝牙控制器，经两种套接字直接与内核往来（由环境 [`Host`] 打开）：收发 HCI 命令与事件的
 //! 原始套接字，以及内核的蓝牙管理接口。与 `bluetoothd` 的往来不经过本模块。
 //!
-//! - 上层要求安静时：经管理接口要求停止进行中的查找；对每条已建立的经典连接发出进入 sniff 的命令，
-//!   间隔由构造时给出（[`Interval`]）。安静期间新建立的经典连接，在建立 [`PAUSE`] 之后同样发出该命令。
-//! - 对端使一条连接退出 sniff（连接上有数据时如此）之后，隔一段时间再次发出该命令：第一次隔 [`PAUSE`]，
-//!   此后每次加倍，至多 [`LONGEST`]。控制器拒绝该命令的连接不再尝试。
-//! - 上层要求恢复时：对安静期间由本模块发出过命令、且没有被对端退出 sniff 的各条连接发出退出 sniff 的命令，
-//!   然后关闭两个套接字。安静之外本模块不持有套接字，控制器的事件不唤醒转接盒。
-//! - 本模块不更改适配器的任何设置（是否上电、名称、可否被发现、可否配对、可否被连接）：
-//!   这些设置由蓝牙配对的端口（[`crate::bonding`]）经 `bluetoothd` 掌握。
+//! 上层要求安静时：
+//!
+//! - 经管理接口要求停止进行中的查找。
+//! - 把寻呼扫描改为间隔较长的交错扫描（[`QUIET_PAGING`]）：本机仍然可被连接，扫描占用射频的时间减少。
+//!   此前的取值先行读出，留待恢复。
+//! - 对每条已建立的经典连接发出进入 sniff 的命令，间隔由构造时给出（[`Interval`]）。安静期间新建立的经典连接，
+//!   在建立 [`PAUSE`] 之后同样发出该命令。对端使一条连接退出 sniff（连接上有数据时如此；本机在该连接上
+//!   不是主设备时，对端可以随时如此）之后，隔一段时间再次发出该命令：第一次隔 [`PAUSE`]，此后每次加倍，
+//!   至多 [`LONGEST`]。控制器拒绝该命令的连接不再尝试。
+//! - 低功耗连接的间隔过小时占满射频。对每条已建立的低功耗连接要求把间隔改到不小于 [`FLOOR`]；
+//!   安静期间新建立的、或间隔被改小的低功耗连接，间隔小于 [`FLOOR`] 时在 [`PAUSE`] 之后同样要求。
+//!   对端在 [`ANSWER`] 之内没有接受，或接受之后间隔再次变小时，断开该连接。
+//!
+//! 上层要求恢复时：对安静期间由本模块发出过命令、且没有被对端退出 sniff 的各条经典连接发出退出 sniff 的命令，
+//! 把寻呼扫描写回进入安静之前读出的取值（没有读出时写回规范的默认值），然后关闭两个套接字。
+//! 低功耗连接的间隔不改回。安静之外本模块不持有套接字，控制器的事件不唤醒转接盒。
+//!
+//! 本模块不更改适配器经 `bluetoothd` 掌握的任何设置（是否上电、名称、可否被发现、可否配对、可否被连接）：
+//! 这些设置归蓝牙配对的端口（[`crate::bonding`]）。配对窗口关闭期间该端口使适配器保持不可被发现，
+//! 窗口开启期间可被发现与否以窗口为准，本模块因此不另行关闭「可被发现」，二者不会各自改写同一项设置。
 //!
 //! 无法执行时不影响上层，只在结果中说明（[`Outcome`]）：
 //!
 //! - 没有适配器、内核不提供蓝牙、适配器没有启用：安静期间每隔 [`REST`] 再次尝试，适配器可用之后按上述各项进入安静。
 //! - 安静期间适配器被移除或停用：同上，并说明一次。
-//! - 没有发出命令所需的权限（`CAP_NET_RAW`）：该次安静期间不再尝试。
+//! - 没有发出命令所需的权限（`CAP_NET_RAW`）：进入安静时即得知，该次安静期间不再尝试。
 //! - 没有停止查找所需的权限（`CAP_NET_ADMIN`）：查找不被停止，其余各项仍然进行。
 //!
 //! 每次进入安静与每次恢复各有一项结果。进入安静的结果在各条命令得到答复、或经过 [`SETTLE`] 之后给出。
@@ -45,7 +57,15 @@ pub const PAUSE: Duration = Duration::from_secs(2);
 pub const LONGEST: Duration = Duration::from_secs(64);
 /// 适配器不可用时，安静期间到下一次尝试的间隔。
 pub const REST: Duration = Duration::from_secs(5);
-/// 同时记录的经典连接的条数上限：超出的连接不作处理。
+/// 要求对端改动低功耗连接的间隔之后，等待结果的时限。
+pub const ANSWER: Duration = Duration::from_secs(10);
+/// 低功耗连接的间隔的下限，以 1.25 毫秒为单位：100 毫秒。
+pub const FLOOR: u16 = 80;
+/// 安静期间寻呼扫描的间隔与窗口（以 0.625 毫秒为单位，各两个字节），以及扫描的类型：交错。
+pub const QUIET_PAGING: ([u8; 4], u8) = ([0x00, 0x10, 0x12, 0x00], 0x01);
+/// 规范给出的寻呼扫描的默认取值：进入安静之前的取值没有读出时，恢复时写回它。
+pub const DEFAULT_PAGING: ([u8; 4], u8) = ([0x00, 0x08, 0x12, 0x00], 0x00);
+/// 同时记录的经典连接与低功耗连接各自的条数上限：超出的连接不作处理。
 pub const LINKS: usize = 16;
 /// 每次被询问时至多处理的包数：其余的留待下一次。
 pub const BATCH: usize = 32;
@@ -53,8 +73,8 @@ pub const BATCH: usize = 32;
 pub const KEPT: usize = 16;
 /// 所管理的适配器的编号。
 pub const ADAPTER: u16 = 0;
-/// 原始套接字上须接收的各种事件：连接建立、连接断开、连接的模式改变。
-pub const EVENTS: [u8; 3] = [CONNECTED, DISCONNECTED, MODE_CHANGED];
+/// 原始套接字上须接收的各种事件：连接建立、连接断开、命令完成、连接的模式改变、低功耗的各种事件。
+pub const EVENTS: [u8; 5] = [CONNECTED, DISCONNECTED, COMPLETED, MODE_CHANGED, LOW_ENERGY];
 
 /// 包的种类：命令与事件。
 const COMMAND: u8 = 0x01;
@@ -62,10 +82,28 @@ const EVENT: u8 = 0x04;
 /// 各种事件的编号。
 const CONNECTED: u8 = 0x03;
 const DISCONNECTED: u8 = 0x05;
+const COMPLETED: u8 = 0x0E;
 const MODE_CHANGED: u8 = 0x14;
-/// 进入与退出 sniff 的操作码。
+const LOW_ENERGY: u8 = 0x3E;
+/// 低功耗的事件中的三种：连接建立、连接的参数已更新、连接建立（带有更多内容的形式）。
+const LOW_CONNECTED: u8 = 0x01;
+const LOW_UPDATED: u8 = 0x03;
+const LOW_CONNECTED_ENHANCED: u8 = 0x0A;
+/// 各条命令的操作码：断开连接，进入与退出 sniff，读写寻呼扫描的间隔与窗口、读写它的类型，
+/// 更新低功耗连接的参数。
+const DISCONNECT: u16 = 0x0406;
 const SNIFF: u16 = 0x0803;
 const EXIT_SNIFF: u16 = 0x0804;
+const READ_PAGING: u16 = 0x0C1B;
+const WRITE_PAGING: u16 = 0x0C1C;
+const READ_PAGING_KIND: u16 = 0x0C46;
+const WRITE_PAGING_KIND: u16 = 0x0C47;
+const UPDATE: u16 = 0x2013;
+/// 断开低功耗连接时给出的原因：由本端的使用者结束。
+const ENDED_BY_USER: u8 = 0x13;
+/// 要求低功耗连接采用的参数：间隔的范围（以 1.25 毫秒为单位，120 至 150 毫秒），不跳过连接事件，
+/// 监督超时（以 10 毫秒为单位，6 秒），连接事件的长度不作要求。
+const ASKED_PACE: [u16; 6] = [96, 120, 0, 600, 0, 0];
 /// 进入 sniff 时的尝试次数与超时，单位同间隔。
 const ATTEMPT: u16 = 4;
 const TIMEOUT: u16 = 1;
@@ -129,10 +167,19 @@ pub trait Packets {
     fn send(&mut self, packet: &[u8]) -> io::Result<()>;
 }
 
+/// 一条连接的种类。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Bearer {
+    /// 经典蓝牙的数据连接。
+    Classic,
+    /// 低功耗连接。
+    LowEnergy,
+}
+
 /// 一个控制器的原始套接字。
 pub trait Controller: Packets {
-    /// 该控制器上已建立的经典数据连接的句柄。
-    fn links(&mut self) -> io::Result<Vec<u16>>;
+    /// 该控制器上已建立的经典数据连接与低功耗连接的句柄与种类。
+    fn links(&mut self) -> io::Result<Vec<(u16, Bearer)>>;
 }
 
 /// 本模块所处的环境。
@@ -218,21 +265,54 @@ impl fmt::Display for Discovery {
     }
 }
 
-/// 一次进入安静或恢复的结果，或安静期间适配器的变故。
+/// 放慢寻呼扫描的结果。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Paging {
+    /// 已改为间隔较长的交错扫描。
+    Slowed,
+    /// 控制器拒绝了命令。
+    Refused,
+    /// 控制器没有在时限之内答复。
+    Unknown,
+}
+
+impl fmt::Display for Paging {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Paging::Slowed => "寻呼扫描已放慢",
+            Paging::Refused => "寻呼扫描未能放慢：控制器拒绝",
+            Paging::Unknown => "寻呼扫描是否放慢不明：控制器没有答复",
+        })
+    }
+}
+
+/// 进入安静时对各条连接的处置。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Quieted {
+    pub paging: Paging,
+    /// 已建立的经典连接的条数，以及其中已确认进入 sniff 的条数。
+    pub classic: (usize, usize),
+    /// 被要求放大间隔的低功耗连接的条数。
+    pub low_energy: usize,
+}
+
+/// 一次进入安静或恢复的结果，或安静期间的变故。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Outcome {
     /// 进入了安静。
     Quieted {
         discovery: Discovery,
-        /// 已建立的经典连接的条数，以及其中已确认进入 sniff 的条数；无法执行时是原因。
-        links: Result<(usize, usize), Obstacle>,
+        /// 对控制器的各项处置；无法向它发出命令时是原因。
+        controller: Result<Quieted, Obstacle>,
         /// sniff 的间隔。
         interval: Interval,
     },
-    /// 安静期间无法继续：此后的连接不再进入 sniff，直到适配器重新可用（原因是没有权限时，直到下一次安静）。
+    /// 安静期间无法继续：此后的连接不再处置，直到适配器重新可用（原因是没有权限时，直到下一次安静）。
     Lost(Obstacle),
-    /// 已恢复：其中是被要求退出 sniff 的连接的条数。
-    Restored { links: usize },
+    /// 一条低功耗连接的间隔未能放大，已要求断开。
+    Severed,
+    /// 已恢复：被要求退出 sniff 的经典连接的条数，以及寻呼扫描是否已写回。
+    Restored { links: usize, paging: bool },
 }
 
 impl fmt::Display for Outcome {
@@ -240,31 +320,42 @@ impl fmt::Display for Outcome {
         match self {
             Outcome::Quieted {
                 discovery,
-                links: Ok((0, _)),
-                ..
-            } => write!(f, "蓝牙进入安静：{discovery}；没有经典连接"),
-            Outcome::Quieted {
-                discovery,
-                links: Ok((links, sniffing)),
+                controller: Ok(quieted),
                 interval,
-            } => write!(
-                f,
-                "蓝牙进入安静：{discovery}；{links} 条经典连接中 {sniffing} 条进入 sniff，间隔 {} 毫秒",
-                interval.millis()
-            ),
+            } => {
+                write!(f, "蓝牙进入安静：{discovery}；{}；", quieted.paging)?;
+                match quieted.classic {
+                    (0, _) => f.write_str("没有经典连接")?,
+                    (links, sniffing) => write!(
+                        f,
+                        "{links} 条经典连接中 {sniffing} 条进入 sniff，间隔 {} 毫秒",
+                        interval.millis()
+                    )?,
+                }
+                match quieted.low_energy {
+                    0 => Ok(()),
+                    links => write!(f, "；{links} 条低功耗连接被要求放大间隔"),
+                }
+            }
             Outcome::Quieted {
                 discovery,
-                links: Err(obstacle),
+                controller: Err(obstacle),
                 ..
             } => write!(
                 f,
-                "蓝牙未能安静：{discovery}；经典连接无法进入 sniff：{obstacle}"
+                "蓝牙未能安静：{discovery}；无法向控制器发出命令：{obstacle}"
             ),
-            Outcome::Lost(obstacle) => {
-                write!(f, "蓝牙的安静中止：{obstacle}")
+            Outcome::Lost(obstacle) => write!(f, "蓝牙的安静中止：{obstacle}"),
+            Outcome::Severed => f.write_str("一条低功耗连接的间隔未能放大：已断开该连接"),
+            Outcome::Restored { links, paging } => {
+                f.write_str("蓝牙恢复：")?;
+                match (links, paging) {
+                    (0, false) => f.write_str("没有须恢复的设置"),
+                    (0, true) => f.write_str("寻呼扫描已写回"),
+                    (links, false) => write!(f, "{links} 条经典连接退出 sniff"),
+                    (links, true) => write!(f, "{links} 条经典连接退出 sniff，寻呼扫描已写回"),
+                }
             }
-            Outcome::Restored { links: 0 } => f.write_str("蓝牙恢复：没有连接须退出 sniff"),
-            Outcome::Restored { links } => write!(f, "蓝牙恢复：{links} 条经典连接退出 sniff"),
         }
     }
 }
@@ -290,12 +381,49 @@ struct Link {
     pause: Duration,
 }
 
+/// 一条低功耗连接的间隔的情形。
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Pace {
+    /// 间隔过小或尚不得知：到该时刻要求对端改动。
+    Due(Instant),
+    /// 已要求改动：至迟在该时刻须有结果。
+    Asked(Instant),
+    /// 间隔不小于下限。
+    Settled,
+}
+
+/// 一条须留意间隔的低功耗连接。
+struct Low {
+    handle: u16,
+    pace: Pace,
+    /// 已要求过改动：此后间隔再次过小时断开该连接。
+    asked: bool,
+}
+
+/// 寻呼扫描的处置。
+#[derive(Default)]
+struct Scan {
+    /// 进入安静之前读出的间隔与窗口、类型。
+    activity: Option<[u8; 4]>,
+    kind: Option<u8>,
+    /// 读取的两条命令各自尚未得到答复。
+    reading: (bool, bool),
+    /// 写入的命令已发出：恢复时须写回。
+    written: bool,
+    /// 写入的命令中尚未得到答复的条数。
+    pending: usize,
+    /// 控制器拒绝了写入。
+    refused: bool,
+}
+
 /// 进入安静之后尚未给出的结果。
 struct Settling {
     /// 至迟在该时刻给出。
     deadline: Instant,
-    /// 进入安静时已建立的各条连接的句柄。
+    /// 进入安静时已建立的各条经典连接的句柄。
     entered: Vec<u16>,
+    /// 进入安静时被要求放大间隔的低功耗连接的条数。
+    low_energy: usize,
 }
 
 /// 停止查找的各条命令的答复。
@@ -316,6 +444,8 @@ pub struct Sniffer<H: Host> {
     /// 安静期间的原始套接字。无法打开、已出错或没有权限时没有。
     controller: Option<H::Controller>,
     links: Vec<Link>,
+    lows: Vec<Low>,
+    scan: Scan,
     /// 适配器不可用时，下一次尝试的时刻。
     retry: Option<Instant>,
     stopping: Option<Stopping<H::Management>>,
@@ -330,6 +460,11 @@ pub struct Sniffer<H: Host> {
     said: u64,
 }
 
+/// 事件中的句柄：只有低十二位。
+fn handle(low: u8, high: u8) -> u16 {
+    u16::from_le_bytes([low, high]) & 0x0FFF
+}
+
 impl<H: Host> Sniffer<H> {
     /// 处于环境 `host` 中的端口；sniff 的间隔是 `interval`。上层要求安静之前不打开套接字。
     pub fn new(host: H, interval: Interval) -> Self {
@@ -339,6 +474,8 @@ impl<H: Host> Sniffer<H> {
             quiet: false,
             controller: None,
             links: Vec::new(),
+            lows: Vec::new(),
+            scan: Scan::default(),
             retry: None,
             stopping: None,
             discovery: Discovery::Unknown,
@@ -370,45 +507,28 @@ impl<H: Host> Sniffer<H> {
         self.said += 1;
     }
 
-    /// 向 `handle` 发出进入 sniff 的命令。
-    fn sniff(&mut self, handle: u16) -> io::Result<()> {
-        let mut packet = [0; 14];
-        let [low, high] = SNIFF.to_le_bytes();
-        packet[..4].copy_from_slice(&[COMMAND, low, high, 10]);
-        let fields = [
-            handle,
-            self.interval.slots,
-            self.interval.slots,
-            ATTEMPT,
-            TIMEOUT,
-        ];
-        for (slot, field) in packet[4..].as_chunks_mut::<2>().0.iter_mut().zip(fields) {
-            slot.copy_from_slice(&field.to_le_bytes());
-        }
-        match self.controller.as_mut() {
-            Some(controller) => controller.send(&packet),
-            None => Ok(()),
-        }
+    /// 向控制器发出操作码为 `opcode`、参数为 `parameters` 的命令。没有套接字时不发出。
+    fn issue(&mut self, opcode: u16, parameters: &[u8]) -> io::Result<()> {
+        let Some(controller) = self.controller.as_mut() else {
+            return Ok(());
+        };
+        let mut packet = [0; 4 + 14];
+        let [low, high] = opcode.to_le_bytes();
+        let length = parameters.len().min(packet.len() - 4);
+        packet[..4].copy_from_slice(&[COMMAND, low, high, length as u8]);
+        packet[4..4 + length].copy_from_slice(&parameters[..length]);
+        controller.send(&packet[..4 + length])
     }
 
-    /// 对到达时刻的各条连接发出进入 sniff 的命令。无法发出时放弃该套接字，返回原因。
-    fn ask(&mut self, now: Instant) -> Result<(), Obstacle> {
-        for index in 0..self.links.len() {
-            let Some(link) = self.links.get(index) else {
-                break;
-            };
-            if !matches!(link.mode, Mode::Due(at) if at <= now) {
-                continue;
-            }
-            let handle = link.handle;
-            if let Err(error) = self.sniff(handle) {
-                return Err(self.abandon(&error));
-            }
-            if let Some(link) = self.links.get_mut(index) {
-                link.mode = Mode::Asked;
-            }
+    /// 发出一条参数是若干个两字节整数的命令。
+    fn issue_words(&mut self, opcode: u16, words: &[u16]) -> io::Result<()> {
+        let mut parameters = [0; 14];
+        let mut length = 0;
+        for (slot, word) in parameters.as_chunks_mut::<2>().0.iter_mut().zip(words) {
+            *slot = word.to_le_bytes();
+            length += 2;
         }
-        Ok(())
+        self.issue(opcode, &parameters[..length])
     }
 
     /// 放弃原始套接字。原因不是没有权限时，经过 [`REST`] 再次尝试。
@@ -416,8 +536,62 @@ impl<H: Host> Sniffer<H> {
         let obstacle = Obstacle::of(error);
         self.controller = None;
         self.links.clear();
+        self.lows.clear();
+        self.scan = Scan::default();
         self.retry = (obstacle != Obstacle::Denied).then(|| self.host.now() + REST);
         obstacle
+    }
+
+    /// 对到达时刻的各条经典连接发出进入 sniff 的命令，对到达时刻的各条低功耗连接要求放大间隔；
+    /// 要求之后没有在时限之内得到结果的低功耗连接予以断开。无法发出时放弃该套接字，返回原因。
+    fn ask(&mut self, now: Instant) -> Result<(), Obstacle> {
+        let slots = self.interval.slots;
+        for index in 0..self.links.len() {
+            let due = |link: &Link| matches!(link.mode, Mode::Due(at) if at <= now);
+            let Some(handle) = self.links.get(index).filter(|link| due(link)) else {
+                continue;
+            };
+            let words = [handle.handle, slots, slots, ATTEMPT, TIMEOUT];
+            if let Err(error) = self.issue_words(SNIFF, &words) {
+                return Err(self.abandon(&error));
+            }
+            if let Some(link) = self.links.get_mut(index) {
+                link.mode = Mode::Asked;
+            }
+        }
+        for index in 0..self.lows.len() {
+            let Some(low) = self.lows.get(index) else {
+                break;
+            };
+            let handle = low.handle;
+            match low.pace {
+                Pace::Due(at) if at <= now => {
+                    let [least, most, latency, supervision, shortest, longest] = ASKED_PACE;
+                    let words = [handle, least, most, latency, supervision, shortest, longest];
+                    if let Err(error) = self.issue_words(UPDATE, &words) {
+                        return Err(self.abandon(&error));
+                    }
+                    if let Some(low) = self.lows.get_mut(index) {
+                        low.pace = Pace::Asked(now + ANSWER);
+                        low.asked = true;
+                    }
+                }
+                Pace::Asked(until) if until <= now => self.sever(handle)?,
+                Pace::Due(_) | Pace::Asked(_) | Pace::Settled => {}
+            }
+        }
+        Ok(())
+    }
+
+    /// 断开一条间隔未能放大的低功耗连接。
+    fn sever(&mut self, handle: u16) -> Result<(), Obstacle> {
+        let [low, high] = handle.to_le_bytes();
+        if let Err(error) = self.issue(DISCONNECT, &[low, high, ENDED_BY_USER]) {
+            return Err(self.abandon(&error));
+        }
+        self.lows.retain(|low| low.handle != handle);
+        self.tell(&Outcome::Severed);
+        Ok(())
     }
 
     /// 要求停止进行中的查找。
@@ -441,54 +615,83 @@ impl<H: Host> Sniffer<H> {
         });
     }
 
-    /// 打开原始套接字，对已建立的各条经典连接发出进入 sniff 的命令。
-    fn engage(&mut self) -> Result<Vec<u16>, Obstacle> {
+    /// 读出寻呼扫描此刻的取值，然后改为安静期间的取值。控制器按发出的先后执行各条命令。
+    fn slow_paging(&mut self) -> io::Result<()> {
+        let (activity, kind) = QUIET_PAGING;
+        self.issue(READ_PAGING, &[])?;
+        self.issue(READ_PAGING_KIND, &[])?;
+        self.scan.reading = (true, true);
+        self.issue(WRITE_PAGING, &activity)?;
+        self.issue(WRITE_PAGING_KIND, &[kind])?;
+        self.scan.written = true;
+        self.scan.pending = 2;
+        Ok(())
+    }
+
+    /// 打开原始套接字，放慢寻呼扫描，对已建立的各条连接发出命令。给出其中经典连接的句柄与低功耗连接的条数。
+    fn engage(&mut self) -> Result<(Vec<u16>, usize), Obstacle> {
         let now = self.host.now();
         let opened = self.host.controller(ADAPTER, &EVENTS);
         let mut controller = opened.map_err(|error| self.abandon(&error))?;
         let listed = controller.links();
         self.controller = Some(controller);
-        let handles = listed.map_err(|error| self.abandon(&error))?;
-        let link = |handle: &u16| Link {
-            handle: *handle,
+        let listed = listed.map_err(|error| self.abandon(&error))?;
+        self.retry = None;
+        self.scan = Scan::default();
+        self.slow_paging().map_err(|error| self.abandon(&error))?;
+        let of = |wanted: Bearer| {
+            let kept = listed.iter().filter(move |(_, bearer)| *bearer == wanted);
+            kept.map(|(handle, _)| *handle).take(LINKS)
+        };
+        let link = |handle: u16| Link {
+            handle,
             mode: Mode::Due(now),
             pause: PAUSE,
         };
-        self.links = handles.iter().take(LINKS).map(link).collect();
-        self.retry = None;
+        // 已建立的低功耗连接的间隔无从读出：一律要求改到下限以上。
+        let low = |handle: u16| Low {
+            handle,
+            pace: Pace::Due(now),
+            asked: false,
+        };
+        self.links = of(Bearer::Classic).map(link).collect();
+        self.lows = of(Bearer::LowEnergy).map(low).collect();
         self.ask(now)?;
-        Ok(self.links.iter().map(|link| link.handle).collect())
+        let classic = self.links.iter().map(|link| link.handle).collect();
+        Ok((classic, self.lows.len()))
     }
 
-    /// 进入安静：停止查找，使各条连接进入 sniff。结果在各条命令得到答复之后给出。
-    fn enter(&mut self) {
-        self.stop_discovery();
-        let entered = match self.engage() {
-            Ok(entered) => {
-                self.obstacle = None;
-                entered
-            }
-            Err(obstacle) => {
-                self.obstacle = Some(obstacle);
-                Vec::new()
-            }
-        };
+    /// 自此刻起等待进入安静的结果。
+    fn await_outcome(&mut self, entered: Vec<u16>, low_energy: usize) {
         self.settling = Some(Settling {
             deadline: self.host.now() + SETTLE,
             entered,
+            low_energy,
         });
+    }
+
+    /// 进入安静：停止查找，放慢寻呼扫描，处置各条连接。结果在各条命令得到答复之后给出。
+    fn enter(&mut self) {
+        self.stop_discovery();
+        match self.engage() {
+            Ok((entered, low_energy)) => {
+                self.obstacle = None;
+                self.await_outcome(entered, low_energy);
+            }
+            Err(obstacle) => {
+                self.obstacle = Some(obstacle);
+                self.await_outcome(Vec::new(), 0);
+            }
+        }
     }
 
     /// 适配器不可用之后再次尝试。仍不可用时不给出结果。
     fn reenter(&mut self) {
         match self.engage() {
-            Ok(entered) => {
+            Ok((entered, low_energy)) => {
                 self.stop_discovery();
                 self.obstacle = None;
-                self.settling = Some(Settling {
-                    deadline: self.host.now() + SETTLE,
-                    entered,
-                });
+                self.await_outcome(entered, low_energy);
             }
             Err(Obstacle::Denied) => self.tell(&Outcome::Lost(Obstacle::Denied)),
             Err(_) => {}
@@ -521,7 +724,9 @@ impl<H: Host> Sniffer<H> {
             let link = self.links.iter().find(|link| link.handle == *handle);
             !link.is_some_and(|link| link.mode == Mode::Asked)
         };
-        let ready = self.stopping.is_none() && settling.entered.iter().all(answered);
+        let ready = self.stopping.is_none()
+            && self.scan.pending == 0
+            && settling.entered.iter().all(answered);
         if !(force || ready || settling.deadline <= self.host.now()) {
             return;
         }
@@ -532,54 +737,124 @@ impl<H: Host> Sniffer<H> {
             let link = self.links.iter().find(|link| link.handle == **handle);
             link.is_some_and(|link| link.mode == Mode::Sniffing)
         };
-        let links = match self.obstacle.take() {
+        let paging = match (self.scan.refused, self.scan.pending) {
+            (true, _) => Paging::Refused,
+            (false, 0) => Paging::Slowed,
+            (false, _) => Paging::Unknown,
+        };
+        let controller = match self.obstacle.take() {
             Some(obstacle) => Err(obstacle),
-            None => {
-                let entered = &settling.entered;
-                Ok((entered.len(), entered.iter().filter(sniffing).count()))
-            }
+            None => Ok(Quieted {
+                paging,
+                classic: (
+                    settling.entered.len(),
+                    settling.entered.iter().filter(sniffing).count(),
+                ),
+                low_energy: settling.low_energy,
+            }),
         };
         self.settling = None;
         let outcome = Outcome::Quieted {
             discovery: self.discovery,
-            links,
+            controller,
             interval: self.interval,
         };
         self.tell(&outcome);
     }
 
-    /// 恢复：使本模块置于 sniff 的各条连接退出，关闭套接字。
+    /// 进入安静之前寻呼扫描的取值。没有读出、或读出的恰是安静期间的取值（上一次运行没有写回）时，
+    /// 是规范的默认值。
+    fn paging_before(&self) -> ([u8; 4], u8) {
+        match (self.scan.activity, self.scan.kind) {
+            (Some(activity), Some(kind)) if (activity, kind) != QUIET_PAGING => (activity, kind),
+            _ => DEFAULT_PAGING,
+        }
+    }
+
+    /// 恢复：使本模块置于 sniff 的各条连接退出，写回寻呼扫描，关闭套接字。
     fn leave(&mut self) {
         self.settle(true);
+        let ours = |link: &Link| matches!(link.mode, Mode::Asked | Mode::Sniffing);
+        let handles: Vec<u16> = self
+            .links
+            .iter()
+            .filter(|link| ours(link))
+            .map(|link| link.handle)
+            .collect();
         let mut links = 0;
-        if let Some(mut controller) = self.controller.take() {
-            let ours = |link: &&Link| matches!(link.mode, Mode::Asked | Mode::Sniffing);
-            for link in self.links.iter().filter(ours) {
-                let [low, high] = EXIT_SNIFF.to_le_bytes();
-                let [handle_low, handle_high] = link.handle.to_le_bytes();
-                let packet = [COMMAND, low, high, 2, handle_low, handle_high];
-                if controller.send(&packet).is_err() {
-                    break;
-                }
-                links += 1;
+        for handle in handles {
+            if self.issue_words(EXIT_SNIFF, &[handle]).is_err() {
+                self.controller = None;
             }
+            links += usize::from(self.controller.is_some());
         }
+        let (activity, kind) = self.paging_before();
+        let rewrite = self.scan.written && self.controller.is_some();
+        let paging = rewrite
+            && self.issue(WRITE_PAGING, &activity).is_ok()
+            && self.issue(WRITE_PAGING_KIND, &[kind]).is_ok();
+        self.controller = None;
         self.links.clear();
+        self.lows.clear();
+        self.scan = Scan::default();
         self.retry = None;
         self.stopping = None;
-        self.tell(&Outcome::Restored { links });
+        self.tell(&Outcome::Restored { links, paging });
+    }
+
+    /// 控制器答复了一条命令：`opcode` 是它的操作码，`status` 是结果，`values` 是返回的内容。
+    fn completed(&mut self, opcode: u16, status: u8, values: &[u8]) {
+        let scan = &mut self.scan;
+        match (opcode, values) {
+            (READ_PAGING, values) if scan.reading.0 => {
+                scan.reading.0 = false;
+                if let (0, [a, b, c, d, ..]) = (status, values) {
+                    scan.activity = Some([*a, *b, *c, *d]);
+                }
+            }
+            (READ_PAGING_KIND, values) if scan.reading.1 => {
+                scan.reading.1 = false;
+                if let (0, [kind, ..]) = (status, values) {
+                    scan.kind = Some(*kind);
+                }
+            }
+            (WRITE_PAGING | WRITE_PAGING_KIND, _) if scan.pending > 0 => {
+                scan.pending -= 1;
+                scan.refused |= status != 0;
+            }
+            _ => {}
+        }
+    }
+
+    /// 一条低功耗连接的间隔是 `interval`（以 1.25 毫秒为单位）。
+    fn paced(&mut self, handle: u16, interval: u16, now: Instant) -> Result<(), Obstacle> {
+        let room = self.lows.len() < LINKS;
+        let found = self.lows.iter_mut().find(|low| low.handle == handle);
+        match (found, interval >= FLOOR) {
+            (Some(low), true) => low.pace = Pace::Settled,
+            // 已要求过改动，而间隔仍然过小或再次变小。
+            (Some(low), false) if low.asked => return self.sever(handle),
+            (Some(_), false) => {}
+            (None, false) if room => self.lows.push(Low {
+                handle,
+                pace: Pace::Due(now + PAUSE),
+                asked: false,
+            }),
+            (None, _) => {}
+        }
+        Ok(())
     }
 
     /// 控制器发来了一个事件。
-    fn heard(&mut self, packet: &[u8]) {
+    fn heard(&mut self, packet: &[u8]) -> Result<(), Obstacle> {
         let [EVENT, code, length, parameters @ ..] = packet else {
-            return;
+            return Ok(());
         };
         let parameters = parameters.get(..usize::from(*length)).unwrap_or(parameters);
         let now = self.host.now();
         match (*code, parameters) {
             (CONNECTED, [0, low, high, _, _, _, _, _, _, ACL, ..]) => {
-                let handle = u16::from_le_bytes([*low, *high]) & 0x0FFF;
+                let handle = handle(*low, *high);
                 let known = self.links.iter().any(|link| link.handle == handle);
                 if !known && self.links.len() < LINKS {
                     self.links.push(Link {
@@ -590,14 +865,18 @@ impl<H: Host> Sniffer<H> {
                 }
             }
             (DISCONNECTED, [0, low, high, ..]) => {
-                let handle = u16::from_le_bytes([*low, *high]) & 0x0FFF;
+                let handle = handle(*low, *high);
                 self.links.retain(|link| link.handle != handle);
+                self.lows.retain(|link| link.handle != handle);
+            }
+            (COMPLETED, [_, low, high, status, values @ ..]) => {
+                self.completed(u16::from_le_bytes([*low, *high]), *status, values);
             }
             (MODE_CHANGED, [status, low, high, mode, ..]) => {
-                let handle = u16::from_le_bytes([*low, *high]) & 0x0FFF;
+                let handle = handle(*low, *high);
                 let found = self.links.iter_mut().find(|link| link.handle == handle);
                 let Some(link) = found else {
-                    return;
+                    return Ok(());
                 };
                 link.mode = match (*status, *mode) {
                     (0, SNIFFING) => Mode::Sniffing,
@@ -612,8 +891,34 @@ impl<H: Host> Sniffer<H> {
                     (_, _) => link.mode,
                 };
             }
+            // 低功耗连接建立：间隔在两种形式中的位置不同。
+            (LOW_ENERGY, [LOW_CONNECTED, 0, low, high, rest @ ..]) => {
+                if let Some([first, second]) = rest.get(8..10) {
+                    let interval = u16::from_le_bytes([*first, *second]);
+                    self.paced(handle(*low, *high), interval, now)?;
+                }
+            }
+            (LOW_ENERGY, [LOW_CONNECTED_ENHANCED, 0, low, high, rest @ ..]) => {
+                if let Some([first, second]) = rest.get(20..22) {
+                    let interval = u16::from_le_bytes([*first, *second]);
+                    self.paced(handle(*low, *high), interval, now)?;
+                }
+            }
+            (LOW_ENERGY, [LOW_UPDATED, 0, low, high, first, second, ..]) => {
+                let interval = u16::from_le_bytes([*first, *second]);
+                self.paced(handle(*low, *high), interval, now)?;
+            }
+            // 对端拒绝了改动：间隔未变，按仍然过小处理。
+            (LOW_ENERGY, [LOW_UPDATED, _, low, high, ..]) => {
+                let handle = handle(*low, *high);
+                let asked = |low: &Low| low.handle == handle && matches!(low.pace, Pace::Asked(_));
+                if self.lows.iter().any(asked) {
+                    self.sever(handle)?;
+                }
+            }
             _ => {}
         }
+        Ok(())
     }
 
     /// 管理接口发来了一个包：只处理停止查找的答复。
@@ -643,17 +948,17 @@ impl<H: Host> Sniffer<H> {
             let Some(controller) = self.controller.as_mut() else {
                 break;
             };
-            match controller.recv(&mut packet) {
+            let heard = match controller.recv(&mut packet) {
                 Ok(length) => {
                     let packet = packet.get(..length).unwrap_or(&packet);
-                    self.heard(packet);
+                    self.heard(packet)
                 }
                 Err(error) if error.kind() == ErrorKind::WouldBlock => break,
-                Err(error) if error.kind() == ErrorKind::Interrupted => {}
-                Err(error) => {
-                    let obstacle = self.abandon(&error);
-                    self.lost(obstacle);
-                }
+                Err(error) if error.kind() == ErrorKind::Interrupted => Ok(()),
+                Err(error) => Err(self.abandon(&error)),
+            };
+            if let Err(obstacle) = heard {
+                self.lost(obstacle);
             }
         }
         if let Err(obstacle) = self.ask(now) {
@@ -694,15 +999,22 @@ impl<H: Host> Sniffer<H> {
         }
     }
 
-    /// 向环境提出下一次询问的时刻：结果的时限、下一次尝试的时刻与各条连接发出命令的时刻之中最早的。
+    /// 向环境提出下一次询问的时刻：结果的时限、下一次尝试的时刻、各条连接发出命令的时刻
+    /// 与等待对端改动间隔的时限之中最早的。
     fn arm(&mut self) {
         let settling = self.settling.as_ref().map(|settling| settling.deadline);
         let due = |link: &Link| match link.mode {
             Mode::Due(at) => Some(at),
             Mode::Asked | Mode::Sniffing | Mode::Refused => None,
         };
+        let paced = |low: &Low| match low.pace {
+            Pace::Due(at) | Pace::Asked(at) => Some(at),
+            Pace::Settled => None,
+        };
         let links = self.links.iter().filter_map(due);
-        if let Some(at) = links.chain(settling).chain(self.retry).min() {
+        let lows = self.lows.iter().filter_map(paced);
+        let earliest = links.chain(lows).chain(settling).chain(self.retry);
+        if let Some(at) = earliest.min() {
             self.host.recall(at);
         }
     }

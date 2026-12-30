@@ -5,7 +5,7 @@
 //! 数组的构造与解析均为安全代码；除此之外的读写经标准库进行。使用方的逻辑不在本 crate 之内。
 //!
 //! 套接字自创建起即不阻塞，并在执行其他程序时关闭。每次读取恰取得一个包，每次写入恰发出一个包。
-//! 原始套接字只收到 [`Raw::open`] 指定的各种事件；发出链路策略一类的命令须有 `CAP_NET_RAW`，没有时写入
+//! 原始套接字只收到 [`Raw::open`] 指定的各种事件；发出更改链路与控制器设置的命令须有 `CAP_NET_RAW`，没有时写入
 //! 以「不允许的操作」出错。管理接口的套接字无须权限即可打开，没有 `CAP_NET_ADMIN` 时更改设置的命令
 //! 由内核以「没有权限」的状态应答。
 
@@ -37,9 +37,19 @@ const EVENT_PACKET: u32 = 4;
 /// 连接列表中每条连接所占的字节数，与列表开头的字节数。
 const LINK: usize = 16;
 const LISTED: usize = 4;
-/// 连接的种类中经典的数据连接的编号，与连接的状态中已建立的编号。
+/// 连接的种类中经典的数据连接与低功耗连接的编号，以及连接的状态中已建立的编号。
 const ACL: u8 = 1;
+const LE: u8 = 0x80;
 const CONNECTED: u16 = 1;
+
+/// 一条连接的种类。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    /// 经典蓝牙的数据连接。
+    Classic,
+    /// 低功耗连接。
+    LowEnergy,
+}
 
 /// 取连接列表的请求号：方向为读、类别 `H`、序号 212、参数为一个整数。
 /// 方向所在的位随处理器的体系结构而不同。
@@ -90,10 +100,10 @@ fn filter(events: &[u8]) -> [u8; 16] {
     filter
 }
 
-/// 内核填写的连接列表 `list` 中，已建立的经典数据连接的句柄。列表开头是控制器的编号与连接数，
+/// 内核填写的连接列表 `list` 中，已建立的经典数据连接与低功耗连接的句柄与种类。列表开头是控制器的编号与连接数，
 /// 其后每条连接依次是句柄、对端的地址、种类、方向、状态与链路的模式；各个整数按本机的字节序。
 /// 声明的连接数超出列表的实际长度时，只取实际到齐的各条。
-fn established(list: &[u8]) -> Vec<u16> {
+fn established(list: &[u8]) -> Vec<(u16, Kind)> {
     let count = match list {
         [_, _, low, high, ..] => usize::from(u16::from_ne_bytes([*low, *high])),
         _ => 0,
@@ -102,7 +112,12 @@ fn established(list: &[u8]) -> Vec<u16> {
     let handle = |link: &[u8; LINK]| {
         let [low, high, _, _, _, _, _, _, kind, _, state_low, state_high, ..] = *link;
         let state = u16::from_ne_bytes([state_low, state_high]);
-        (kind == ACL && state == CONNECTED).then_some(u16::from_ne_bytes([low, high]))
+        let kind = match kind {
+            ACL => Kind::Classic,
+            LE => Kind::LowEnergy,
+            _ => return None,
+        };
+        (state == CONNECTED).then_some((u16::from_ne_bytes([low, high]), kind))
     };
     links.iter().take(count).filter_map(handle).collect()
 }
@@ -162,8 +177,8 @@ impl Raw {
         Ok(Raw { socket, controller })
     }
 
-    /// 该控制器上已建立的经典数据连接的句柄，至多 [`LINKS`] 条。
-    pub fn links(&self) -> io::Result<Vec<u16>> {
+    /// 该控制器上已建立的经典数据连接与低功耗连接的句柄与种类，至多 [`LINKS`] 条。
+    pub fn links(&self) -> io::Result<Vec<(u16, Kind)>> {
         let mut list = [0u8; LISTED + LINKS * LINK];
         list[..2].copy_from_slice(&self.controller.to_ne_bytes());
         list[2..LISTED].copy_from_slice(&(LINKS as u16).to_ne_bytes());
@@ -274,31 +289,37 @@ mod tests {
     }
 
     #[test]
-    fn only_established_classic_data_links_are_listed() {
+    fn only_established_classic_data_links_and_low_energy_links_are_listed() {
         let links = [
             link(0x000F, 1, 1),
-            // 同步连接、低功耗连接，以及尚未建立的数据连接。
+            // 同步连接，以及尚未建立的两种连接。
             link(0x0010, 0, 1),
             link(0x0011, 0x80, 1),
             link(0x0012, 1, 5),
+            link(0x0013, 0x80, 5),
             link(0x0E01, 1, 1),
         ];
-        assert_eq!(established(&list(5, &links)), [0x000F, 0x0E01]);
+        let expected = [
+            (0x000F, Kind::Classic),
+            (0x0011, Kind::LowEnergy),
+            (0x0E01, Kind::Classic),
+        ];
+        assert_eq!(established(&list(6, &links)), expected);
     }
 
     #[test]
     fn links_beyond_the_declared_count_are_not_listed() {
         let links = [link(1, 1, 1), link(2, 1, 1)];
-        assert_eq!(established(&list(1, &links)), [1]);
+        assert_eq!(established(&list(1, &links)), [(1, Kind::Classic)]);
     }
 
     #[test]
     fn a_list_shorter_than_it_declares_yields_the_links_that_are_whole() {
         let mut short = list(3, &[link(1, 1, 1), link(2, 1, 1)]);
         short.truncate(short.len() - 1);
-        assert_eq!(established(&short), [1]);
-        assert_eq!(established(&[0, 0, 9]), [] as [u16; 0]);
-        assert_eq!(established(&[]), [] as [u16; 0]);
+        assert_eq!(established(&short), [(1, Kind::Classic)]);
+        assert_eq!(established(&[0, 0, 9]), []);
+        assert_eq!(established(&[]), []);
     }
 
     #[test]

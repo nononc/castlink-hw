@@ -102,8 +102,12 @@ impl radio::Packets for Raw {
 }
 
 impl radio::Controller for Raw {
-    fn links(&mut self) -> io::Result<Vec<u16>> {
-        self.0.links()
+    fn links(&mut self) -> io::Result<Vec<(u16, radio::Bearer)>> {
+        let bearer = |(handle, kind)| match kind {
+            hci_socket::Kind::Classic => (handle, radio::Bearer::Classic),
+            hci_socket::Kind::LowEnergy => (handle, radio::Bearer::LowEnergy),
+        };
+        Ok(self.0.links()?.into_iter().map(bearer).collect())
     }
 }
 

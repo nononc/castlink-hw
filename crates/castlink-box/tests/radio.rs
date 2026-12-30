@@ -5,7 +5,7 @@ use std::convert::Infallible;
 use std::io;
 
 use adapters_linux::Reactor;
-use ble_bluez::radio::{Controller, Host, Interval, Packets, Sniffer, EVENTS};
+use ble_bluez::radio::{Bearer, Controller, Host, Interval, Packets, Sniffer, EVENTS};
 use box_ports::Port;
 use box_types::radio::Request;
 use box_types::Instant;
@@ -29,7 +29,7 @@ impl Packets for Never {
 }
 
 impl Controller for Never {
-    fn links(&mut self) -> io::Result<Vec<u16>> {
+    fn links(&mut self) -> io::Result<Vec<(u16, Bearer)>> {
         match self.0 {}
     }
 }
@@ -61,14 +61,14 @@ fn each_outcome_of_the_radio_is_told_once_in_a_line() {
 
     radio.request(Request::Quiet);
     let quiet =
-        "蓝牙未能安静：查找是否停止不明：管理接口没有答复；经典连接无法进入 sniff：没有蓝牙适配器";
+        "蓝牙未能安静：查找是否停止不明：管理接口没有答复；无法向控制器发出命令：没有蓝牙适配器";
     assert_eq!(troubles.aired(&radio), [quiet]);
     assert_eq!(troubles.aired(&radio), [] as [&str; 0]);
 
     // 两次查看之间的各项结果按先后一并给出。
     radio.request(Request::Restore);
     radio.request(Request::Quiet);
-    let restored = "蓝牙恢复：没有连接须退出 sniff";
+    let restored = "蓝牙恢复：没有须恢复的设置";
     assert_eq!(troubles.aired(&radio), [restored, quiet]);
     assert_eq!(troubles.aired(&radio), [] as [&str; 0]);
 }
