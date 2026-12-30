@@ -54,7 +54,7 @@ use adapters_linux::{entropy, Arp, Reactor, Tcp, Udp};
 use ble_bluez::bonding::Agent;
 use ble_bluez::channel::Channel;
 use ble_bluez::radio::{self, Sniffer};
-use box_model::endpoint::SourceEnd;
+use box_model::endpoint::{SinkEnd, SourceEnd};
 use box_ports::storage::Keeper;
 use box_ports::{Absent, Port, Unidentified};
 use box_runtime::androidauto;
@@ -253,6 +253,26 @@ impl<S, P> Equipment<S, P, Missing<Bonding>, Absent, Missing<Radio>, Absent> {
             airwaves: Absent,
         }
     }
+}
+
+/// 一次组装中在朝车机的一侧之外已经备好的各部分。
+struct Prepared<'a, S, P, B, G, R, A> {
+    /// 随设备所具备的硬件而不同的部分。
+    equipment: Equipment<S, P, B, G, R, A>,
+    /// 配置页上显示的内容中由组装处给出的各项。
+    shown: Shown<'a>,
+    /// 配置页所用的字节流。
+    page: Tcp,
+    /// 浏览器接收端的设定。
+    watched: browser::Settings,
+    /// 浏览器接收端的字节流。
+    viewers: Tcp,
+    /// 公布服务的状态机应答时随机推迟所用的种子。
+    seed: u64,
+    /// 公布服务所用的数据报。
+    found: Udp,
+    /// 起初下达的公布服务的命令。不公布时没有。
+    publish: Option<Command>,
 }
 
 /// 端口的故障中已经说明过的部分：每一次故障只说明一次。
@@ -481,7 +501,7 @@ impl Assembly<'_> {
             pin: self.pin,
         };
         // 配置页是选配的功能：它的端口无法监听时只是没有配置页，投屏不受影响。
-        let console = (self.reactor.streams()?.optional(), equipment.pairing);
+        let page = self.reactor.streams()?.optional();
         // 浏览器接收端同样是选配的功能。没有浏览器打开页面时它只占用监听的端口。
         if let Some(port) = config.browser {
             self.say(&[format!("浏览器接收端：端口 {port}")]);
@@ -490,8 +510,16 @@ impl Assembly<'_> {
         let viewers = self.reactor.streams()?.optional();
         let seed = u64::from_le_bytes(entropy()?);
         let found = self.reactor.datagrams();
-        let (source, bonding) = (equipment.source, equipment.bonding);
-        let (radio, airwaves) = (equipment.radio, equipment.airwaves);
+        let prepared = Prepared {
+            equipment,
+            shown,
+            page,
+            watched,
+            viewers,
+            seed,
+            found,
+            publish,
+        };
         if config.car_protocol == CarProtocol::CarLife {
             let calling = match (config.car, &config.neighbours) {
                 (Some(car), _) => format!("{CALLING}{car}"),
@@ -501,30 +529,12 @@ impl Assembly<'_> {
             self.say(&[calling]);
             let toward_car = carlife::Settings::new(entropy()?);
             let toward_car = carlife::wireless(config.car, toward_car);
-            let converting = sharing(source, toward_car, watched);
-            let supervised = hushed(supervise(converting, Policy::default()), radio);
-            let machine = discoverable(consoled(supervised, shown, config.page, bonding), seed);
             let neighbours = Arp::new(config.neighbours.clone());
             let car: Calling = (
                 self.reactor.streams()?,
                 (self.reactor.datagrams(), neighbours),
             );
-            let toward = ((equipment.toward_phone, (car, viewers)), airwaves);
-            let ports = ((toward, console), found);
-            let (reactor, preface) = (self.reactor, &self.preface);
-            let told = attend(
-                machine,
-                ports,
-                reactor,
-                publish,
-                Terms {
-                    limit: self.limit,
-                    data: &config.data,
-                    preface,
-                },
-                self.report,
-            );
-            return Ok(told);
+            return Ok(self.drive(prepared, toward_car, car));
         }
         let toward_car = easyconn::Settings::default();
         if let Some(usb) = &config.usb {
@@ -539,85 +549,74 @@ impl Assembly<'_> {
                 &outlet,
             )?;
             let toward_car = easyconn::wired(entropy()?, toward_car);
-            let converting = sharing(source, toward_car, watched);
-            let supervised = hushed(supervise(converting, Policy::default()), radio);
-            let machine = discoverable(consoled(supervised, shown, config.page, bonding), seed);
-            let toward = ((equipment.toward_phone, (cable, viewers)), airwaves);
-            let ports = ((toward, console), found);
-            let (reactor, preface) = (self.reactor, &self.preface);
-            let told = attend(
-                machine,
-                ports,
-                reactor,
-                publish,
-                Terms {
-                    limit: self.limit,
-                    data: &config.data,
-                    preface,
-                },
-                self.report,
-            );
-            return Ok(told);
+            return Ok(self.drive(prepared, toward_car, cable));
         }
         let (sink, invites) = (self.reactor.streams()?, self.reactor.streams()?);
-        let told = match config.car {
-            Some(car) => {
-                let toward_car = easyconn::invited(car, &config.package, toward_car);
-                let converting = sharing(source, toward_car, watched);
-                let supervised = hushed(supervise(converting, Policy::default()), radio);
-                let machine = discoverable(consoled(supervised, shown, config.page, bonding), seed);
-                let toward_car = ((sink, invites), viewers);
-                let toward = ((equipment.toward_phone, toward_car), airwaves);
-                let ports = ((toward, console), found);
-                let (reactor, preface) = (self.reactor, &self.preface);
-                attend(
-                    machine,
-                    ports,
-                    reactor,
-                    publish,
-                    Terms {
-                        limit: self.limit,
-                        data: &config.data,
-                        preface,
-                    },
-                    self.report,
-                )
+        let Some(car) = config.car else {
+            self.say(&[SEEKING.to_string()]);
+            if let Some(table) = &config.neighbours {
+                self.say(&[format!("{PROBING}{}", table.display())]);
             }
-            None => {
-                self.say(&[SEEKING.to_string()]);
-                if let Some(table) = &config.neighbours {
-                    self.say(&[format!("{PROBING}{}", table.display())]);
-                }
-                let toward_car = easyconn::sought(&config.package, toward_car);
-                let converting = sharing(source, toward_car, watched);
-                let supervised = hushed(supervise(converting, Policy::default()), radio);
-                let machine = discoverable(consoled(supervised, shown, config.page, bonding), seed);
-                // 查找车机所用的各个端口：多播 DNS 所用的数据报、试探邻居所用的字节流、邻居表。
-                let neighbours = Arp::new(config.neighbours.clone());
-                let finding = (
-                    self.reactor.datagrams(),
-                    (self.reactor.streams()?, neighbours),
-                );
-                // 设备不具备低功耗蓝牙与无线网络的客户端一侧：相应的两处没有端口。
-                let car: Seeking = (sink, (Absent, (Absent, (invites, finding))));
-                let toward = ((equipment.toward_phone, (car, viewers)), airwaves);
-                let ports = ((toward, console), found);
-                let (reactor, preface) = (self.reactor, &self.preface);
-                attend(
-                    machine,
-                    ports,
-                    reactor,
-                    publish,
-                    Terms {
-                        limit: self.limit,
-                        data: &config.data,
-                        preface,
-                    },
-                    self.report,
-                )
-            }
+            let toward_car = easyconn::sought(&config.package, toward_car);
+            // 查找车机所用的各个端口：多播 DNS 所用的数据报、试探邻居所用的字节流、邻居表。
+            let neighbours = Arp::new(config.neighbours.clone());
+            let finding = (
+                self.reactor.datagrams(),
+                (self.reactor.streams()?, neighbours),
+            );
+            // 设备不具备低功耗蓝牙与无线网络的客户端一侧：相应的两处没有端口。
+            let car: Seeking = (sink, (Absent, (Absent, (invites, finding))));
+            return Ok(self.drive(prepared, toward_car, car));
         };
-        Ok(told)
+        let toward_car = easyconn::invited(car, &config.package, toward_car);
+        Ok(self.drive(prepared, toward_car, (sink, invites)))
+    }
+
+    /// 把 `prepared` 与朝车机的一侧 `toward_car`、它下方的各个端口 `car` 组装成转接盒并运行，至 `limit` 为止；
+    /// 使用者在配置页上提出更改时不再运行，返回该项更改。
+    fn drive<S, P, B, G, R, A, K, Q>(
+        self,
+        prepared: Prepared<S, P, B, G, R, A>,
+        toward_car: K,
+        car: Q,
+    ) -> Option<Change>
+    where
+        S: Machine<Up = SourceEnd>,
+        P: TowardPhone,
+        B: Machine<Up = Bonding>,
+        R: Machine<Up = Radio>,
+        A: Airwaves,
+        K: Machine<Up = SinkEnd>,
+        Boxed<S, K, R, B>: Watched<Up = Both<Managed, Control<Command, Event>>>,
+        Ports<P, Q, A, G>: Port<<Boxed<S, K, R, B> as Machine>::Down>,
+    {
+        let config = self.common;
+        let equipment = prepared.equipment;
+        let converting = sharing(equipment.source, toward_car, prepared.watched);
+        // 类型参数须写明：留待推断时，约束中转接盒整体的形式被取作此处的参数。
+        let supervised = supervise::<S, Shared<K>>(converting, Policy::default());
+        let supervised = hushed(supervised, equipment.radio);
+        let managed = consoled(supervised, prepared.shown, config.page, equipment.bonding);
+        let machine = discoverable(managed, prepared.seed);
+        let toward = (
+            (equipment.toward_phone, (car, prepared.viewers)),
+            equipment.airwaves,
+        );
+        let console = (prepared.page, equipment.pairing);
+        let ports = ((toward, console), prepared.found);
+        let terms = Terms {
+            limit: self.limit,
+            data: &config.data,
+            preface: &self.preface,
+        };
+        attend(
+            machine,
+            ports,
+            self.reactor,
+            prepared.publish,
+            terms,
+            self.report,
+        )
     }
 }
 

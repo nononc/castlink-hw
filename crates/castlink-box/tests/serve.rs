@@ -7,6 +7,7 @@
 //! 公布服务由联调工具的用例核对。没有给出车机的地址时，转接盒在多播 DNS 的端口上查找车机；
 //! 找到并邀请车机由仿真中的用例核对。配置给出了邻居表时，其中在邀请端口上监听的主机收到邀请。
 //! 车机一侧的协议是 CarLife 时，转接盒向车机的地址、或向邻居表中的各台主机发出数据报。
+//! 车机经 USB 线缆接入时，转接盒向 FunctionFS 的控制端点写入接口的描述符，并连接控制器。
 
 use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, TcpListener, TcpStream, UdpSocket};
@@ -14,13 +15,16 @@ use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::Duration;
 
+use adapters_linux::gadget::{descriptors, strings};
 use box_ports::storage::{save, Keeper};
 use box_ports::Port;
 use box_runtime::carplay::{Phones, PHONES};
+use box_runtime::easyconn::CABLE;
 use box_runtime::journal::{lines, Seen};
-use castlink_box::config::{CarPlay, CarProtocol, Common, Phone, HOST, PACKAGE};
+use castlink_box::config::{CarPlay, CarProtocol, Common, Phone, Usb, HOST, PACKAGE};
 use castlink_box::{
-    run, serve, Config, Troubles, CALLING, CALLING_AROUND, PROBING, SEEKING, UNREACHABLE_CAR, USAGE,
+    run, serve, Config, Troubles, CABLED, CALLING, CALLING_AROUND, PROBING, SEEKING,
+    UNREACHABLE_CAR, USAGE,
 };
 
 fn common(data: &Path) -> Common {
@@ -339,6 +343,42 @@ fn with_nobody_there_the_box_restores_what_it_keeps_and_waits_for_both_sides() {
     };
     let error = told(&nowhere).expect_err("数据报无处可发");
     assert_eq!(error.to_string(), UNREACHABLE_CAR);
+
+    // 车机经 USB 线缆接入：转接盒向控制端点写入接口的描述符与字符串，连接控制器，同样等待两侧；
+    // 不再运行时自控制器断开。
+    let functions = scratch.join("serve-functions");
+    let _ = std::fs::remove_dir_all(&functions);
+    std::fs::create_dir(&functions).expect("可以建立目录");
+    for endpoint in ["ep0", "ep1", "ep2"] {
+        std::fs::write(functions.join(endpoint), b"").expect("可以写出");
+    }
+    let attachment = scratch.join("serve-attachment");
+    std::fs::write(&attachment, "\n").expect("可以写出");
+    let usb = Usb {
+        functions: functions.clone(),
+        attachment: attachment.clone(),
+        controller: "controller.0".to_string(),
+    };
+    let cabled = Config {
+        common: Common {
+            usb: Some(usb),
+            ..common(&data)
+        },
+        ..config(&data)
+    };
+    let wired = told(&cabled).expect("可以运行");
+    assert_eq!(wired[..2], second[..2]);
+    assert_eq!(
+        wired[2..],
+        [
+            format!("{CABLED}{}", functions.display()),
+            "状态：等待车机与手机".to_string()
+        ]
+    );
+    let written = std::fs::read(functions.join("ep0")).expect("可以读取");
+    assert_eq!(written, [descriptors(&CABLE), strings(&CABLE)].concat());
+    let attached = std::fs::read_to_string(&attachment).expect("可以读取");
+    assert_eq!(attached, "\n");
 
     // 配置给出了配置页的端口：运行期间浏览器可以打开配置页与它的样式。设备不具备配对所用的硬件。
     let paged = Config {
