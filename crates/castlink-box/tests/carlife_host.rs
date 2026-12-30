@@ -8,6 +8,7 @@
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, TcpListener, TcpStream, UdpSocket};
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::{self, RecvTimeoutError};
 use std::thread;
 use std::time::Duration;
 
@@ -99,23 +100,39 @@ fn found(body: &[u8], text: &[u8]) -> Option<usize> {
     body.windows(text.len()).position(|window| window == text)
 }
 
+/// 在另一个线程上充当的手机。
+struct Calling {
+    /// 交出或丢弃时，手机得知转接盒已不再运行。
+    ended: mpsc::Sender<()>,
+    phone: thread::JoinHandle<Option<Greeted>>,
+}
+
+impl Calling {
+    /// 转接盒已不再运行：它在运行期间告知手机的内容。
+    fn greeted(self) -> Option<Greeted> {
+        drop(self.ended);
+        self.phone.join().expect("线程正常结束")
+    }
+}
+
 /// 在另一个线程上充当手机：在六个端口上等待连接，尚无连接时每隔一段时间向转接盒发出一个数据报；
 /// 六条连接均建立之后读取协议的版本，答复相符并询问各项功能，返回转接盒告知的内容，其中查看设备信息里
-/// 有没有 `name`。三秒之内没有连齐、或其中一步没有到达时没有结果。
-fn calling(name: &'static str) -> thread::JoinHandle<Option<Greeted>> {
+/// 有没有 `name`。
+///
+/// 手机的等待没有时限，结果因此与转接盒开始运行之前经过的时长无关：转接盒不再运行时六条连接仍未到齐、
+/// 或连接断开时其中一步尚未到达，才没有结果。
+fn calling(name: &'static str) -> Calling {
     let listeners = PORTS.map(|port| {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, port)).expect("可以监听");
         listener.set_nonblocking(true).expect("可以设定");
         listener
     });
     let caller = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).expect("可以绑定");
-    thread::spawn(move || {
+    let (ended, running) = mpsc::channel::<()>();
+    let phone = thread::spawn(move || {
         let mut streams: [Option<TcpStream>; 6] = Default::default();
-        for round in 0..150 {
-            // 转接盒开始运行之前数据报无人接收，因此反复发出。
-            if round % 10 == 0 && streams.iter().all(Option::is_none) {
-                let _ = caller.send_to(&[1], (Ipv4Addr::LOCALHOST, CALLED));
-            }
+        let mut over = false;
+        for round in 0.. {
             for (listener, slot) in listeners.iter().zip(&mut streams) {
                 if let (None, Ok((stream, _))) = (&slot, listener.accept()) {
                     *slot = Some(stream);
@@ -124,15 +141,20 @@ fn calling(name: &'static str) -> thread::JoinHandle<Option<Greeted>> {
             if streams.iter().all(Option::is_some) {
                 break;
             }
-            thread::sleep(Duration::from_millis(20));
+            // 转接盒不再运行之后已经查看过各个端口：此后不会再有连接。
+            if over {
+                return None;
+            }
+            // 转接盒开始运行之前数据报无人接收，因此反复发出。
+            if round % 10 == 0 && streams.iter().all(Option::is_none) {
+                let _ = caller.send_to(&[1], (Ipv4Addr::LOCALHOST, CALLED));
+            }
+            let pause = Duration::from_millis(20);
+            over = running.recv_timeout(pause) != Err(RecvTimeoutError::Timeout);
         }
-        if streams.iter().any(Option::is_none) {
-            return None;
-        }
+        // 读取没有时限：转接盒不再运行时连接断开，读取随之结束。
         let mut command = streams[0].take()?;
         command.set_nonblocking(false).expect("可以设定");
-        let within = Some(Duration::from_secs(1));
-        command.set_read_timeout(within).expect("可以设定");
         let mut first = [0; VERSION.len()];
         command.read_exact(&mut first).ok()?;
         command.write_all(&MATCH).ok()?;
@@ -159,7 +181,8 @@ fn calling(name: &'static str) -> thread::JoinHandle<Option<Greeted>> {
             named: named?,
             encryption: encryption?,
         })
-    })
+    });
+    Calling { ended, phone }
 }
 
 #[test]
@@ -184,7 +207,7 @@ fn the_box_waits_for_the_call_of_the_phone_dials_its_six_ports_and_gives_its_ver
         said[..2],
         [awaiting.clone(), "状态：等待车机与手机".to_string()]
     );
-    assert_eq!(phone.join().expect("线程正常结束"), greeted(1));
+    assert_eq!(phone.greeted(), greeted(1));
     // 手机没有交出它的设备信息，也没有交来密钥：没有关于手机的任何一行。
     let of_the_phone = said.iter().filter(|line| line.starts_with("手机的"));
     assert_eq!(of_the_phone.count(), 0, "{said:?}");
@@ -193,7 +216,7 @@ fn the_box_waits_for_the_call_of_the_phone_dials_its_six_ports_and_gives_its_ver
     let phone = calling("前排的屏");
     let said = told(&config(&data, false)).expect("可以运行");
     assert_eq!(said[0], format!("{AWAITING_CALL}{CALLED}{UNSEALED}"));
-    assert_eq!(phone.join().expect("线程正常结束"), greeted(0));
+    assert_eq!(phone.greeted(), greeted(0));
 
     // 使用者在配置页上更改过名称：启动时说明，并以更改的为准，报告给手机的型号随之改变。
     let renamed = Change::Name("后排的屏".to_string());
@@ -204,5 +227,5 @@ fn the_box_waits_for_the_call_of_the_phone_dials_its_six_ports_and_gives_its_ver
         said[..2],
         ["使用者更改过的设定：名称「后排的屏」".to_string(), awaiting]
     );
-    assert_eq!(phone.join().expect("线程正常结束"), greeted(1));
+    assert_eq!(phone.greeted(), greeted(1));
 }
