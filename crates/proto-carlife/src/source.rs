@@ -779,7 +779,7 @@ impl Source {
     }
 
     /// 画面通道上到达一条消息。正文为空的是心跳。
-    fn pictured(&mut self, body: BytesMut) {
+    fn pictured(&mut self, now: Instant, body: BytesMut) {
         self.link.seen = true;
         if body.is_empty() || self.link.decoding.pausing || self.link.view.is_none() {
             return;
@@ -813,12 +813,12 @@ impl Source {
         self.report(SourceNotice::Content(Content::Video(VideoFrame {
             data: picture,
             keyframe,
-            received: Instant::ORIGIN,
+            received: now,
         })));
     }
 
     /// 声音通道上到达一条消息。开始声明格式，其后逐段是 PCM，停止时通知上层。
-    fn sounded(&mut self, channel: Channel, lane: Lane, id: u32, body: BytesMut) {
+    fn sounded(&mut self, now: Instant, channel: Channel, lane: Lane, id: u32, body: BytesMut) {
         let Some(ids) = Sound::on(channel) else {
             return;
         };
@@ -838,7 +838,7 @@ impl Source {
             self.report(SourceNotice::Content(Content::Audio(AudioFrame {
                 lane,
                 data: body.freeze(),
-                received: Instant::ORIGIN,
+                received: now,
             })));
         } else if !body.is_empty() {
             // 开始与数据之外的消息只读包头：带有正文时，其后的字节无从解读。
@@ -886,10 +886,10 @@ impl Source {
                 Channel::Command => self.commanded(now, id, &body),
                 // 版本相符之前没有向上层报告过能力：其余各条通道上到达的内容不予理会。
                 _ if !self.link.matched => {}
-                Channel::Video => self.pictured(body),
-                Channel::Media => self.sounded(channel, Lane::Media, id, body),
-                Channel::Guidance => self.sounded(channel, Lane::Guidance, id, body),
-                Channel::Voice => self.sounded(channel, Lane::Voice, id, body),
+                Channel::Video => self.pictured(now, body),
+                Channel::Media => self.sounded(now, channel, Lane::Media, id, body),
+                Channel::Guidance => self.sounded(now, channel, Lane::Guidance, id, body),
+                Channel::Voice => self.sounded(now, channel, Lane::Voice, id, body),
                 Channel::Touch => {}
             }
         }

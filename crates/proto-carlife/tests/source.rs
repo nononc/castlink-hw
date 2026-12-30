@@ -298,6 +298,46 @@ fn content_encryption_is_negotiated_and_applied_both_ways() {
 }
 
 #[test]
+fn each_picture_and_each_piece_of_sound_carries_the_time_it_arrived() {
+    let mut phone = Phone::new();
+    phone.greeted();
+    phone.projecting(1280, 720);
+
+    phone.advance(Duration::from_millis(40));
+    let first = phone.now;
+    let outputs = phone.say(Channel::Video, phone::PICTURE, &keyframe());
+    let noticed = notices(&outputs);
+    let [_, SourceNotice::Content(Content::Video(frame))] = noticed.as_slice() else {
+        panic!("应当报告参数集与一帧画面");
+    };
+    assert_eq!(frame.received, first);
+
+    phone.advance(Duration::from_millis(33));
+    let outputs = phone.say(Channel::Video, phone::PICTURE, &unit(0x41, 48));
+    let noticed = notices(&outputs);
+    let [SourceNotice::Content(Content::Video(frame))] = noticed.as_slice() else {
+        panic!("应当报告一帧画面");
+    };
+    assert_eq!(frame.received, first + Duration::from_millis(33));
+
+    let ids = Sound::on(Channel::Media).expect("声音通道");
+    let pcm = Pcm {
+        sample_rate: 48_000,
+        channels: 2,
+        bits: 16,
+    };
+    phone.say(Channel::Media, ids.start, &pcm.encode());
+    phone.advance(Duration::from_millis(7));
+    let outputs = phone.say(Channel::Media, ids.data, &[0; 8]);
+    let noticed = notices(&outputs);
+    let [SourceNotice::Content(Content::Audio(piece))] = noticed.as_slice() else {
+        panic!("应当报告一段声音");
+    };
+    assert_eq!(piece.received, phone.now);
+    assert_ne!(phone.now, Instant::ORIGIN);
+}
+
+#[test]
 fn a_second_version_answer_ends_the_connection() {
     let mut phone = Phone::new();
     phone.greeted();
