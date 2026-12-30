@@ -21,7 +21,7 @@ use box_sim::{sweep, Rng};
 use box_types::datagram;
 use box_types::stream::{ConnId, Notice, Request};
 use box_types::{
-    Either, Input, InputOf, Instant, Machine, Output, OutputOf, Segments, Strict, Top,
+    Either, Input, InputOf, Instant, Job, Machine, Output, OutputOf, Segments, Strict, Top,
 };
 use bytes::{Bytes, BytesMut};
 use proto_carlife::beacon;
@@ -344,7 +344,7 @@ impl World {
         };
         let mischief = pick(&mut rng, &[0, 3, 30, 200]);
         let mut world = World {
-            source: Strict::new(Source::new(settings, private())),
+            source: Strict::new(Source::new(settings, Some(private()))),
             phone: Strict::new(Phone::new(BOXED, manner)),
             medium,
             to_source: VecDeque::new(),
@@ -437,6 +437,8 @@ impl World {
                 }
             }
             Output::Above(SourceNotice::Liveness(_)) => {}
+            // 交出的计算的结果排在此前已有的各项输入之后送回。
+            Output::Job(job) => self.to_source.push_back(Input::Done(job.run())),
             Output::Below(Either::Left(Request::Connect { request, to })) => {
                 assert!(
                     Channel::ALL

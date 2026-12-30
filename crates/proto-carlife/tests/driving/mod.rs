@@ -15,7 +15,7 @@ use box_model::video::{Codec, Size};
 use box_types::datagram;
 use box_types::stream::{ConnId, ConnectRequest, Notice, Request};
 use box_types::{
-    Either, Input, InputOf, Instant, Machine, Output, OutputOf, Segments, Strict, Top,
+    Either, Input, InputOf, Instant, Job, Machine, Output, OutputOf, Segments, Strict, Top,
 };
 use bytes::BytesMut;
 use proto_carlife::beacon;
@@ -23,7 +23,7 @@ use proto_carlife::cipher::Cipher;
 use proto_carlife::key::{self, Private};
 use proto_carlife::message::{self, car, phone, Encoder, Matched, Version};
 use proto_carlife::sink::Medium;
-use proto_carlife::source::{Settings, Source};
+use proto_carlife::source::{Settings, Source, Unseal};
 use proto_carlife::wire::{self, Channel, Decoder};
 
 pub type Out = OutputOf<Source>;
@@ -144,6 +144,10 @@ pub struct Phone {
     pub stash: Vec<Out>,
     /// 内容加密生效之后，手机发出与收到的长度不为零的正文均经过它。
     pub cipher: Option<Cipher>,
+    /// 状态机交出的计算留待用例执行（[`Phone::finish`]）。否则随即执行，结果作为下一项输入送回。
+    pub deferring: bool,
+    /// 状态机交出、尚未执行的计算。
+    pub jobs: Vec<Unseal>,
 }
 
 impl Phone {
@@ -152,8 +156,13 @@ impl Phone {
     }
 
     pub fn with(settings: Settings) -> Self {
+        Phone::holding(settings, Some(private()))
+    }
+
+    /// 同 [`Phone::with`]，转接盒持有的私钥由用例给出。
+    pub fn holding(settings: Settings, private: Option<Private>) -> Self {
         let mut phone = Phone {
-            source: Strict::new(Source::new(settings, private())),
+            source: Strict::new(Source::new(settings, private)),
             now: Instant::ORIGIN,
             conns: [None; 6],
             open: BTreeSet::new(),
@@ -163,6 +172,8 @@ impl Phone {
             next: 0,
             stash: Vec::new(),
             cipher: None,
+            deferring: false,
+            jobs: Vec::new(),
         };
         let bound = phone.drain();
         assert_eq!(
@@ -175,13 +186,34 @@ impl Phone {
         phone
     }
 
-    /// 取尽状态机给出的各项动作。它关闭的连接须是此刻存在的连接。
+    /// 取尽状态机给出的各项动作。它关闭的连接须是此刻存在的连接。它交出的计算不在其中：
+    /// 随即执行并把结果送回，或留待用例执行。
     pub fn drain(&mut self) -> Vec<Out> {
-        let outputs: Vec<Out> = std::iter::from_fn(|| self.source.poll_output(self.now)).collect();
-        for output in &outputs {
-            if let Output::Below(Either::Left(Request::Close { conn })) = output {
-                assert!(self.open.remove(conn), "关闭了不存在的连接：{conn:?}");
+        let mut outputs = Vec::new();
+        loop {
+            while let Some(output) = self.source.poll_output(self.now) {
+                match output {
+                    Output::Job(job) => self.jobs.push(job),
+                    Output::Below(Either::Left(Request::Close { conn })) => {
+                        assert!(self.open.remove(&conn), "关闭了不存在的连接：{conn:?}");
+                        outputs.push(Output::Below(Either::Left(Request::Close { conn })));
+                    }
+                    other => outputs.push(other),
+                }
             }
+            if self.deferring || self.jobs.is_empty() {
+                return outputs;
+            }
+            let job = self.jobs.remove(0);
+            self.source.handle(self.now, Input::Done(job.run()));
+        }
+    }
+
+    /// 执行留待用例执行的各项计算，把结果逐项送回。
+    pub fn finish(&mut self) -> Vec<Out> {
+        let mut outputs = Vec::new();
+        for job in std::mem::take(&mut self.jobs) {
+            outputs.extend(self.feed(Input::Done(job.run())));
         }
         outputs
     }

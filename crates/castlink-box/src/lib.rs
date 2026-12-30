@@ -294,9 +294,11 @@ pub fn serve(
     let began = std::time::Instant::now();
     // 上一次组装结束之后交给 `report` 的各行：记入下一次组装的运行日志。
     let mut carried = Vec::new();
+    // CarLife 内容加密所用的私钥：第一次用到时生成，此后各次组装共用。
+    let mut private = None;
     loop {
         let left = limit.map(|limit| limit.saturating_sub(began.elapsed()));
-        let Some(change) = assemble(config, left, carried, &mut report)? else {
+        let Some(change) = assemble(config, left, carried, &mut private, &mut report)? else {
             return Ok(());
         };
         carried = lines(Seen::Asked(&change));
@@ -505,11 +507,13 @@ impl Assembly<'_> {
 
 /// 读回须保留的内容，按 `config` 与其中使用者更改过的设定组装并运行，至 `limit` 为止；
 /// 使用者在配置页上提出更改时不再运行，返回该项更改。`preface` 是此前已经交给 `report` 的各行，
-/// 连同组装期间说明的各行记入运行日志。
+/// 连同组装期间说明的各行记入运行日志。`private` 是 CarLife 内容加密所用的私钥：要求内容加密而尚未生成时
+/// 生成并保存于其中。
 fn assemble(
     config: &Config,
     limit: Option<Duration>,
     preface: Vec<String>,
+    private: &mut Option<carlife_host::Private>,
     report: &mut dyn FnMut(Seen),
 ) -> io::Result<Option<Change>> {
     let reactor = Reactor::new()?;
@@ -566,8 +570,11 @@ fn assemble(
                 encrypts: carlife.encrypts,
                 ..carlife_host::settings(&common.name)
             };
-            let private = carlife_host::Private::from_seed(entropy()?);
-            let private = private.ok_or(io::Error::other(UNKEYED))?;
+            if carlife.encrypts && private.is_none() {
+                let fresh = carlife_host::Private::from_seed(entropy()?);
+                *private = Some(fresh.ok_or(io::Error::other(UNKEYED))?);
+            }
+            let private = private.clone().filter(|_| carlife.encrypts);
             let mut assembly = Assembly {
                 common,
                 pin: None,

@@ -84,7 +84,7 @@ struct Scene {
 }
 
 fn scene(mut sim: Sim, settings: Settings, manner: Manner) -> Scene {
-    let boxed = sim.add_node("box", Strict::new(Source::new(settings, private())));
+    let boxed = sim.add_node("box", Strict::new(Source::new(settings, Some(private()))));
     let address = sim.address(boxed.id());
     let phone = sim.add_node("phone", Strict::new(Phone::new(address, manner)));
     Scene { sim, boxed, phone }

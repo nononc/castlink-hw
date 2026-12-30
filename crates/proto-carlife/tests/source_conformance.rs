@@ -32,7 +32,7 @@ fn private() -> Private {
 fn served(manner: Manner, settings: Settings) -> Plan {
     suite::source(
         |boxed| Phone::new(boxed, manner.clone()),
-        |_phone| Source::new(settings.clone(), private()),
+        |_phone| Source::new(settings.clone(), Some(private())),
     )
 }
 

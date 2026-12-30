@@ -228,6 +228,112 @@ fn parameter_sets_that_arrive_alone_are_reported_before_the_pictures_that_follow
     }
 }
 
+/// 已完成握手、要求内容加密的转接盒面前，手机取得公钥并交来以它加密的密钥。返回手机生成的密钥，
+/// 以及交来密钥时转接盒的各项动作。
+fn key_handed_over(phone: &mut Phone) -> ([u8; 16], Vec<Out>) {
+    phone.say(Channel::Command, phone::PUBLIC_KEY_WANTED, &[]);
+    let said = phone.said(Channel::Command);
+    assert_eq!(said[0].0, car::PUBLIC_KEY);
+    let public = message::text(&said[0].1).expect("公钥文本");
+    let mut random = box_entropy::Entropy::new([91; 32]);
+    let (secret, sealed) = proto_carlife::key::exchange(public, &mut random).expect("公钥可用");
+    let outputs = phone.say(Channel::Command, phone::KEY, &message::with_text(&sealed));
+    (secret, outputs)
+}
+
+#[test]
+fn unsealing_the_key_is_left_to_the_runtime_and_other_messages_are_handled_meanwhile() {
+    let mut phone = Phone::with(Settings::new(SCREEN));
+    phone.greeted();
+    phone.deferring = true;
+
+    // 密钥交来之后，还原交给运行环境：结果返回之前加密尚未生效，也不确认收到。
+    let (secret, outputs) = key_handed_over(&mut phone);
+    assert_eq!(outputs, []);
+    assert_eq!(phone.jobs.len(), 1);
+    assert!(!phone.source.inner().sealed());
+    assert_eq!(phone.said(Channel::Command), []);
+
+    // 其间手机的其他消息仍然得到处理。
+    phone.say(Channel::Command, phone::FEATURES_WANTED, &[]);
+    let said = phone.said(Channel::Command);
+    assert_eq!(said.first().map(|(id, _)| *id), Some(car::FEATURES));
+
+    // 结果返回：加密生效，确认收到。
+    assert_eq!(notices(&phone.finish()), []);
+    assert!(phone.source.inner().sealed());
+    assert_eq!(phone.said(Channel::Command), [(car::KEY_RECEIVED, vec![])]);
+    phone.cipher = Some(Cipher::new(&secret));
+    assert!(phone.source.inner().phone().sealed);
+}
+
+#[test]
+fn a_key_unsealed_after_its_connection_ended_does_not_touch_the_next_connection() {
+    let mut phone = Phone::with(Settings::new(SCREEN));
+    phone.greeted();
+    phone.deferring = true;
+    key_handed_over(&mut phone);
+    let ended = phone.say(Channel::Command, phone::EXIT, &[]);
+    assert_eq!(
+        notices(&ended),
+        [SourceNotice::Ended(EndReason::PeerClosed)]
+    );
+
+    // 连接已经结束时结果返回：不予理会。
+    assert_eq!(phone.finish(), []);
+    assert!(!phone.source.inner().sealed());
+
+    // 手机再次接入之后，上一次连接上交来的密钥才还原完毕：新的连接不受影响。
+    phone.greeted();
+    key_handed_over(&mut phone);
+    phone.say(Channel::Command, phone::EXIT, &[]);
+    phone.greeted();
+    let (secret, _) = key_handed_over(&mut phone);
+    let current = phone.jobs.split_off(1);
+    assert_eq!(phone.finish(), []);
+    assert!(!phone.source.inner().sealed());
+    assert_eq!(phone.said(Channel::Command), []);
+
+    // 新的连接上交来的密钥还原完毕时才生效。
+    phone.jobs = current;
+    assert_eq!(phone.finish(), []);
+    assert!(phone.source.inner().sealed());
+    phone.cipher = Some(Cipher::new(&secret));
+    assert_eq!(phone.said(Channel::Command), [(car::KEY_RECEIVED, vec![])]);
+}
+
+#[test]
+fn a_key_that_cannot_be_unsealed_ends_the_connection_when_the_result_returns() {
+    let mut phone = Phone::with(Settings::new(SCREEN));
+    phone.greeted();
+    phone.deferring = true;
+
+    let garbled = message::with_text("AAAA");
+    assert_eq!(phone.say(Channel::Command, phone::KEY, &garbled), []);
+    assert_eq!(
+        notices(&phone.finish()),
+        [SourceNotice::Ended(EndReason::Internal)]
+    );
+    assert!(phone.open.is_empty(), "六条连接均已关闭");
+}
+
+#[test]
+fn a_box_without_a_private_key_drops_a_phone_that_asks_for_the_public_key_or_hands_over_a_key() {
+    for id in [phone::PUBLIC_KEY_WANTED, phone::KEY] {
+        let mut phone = Phone::holding(clear(), None);
+        phone.greeted();
+
+        let outputs = phone.say(Channel::Command, id, &message::with_text("AAAA"));
+
+        assert_eq!(
+            notices(&outputs),
+            [SourceNotice::Ended(EndReason::Internal)]
+        );
+        assert!(phone.jobs.is_empty(), "没有私钥时没有可交出的计算");
+        assert!(phone.open.is_empty(), "六条连接均已关闭");
+    }
+}
+
 #[test]
 fn content_encryption_is_negotiated_and_applied_both_ways() {
     struct Filler<'a>(&'a mut box_sim::Rng);

@@ -47,6 +47,7 @@
 use alloc::collections::VecDeque;
 use alloc::string::String;
 use core::convert::Infallible;
+use core::fmt;
 use core::net::{IpAddr, SocketAddr};
 use core::time::Duration;
 
@@ -62,12 +63,12 @@ use box_model::video::{Codec, Size, VideoConfig, VideoFrame};
 use box_types::datagram::{self, Datagrams};
 use box_types::stream::{ConnId, ConnectRequest, Notice, Request, Streams};
 use box_types::{
-    Both, Either, Input, InputOf, Instant, Machine, Output, OutputOf, Pool, Segments, Supply,
+    Both, Either, Input, InputOf, Instant, Job, Machine, Output, OutputOf, Pool, Segments, Supply,
 };
 use bytes::BytesMut;
 
 use crate::beacon;
-use crate::cipher::Cipher;
+use crate::cipher::{Cipher, KEY};
 use crate::head_unit::{MOST_FORMAT, MOST_PICTURE, MOST_SOUND, WATCH_AFTER, WATCH_EVERY};
 use crate::key::Private;
 use crate::message::{
@@ -278,6 +279,8 @@ struct Link {
     cipher: Option<Cipher>,
     /// 手机已声明加密就绪：此后可以发送显示区域的大小。
     cipher_ready: bool,
+    /// 已交给运行环境、结果尚未返回的密钥还原的次数。
+    unsealing: u32,
     /// 显示区域的大小已发送。
     encoder_sent: bool,
     /// 计划中每秒的帧数。
@@ -288,10 +291,55 @@ struct Link {
     reset_owed: bool,
 }
 
+/// 还原手机交来的内容加密密钥：一次 RSA 私钥运算，交给运行环境执行。
+pub struct Unseal {
+    private: Private,
+    /// 手机交来的文本：以公钥加密的密钥。
+    text: String,
+    /// 交出该计算时连接的轮数。
+    round: u32,
+}
+
+/// [`Unseal`] 的结果。
+pub struct Unsealed {
+    round: u32,
+    /// 还原所得的密钥。文本无法还原为一把密钥时没有。
+    key: Option<[u8; KEY]>,
+}
+
+impl Job for Unseal {
+    type Done = Unsealed;
+
+    fn run(self) -> Unsealed {
+        Unsealed {
+            round: self.round,
+            key: self.private.unseal(&self.text),
+        }
+    }
+}
+
+/// 只给出连接的轮数：私钥与手机交来的文本不写出。
+impl fmt::Debug for Unseal {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("Unseal")
+            .field("round", &self.round)
+            .finish_non_exhaustive()
+    }
+}
+
+/// 同一轮连接上对同一段文本的还原相同。
+impl PartialEq for Unseal {
+    fn eq(&self, other: &Self) -> bool {
+        (self.round, &self.text) == (other.round, &other.text)
+    }
+}
+
 /// CarLife 扮演车机的会话状态机。
 pub struct Source {
     settings: Settings,
-    private: Private,
+    /// 内容加密所用的私钥。没有时无法向手机给出公钥。
+    private: Option<Private>,
     outputs: VecDeque<OutputOf<Source>>,
     /// 正在数据报端口上等待。
     listening: bool,
@@ -308,8 +356,9 @@ impl Source {
     /// 构造一台扮演 CarLife 车机的状态机，随即在数据报端口上等待手机。
     ///
     /// `private` 是内容加密所用的私钥（见 [`Private::generate`]）：生成一把私钥耗时较长，
-    /// 由调用方在启动时生成一次，此后构造的各台状态机共用。
-    pub fn new(settings: Settings, private: Private) -> Source {
+    /// 由调用方在运行期间生成一次，此后构造的各台状态机共用。设定要求内容加密时须给出；
+    /// 不要求时可以不给出，手机仍然索取公钥或交来密钥时本次连接结束。
+    pub fn new(settings: Settings, private: Option<Private>) -> Source {
         let mut source = Source {
             settings,
             private,
@@ -501,20 +550,39 @@ impl Source {
         self.command(car::FEATURES, &Feature::encode_list(&listed));
     }
 
-    /// 手机索取公钥：给出内容加密所用的公钥文本。
+    /// 手机索取公钥：给出内容加密所用的公钥文本。没有私钥时本次连接结束。
     fn give_public_key(&mut self) {
-        if let Some(text) = self.private.public_text() {
+        let Some(private) = &self.private else {
+            return self.end(EndReason::Internal);
+        };
+        if let Some(text) = private.public_text() {
             self.command(car::PUBLIC_KEY, &message::with_text(&text));
         }
     }
 
-    /// 手机交来以公钥加密的内容加密密钥：还原之后内容加密随即生效，确认收到。
-    /// 还原所得不是一把密钥时，双方所持的不是同一把，本次连接结束。
+    /// 手机交来以公钥加密的内容加密密钥：还原是一次私钥运算，交给运行环境执行（[`Unseal`]）。
+    /// 正文不是文本、或没有私钥时本次连接结束。
     fn keyed(&mut self, body: &[u8]) {
-        match message::text(body)
-            .ok()
-            .and_then(|text| self.private.unseal(text))
-        {
+        let (Ok(text), Some(private)) = (message::text(body), &self.private) else {
+            return self.end(EndReason::Internal);
+        };
+        let job = Unseal {
+            private: private.clone(),
+            text: String::from(text),
+            round: self.round,
+        };
+        self.link.unsealing += 1;
+        self.outputs.push_back(Output::Job(job));
+    }
+
+    /// 还原的结果返回：内容加密随即生效，确认收到。还原所得不是一把密钥时，双方所持的不是同一把，
+    /// 本次连接结束。交出该计算的连接已经结束时，结果不予理会。
+    fn unsealed(&mut self, unsealed: Unsealed) {
+        if unsealed.round != self.round || self.link.unsealing == 0 {
+            return;
+        }
+        self.link.unsealing -= 1;
+        match unsealed.key {
             Some(key) => {
                 self.link.cipher = Some(Cipher::new(&key));
                 self.known.sealed = true;
@@ -974,7 +1042,7 @@ impl Source {
 impl Machine for Source {
     type Down = Both<Streams, Datagrams>;
     type Up = SourceEnd;
-    type Job = Infallible;
+    type Job = Unseal;
 
     fn handle(&mut self, now: Instant, input: InputOf<Self>) {
         match input {
@@ -998,6 +1066,7 @@ impl Machine for Source {
             Input::Above(SourceRequest::Start(plan)) => self.start(plan),
             Input::Above(SourceRequest::Stop(_)) => self.stop(),
             Input::Above(SourceRequest::Feedback(feedback)) => self.feedback(now, feedback),
+            Input::Done(unsealed) => self.unsealed(unsealed),
             Input::Tick => {}
         }
         self.watch(now);
@@ -1086,7 +1155,7 @@ mod tests {
     fn source() -> Source {
         let mut random = box_entropy::Entropy::new([0; 32]);
         let private = Private::generate(&mut random).expect("私钥可以生成");
-        Source::new(Settings::new(VIEW), private)
+        Source::new(Settings::new(VIEW), Some(private))
     }
 
     fn conn(channel: Channel) -> Option<Conn> {

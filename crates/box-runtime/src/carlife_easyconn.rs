@@ -22,10 +22,11 @@ pub type Converter = Assembled<Source, Sink>;
 
 /// 组装一台 CarLife 接入、亿连接出的转接盒。
 ///
-/// `carlife` 是对手机扮演车机时的设定，`private` 是内容加密所用的私钥，`easyconn` 是对车机扮演手机时的设定。
+/// `carlife` 是对手机扮演车机时的设定，`private` 是内容加密所用的私钥（该设定要求内容加密时须给出），
+/// `easyconn` 是对车机扮演手机时的设定。
 pub fn converter(
     carlife: carlife_host::Settings,
-    private: Private,
+    private: Option<Private>,
     easyconn: sink::Settings,
 ) -> Converter {
     assemble(Source::new(carlife, private), Sink::new(easyconn))
@@ -39,7 +40,7 @@ pub type Inviting = Assembled<Source, Invited>;
 /// 前三项同 [`converter`]；`car` 是车机的地址，`package` 是邀请中报告的应用包名。
 pub fn inviting(
     carlife: carlife_host::Settings,
-    private: Private,
+    private: Option<Private>,
     easyconn: sink::Settings,
     car: IpAddr,
     package: &str,

@@ -80,7 +80,7 @@ fn ports() -> Ports {
 }
 
 fn boxed_with(settings: carlife_host::Settings) -> Stack<Ports, Converter> {
-    Stack::new(ports(), converter(settings, private(), easyconn()))
+    Stack::new(ports(), converter(settings, Some(private()), easyconn()))
 }
 
 fn boxed(_phone: IpAddr, _car: IpAddr) -> Stack<Ports, Converter> {
@@ -159,7 +159,13 @@ fn watched(sim: &mut Sim, manner: Manner) -> Nodes {
         Beside::new(Passthrough::new(), Passthrough::new()),
         Beside::new(Passthrough::new(), Passthrough::new()),
     );
-    let converting = inviting(settings(), private(), easyconn(), car_at, "net.example.car");
+    let converting = inviting(
+        settings(),
+        Some(private()),
+        easyconn(),
+        car_at,
+        "net.example.car",
+    );
     let supervised: Watched = supervise(converting, Policy::default());
     let boxed = sim.add_node("box", Stack::new(ports, supervised));
     let car = sim.add_node("car", car(box_at));
