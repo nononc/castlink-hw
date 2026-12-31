@@ -77,7 +77,7 @@ tools/ci/gate.sh
 
 | 交叉目标 | 字长 | 字节序 | 用途 |
 | --- | --- | --- | --- |
-| `aarch64-unknown-linux-musl` | 64 位 | 小端 | 首批设备的架构 |
+| `aarch64-unknown-linux-musl` | 64 位 | 小端 | 64 位设备 |
 | `armv7-unknown-linux-musleabihf` | 32 位 | 小端 | 32 位设备 |
 | `powerpc-unknown-linux-gnu` | 32 位 | 大端 | 确认代码不依赖字节序 |
 

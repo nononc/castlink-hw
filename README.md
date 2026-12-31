@@ -19,7 +19,8 @@ CarLife 车机，与一部运行 EasyConn 或 CarLife 的手机。
 并可以编译到没有标准库的目标。
 
 转接盒没有屏幕。使用者连接它的无线网络之后，以浏览器打开它的地址：查看状态与运行日志，
-更改名称与配对口令，忘记已配对的手机。
+更改名称与配对口令，开启蓝牙的配对窗口，忘记已配对的手机。设备的面板上有按键时，按一次同样开启配对窗口，
+指示灯显示窗口的开启与配对的完成。
 
 ## 支持情况
 
@@ -52,13 +53,13 @@ Android Auto 的手机只与出示它认可的证书的车机握手。证书与�
 
 | 硬件 | 处理器 | 状态 | 说明 |
 | --- | --- | --- | --- |
-| SP970 | 64 位 ARM | 待支持 | 首批目标设备；尚未在该设备上运行 |
+| UFI103 | ARM，以 32 位运行 | 验证中 | 当前的目标设备；尚未与真实的手机、车机一同验证 |
 | 运行 Linux 的开发机 | x86-64、64 位 ARM | 可用于开发与联调 | 可执行文件与联调工具经套接字运行；蓝牙经系统的 BlueZ 使用，不涉及 USB |
 
 | 状态 | 含义 |
 | --- | --- |
 | 已支持 | 在该硬件上与真实的手机、车机一同验证过。现有的硬件均未达到 |
-| 待支持 | 列为目标，尚未在该硬件上运行 |
+| 验证中 | 列为目标，可执行文件在该硬件上运行，对端是虚拟手机与虚拟车机；尚未与真实的手机、车机一同验证 |
 | 可用于开发与联调 | 可以运行可执行文件与联调工具，对端是虚拟手机与虚拟车机 |
 
 一台设备须具备下列各项，方可列入上表：
@@ -68,11 +69,14 @@ Android Auto 的手机只与出示它认可的证书的车机握手。证书与�
 | 运行 | Linux；64 位或 32 位 ARM | 已有 |
 | 手机与车机接入 | 一路可以开设热点的无线网络，开设与地址分配由系统提供 | 套接字一侧已有 |
 | 保留配对记录与设定 | 断电之后仍然保留的存储 | 已有 |
-| 手机首次配对与邀请 | 蓝牙，由系统的 BlueZ 提供 | 已有 |
+| 手机首次配对与邀请 | 蓝牙，由系统的 BlueZ 提供；邀请手机另须配件身份，由使用者自备 | 已有 |
+| 投屏期间使蓝牙安静 | 进程具有向蓝牙控制器发出命令的能力（见 `docs/USAGE.md`） | 已有 |
 | 经线缆接入车机 | 可以工作在设备一侧的 USB 端口，内核提供 FunctionFS | 已有：亿连；尚未与真实的车机核对 |
+| 在面板上开启配对窗口 | 一个按键（内核的输入设备）与一个指示灯（内核的 LED 类设备） | 已有 |
 
-设备不具备其中选配的硬件（蓝牙、USB 设备端口）时，相应的一层在组装时换为缺席的一层，其余各层与配置页
-据此行事。设备是否具备蓝牙在配置中给出。
+设备不具备其中选配的硬件（蓝牙、USB 设备端口、面板的按键与指示灯）时，相应的一层在组装时换为缺席的一层，
+其余各层与配置页据此行事。设备具备哪几项在配置中给出。设备具备蓝牙而没有配件身份时，附近的设备仍可与它配对，
+手机不经蓝牙被邀请，须经网络自行接入；iPhone 的无线 CarPlay 须经邀请（见 `docs/USAGE.md`）。
 
 ## 上手
 
@@ -82,7 +86,10 @@ Android Auto 的手机只与出示它认可的证书的车机握手。证书与�
 # 运行全部用例。状态机在仿真中面对虚拟手机与虚拟车机，不需要任何硬件
 tools/toolchain.sh cargo test --workspace
 
-# 编译装到设备上的可执行文件：静态链接，复制到设备上即可运行
+# 编译装到设备上的可执行文件：静态链接，复制到设备上即可运行。以 32 位运行的 ARM 设备：
+tools/toolchain.sh cargo build --release --package castlink-box --target armv7-unknown-linux-musleabihf
+
+# 64 位的 ARM 设备：
 tools/toolchain.sh cargo build --release --package castlink-box --target aarch64-unknown-linux-musl
 ```
 
@@ -135,11 +142,12 @@ page = 80
 | --- | --- |
 | `crates/box-types`、`box-model`、`box-session`、`box-supervisor` | 状态机的接口、中间模型、会话与监督器 |
 | `crates/proto-carplay`、`proto-androidauto`、`proto-easyconn`、`proto-carlife` | 各种协议的状态机，各附虚拟对端 |
-| `crates/link-*`、`video-framing`、`audio-coding` | 协议之下的各种链路、码流的分帧与声音的编解码 |
-| `crates/box-console` | 配置页 |
+| `crates/link-*`、`video-framing`、`audio-coding`、`message-coding`、`box-entropy` | 协议之下的各种链路、码流的分帧、声音的编解码、消息正文的编码与随机字节的来源 |
+| `crates/box-console`、`browser-receiver` | 配置页、浏览器接收端 |
 | `crates/box-sim`、`box-conformance` | 确定性仿真，以及每一种端点均须通过的一致性场景 |
 | `crates/box-budget`、`box-bench` | 堆分配的计量，画面通路与声音通路的基准 |
 | `crates/box-ports`、`adapters-linux`、`box-runtime` | 端口的接口、Linux 上的端口、组装与驱动 |
+| `crates/ble-central`、`ble-bluez`、`hci-socket`、`mfi-identity` | 蓝牙的各个端口（BlueZ 上的后端、直接与蓝牙控制器往来的套接字）与配件身份的端口 |
 | `crates/castlink-box`、`castlink-box-lab` | 装到设备上的可执行文件、联调工具 |
 | `xtask`、`tools`、`docker` | 门禁所用的检查、脚本与构建镜像 |
 
