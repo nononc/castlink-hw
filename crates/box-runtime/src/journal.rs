@@ -883,6 +883,7 @@ mod tests {
         let shown = Shown {
             name: "样机",
             pin: Some("3939"),
+            caution: None,
         };
         let with_page: WithPage = consoled(
             playing(),

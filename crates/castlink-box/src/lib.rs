@@ -24,7 +24,7 @@
 //! 窗口开启期间附近的设备可以与转接盒配对。给出了配件身份而没有任何设备与本机的蓝牙保持配对时，
 //! 窗口在蓝牙第一次可用时自行开启。同时给出了配件身份时，手机经蓝牙上的配件通道被邀请：
 //! 邀请中有转接盒自设的热点与转接盒在其上的地址，手机连接该热点之后接入；只接纳应邀而来的手机。
-//! 没有配件身份时不登记配件通道，手机不被邀请，仍经网络自行接入。
+//! 没有配件身份时不登记配件通道，手机不被邀请，仍经网络自行接入；运行日志与配置页的配对一栏各说明一次。
 //! 配置给出了面板上的按键时，使用者按一次按键同样开启配对窗口，窗口已开启时重新计时；给出了指示灯时，
 //! 它在窗口开启期间闪烁，完成配对之后常亮片刻。按键无法打开、指示灯无法设置时说明原因，转接盒继续运行。
 //! 蓝牙与投屏所用的无线网络共用射频：画面在送达期间，转接盒按配置使蓝牙安静（停止进行中的查找，
@@ -105,6 +105,9 @@ pub const CABLED: &str = "车机经 USB 线缆接入：复用通道的接口由�
 pub const IDENTIFIED: &str = "配件身份：取自 ";
 /// 配置说明设备具备蓝牙而没有给出配件身份时说明的一行。
 pub const UNINVITED: &str = "蓝牙：没有配件身份，附近的设备可以配对，iPhone 不被邀请";
+/// 配置说明设备具备蓝牙而没有给出配件身份时，配置页的配对一栏显示的提醒。
+pub const UNINVITED_CAUTION: &str =
+    "没有配件身份：附近的设备可以与转接盒配对，iPhone 不会经蓝牙被邀请接入。";
 /// 配置说明设备具备蓝牙并给出了配件身份时说明的一行的开头，其后是热点的名称与转接盒在其上的地址。
 pub const INVITING: &str = "蓝牙：手机经配件通道邀请，连接热点 ";
 /// 配置给出了面板上的按键时说明的一行的开头，其后是按键所在的输入设备与键码。
@@ -268,6 +271,8 @@ struct Equipment<S, P, B, L, G, R, A> {
     toward_phone: P,
     /// 配对窗口的设定。
     window: Window,
+    /// 配置页的配对一栏另行显示的提醒。没有须提醒的事项时没有。
+    caution: Option<&'static str>,
     /// 提供配对的一层。设备不具备相应的硬件时是缺席的一层。
     bonding: B,
     /// 管理面板的一层。设备不具备蓝牙时是缺席的一层：面板只用于配对。
@@ -294,6 +299,7 @@ impl<S, P> Plain<S, P> {
             source,
             toward_phone,
             window: Window::default(),
+            caution: None,
             bonding: Missing::new(),
             panel: Missing::new(),
             fittings: (Absent, Absent),
@@ -311,6 +317,7 @@ impl<S, P> Paired<S, P, Missing<Radio>, Absent> {
             source,
             toward_phone,
             window,
+            caution: None,
             bonding: Passthrough::new(),
             panel: Passthrough::new(),
             fittings,
@@ -319,12 +326,19 @@ impl<S, P> Paired<S, P, Missing<Radio>, Absent> {
         }
     }
 
+    /// 配置页的配对一栏另行显示提醒 `caution`。
+    fn cautioned(mut self, caution: &'static str) -> Self {
+        self.caution = Some(caution);
+        self
+    }
+
     /// 投屏期间另经端口 `airwaves` 使蓝牙安静。
     fn hushed(self, airwaves: Quieter) -> Paired<S, P, Passthrough<Radio>, Quieter> {
         Equipment {
             source: self.source,
             toward_phone: self.toward_phone,
             window: self.window,
+            caution: self.caution,
             bonding: self.bonding,
             panel: self.panel,
             fittings: self.fittings,
@@ -634,6 +648,7 @@ impl Assembly<'_> {
         let shown = Shown {
             name: &config.name,
             pin: self.pin,
+            caution: equipment.caution,
         };
         // 配置页是选配的功能：它的端口无法监听时只是没有配置页，投屏不受影响。
         let page = self.reactor.streams()?.optional();
@@ -906,7 +921,8 @@ fn assemble(
         let toward_phone = (network, (records, Unidentified::default()));
         let (fittings, quiet) = assembly.bluetooth(bluetooth, forget)?;
         let source = direct(settings, phones);
-        let equipment = Equipment::pairing(source, toward_phone, fittings, window);
+        let equipment =
+            Equipment::pairing(source, toward_phone, fittings, window).cautioned(UNINVITED_CAUTION);
         return match quiet {
             Some(airwaves) => assembly.run(equipment.hushed(airwaves)),
             None => assembly.run(equipment),

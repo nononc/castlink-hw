@@ -41,6 +41,7 @@ fn view(pairing: Pairing) -> View {
         pairing,
         bonded: None,
         pin: Some("3939".to_string()),
+        caution: None,
         applying: false,
     }
 }
@@ -552,6 +553,44 @@ fn the_pairing_section_offers_what_can_be_done_now() {
     bonded.bonded = Some("某人的手机".to_string());
     show(&mut page, at(80), bonded);
     assert!(home(&mut page, at(80)).contains("<span>最近一次配对</span><b>某人的手机</b>"));
+}
+
+#[test]
+fn a_caution_from_above_is_shown_in_the_pairing_section_whatever_its_state() {
+    let caution = "没有配件身份：<iPhone> 不会被邀请";
+    let written = "<span>没有配件身份：&lt;iPhone&gt; 不会被邀请</span>";
+    let cautioned = |pairing| View {
+        caution: Some(caution.to_string()),
+        ..view(pairing)
+    };
+
+    // 没有给出时页面上没有该段。
+    let mut page = page(view(Pairing::Closed));
+    assert!(!part(&home(&mut page, at(0)), "pairing").contains("callout"));
+
+    // 给出时写在配对一栏之内，文字经过转义；窗口关闭、开启与无法配对时均显示，可用的操作不变。
+    for pairing in [
+        Pairing::Closed,
+        Pairing::Open { until: at(200) },
+        Pairing::Unavailable,
+    ] {
+        show(&mut page, at(0), cautioned(pairing));
+        let html = home(&mut page, at(0));
+        let pair = part(&html, "pairing");
+        assert_eq!(pair.matches(written).count(), 1, "{pair}");
+        assert_eq!(html.matches(written).count(), 1, "只写在配对一栏之内");
+        let forms = usize::from(pairing != Pairing::Unavailable);
+        assert_eq!(pair.matches("<form").count(), forms);
+        // 供脚本读取的数据中，配对一栏的片段与页面上的相同。
+        let state = data(&mut page, at(0), STATE);
+        assert_eq!(state["pair"], pair);
+    }
+
+    // 有更改在办理期间没有配对一栏，提醒随之不显示。
+    let mut applying = cautioned(Pairing::Closed);
+    applying.applying = true;
+    show(&mut page, at(0), applying);
+    assert!(!home(&mut page, at(0)).contains("没有配件身份"));
 }
 
 #[test]

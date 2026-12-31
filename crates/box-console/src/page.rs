@@ -165,6 +165,8 @@ pub struct View {
     pub pairing: Pairing,
     /// 最近一次完成配对的对端的名称。
     pub bonded: Option<String>,
+    /// 配对一栏中另行显示的一句提醒，由组装处给出。没有须提醒的事项时没有。
+    pub caution: Option<String>,
     /// 配对口令：手机首次连接转接盒时须输入。手机不经口令配对时没有：页面上随之没有配对口令与已配对的
     /// 手机两栏。
     pub pin: Option<String>,

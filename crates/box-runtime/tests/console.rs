@@ -55,6 +55,7 @@ type Boxed<B, L = Missing<Panel>> = Consoled<Supervised<Replay, Invited>, B, L>;
 const SHOWN: Shown = Shown {
     name: "样机",
     pin: Some("3939"),
+    caution: None,
 };
 
 /// 组装一台带有配置页的转接盒：车机是第 1 个节点。
@@ -305,6 +306,31 @@ fn a_box_without_the_hardware_for_pairing_says_so_and_ignores_the_request() {
     // 此前打开的页面上的按钮：提交之后回到首页，页面不变。
     scene.submit("/pair");
     assert!(scene.home().contains("无法以蓝牙配对"));
+}
+
+#[test]
+fn a_caution_given_at_assembly_is_shown_with_the_pairing_and_pairing_works_as_before() {
+    let caution = "没有配件身份：手机不会被邀请";
+    let mut scene = Scene::new(Sim::new(10), Pairable::new(RADIO));
+    assert!(!scene.home().contains(caution));
+
+    let cautioned = Shown {
+        caution: Some(caution),
+        ..SHOWN
+    };
+    scene
+        .sim
+        .power_cycle(scene.boxed, assemble(cautioned, Pairable::new(RADIO)));
+    scene.sim.run_for(SETTLE);
+    let html = scene.home();
+    assert_eq!(html.matches(caution).count(), 1, "{html}");
+    assert!(html.contains(">开始配对</button>"), "{html}");
+
+    // 提醒不改变可用的操作：窗口可以开启，开启期间提醒仍在。
+    scene.submit("/pair");
+    let html = scene.home();
+    assert!(html.contains(">结束配对</button>"), "{html}");
+    assert_eq!(html.matches(caution).count(), 1, "{html}");
 }
 
 #[test]

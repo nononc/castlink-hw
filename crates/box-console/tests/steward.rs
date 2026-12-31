@@ -147,6 +147,7 @@ fn at_the_start_the_page_shows_the_name_and_the_pin_no_status_and_no_way_to_pair
         pairing: Pairing::Unavailable,
         bonded: None,
         pin: Some("3939".to_string()),
+        caution: None,
         applying: false,
     };
     assert_eq!(*steward.inner().view(), expected);
@@ -155,6 +156,30 @@ fn at_the_start_the_page_shows_the_name_and_the_pin_no_status_and_no_way_to_pair
     // 手机不经口令配对时，页面上没有口令。
     let unpaired: Watching = Strict::new(Steward::new("样机", None, depict));
     assert_eq!(unpaired.inner().view().pin, None);
+}
+
+#[test]
+fn a_caution_given_at_the_start_is_part_of_what_the_page_shows_from_then_on() {
+    let caution = "没有配件身份";
+    let cautioned = Steward::new("样机", Some("3939"), depict).cautioned(caution);
+    let mut steward: Watching = Strict::new(cautioned);
+
+    // 起初显示的内容中即有该提醒：页面以它构造，无须另行交付。
+    assert_eq!(drain(&mut steward, at(0)), Acted::default());
+    assert_eq!(steward.inner().view().caution.as_deref(), Some(caution));
+
+    // 此后每次交给配置页的内容中均有它；窗口的开启与关闭不改变它。
+    let acted = feed(&mut steward, at(1), becomes(true));
+    assert_eq!(acted.shown[0].caution.as_deref(), Some(caution));
+    let acted = feed(&mut steward, at(2), press());
+    assert_eq!(acted.shown[0].caution.as_deref(), Some(caution));
+    assert_eq!(acted.asked, [bonding::Request::Open]);
+    let acted = feed(&mut steward, at(3), bonded("某人的手机"));
+    assert_eq!(acted.shown[0].caution.as_deref(), Some(caution));
+    assert_eq!(acted.asked, [bonding::Request::Close]);
+
+    // 没有给出时没有。
+    assert_eq!(self::steward().inner().view().caution, None);
 }
 
 #[test]

@@ -16,10 +16,13 @@
 | 蓝牙（选配） | 系统的 `bluetoothd`（BlueZ）在运行，适配器已接入；运行 `castlink-box` 的用户可以经系统总线使用它 |
 | 投屏期间使蓝牙安静（选配） | `castlink-box` 的进程具有 `CAP_NET_RAW`（向蓝牙控制器发出命令）与 `CAP_NET_ADMIN`（停止查找）。以 systemd 运行时在单元中写明 `AmbientCapabilities=CAP_NET_RAW CAP_NET_ADMIN`。没有这两项能力时转接盒仍然运行，只是蓝牙不安静 |
 | 配件身份（选配） | 一个目录，其中是证书链与私钥；运行 `castlink-box` 的用户可以读取 |
+| 面板的按键（选配） | 内核的一个输入设备（例如 `gpio-keys` 提供的 `/dev/input/event1`），运行 `castlink-box` 的用户可以读取：在多数系统上即加入 `input` 组。系统的其他部分不应对该按键另有处置：键码是重启键（`KEY_RESTART`）时，systemd-logind 默认把它当作重启的要求，须在 `logind.conf` 中写明 `HandleRebootKey=ignore` |
+| 面板的指示灯（选配） | 内核 LED 类设备的一个目录（`/sys/class/leds/` 之下），其中的 `trigger` 与 `brightness` 可由运行 `castlink-box` 的用户写入，`max_brightness` 可以读取；内核提供 `timer` 触发器。这两个文件默认只有 root 可以写入，可由一条 udev 规则在指示灯出现时改为某个组可写 |
 | Android Auto 的证书（手机一侧是 Android Auto 时） | 一个目录，其中是握手时出示的证书与私钥；运行 `castlink-box` 的用户可以读取 |
 
-设备具备蓝牙时（配置中 `bluetooth = yes`），手机经蓝牙被邀请：它由此得知热点的名称与密码，连接热点之后接入。
-没有蓝牙时转接盒无法邀请手机。
+设备具备蓝牙时（配置中 `bluetooth = yes`），附近的设备可以在配对窗口开启期间与转接盒配对，投屏期间转接盒使蓝牙安静。
+同时给出了配件身份时（`identity`），手机经蓝牙被邀请：它由此得知热点的名称与密码，连接热点之后接入。
+没有蓝牙、或没有配件身份时转接盒无法邀请手机，手机经网络自行接入；iPhone 的无线 CarPlay 须经邀请。
 
 车机经无线网络接入，或经 USB 线缆接入（配置中给出 `car-usb`）。经线缆接入时，设备须有工作在设备一侧的
 USB 端口，内核须提供 FunctionFS；USB 设备的各项（厂商与产品的编号、序列号、所含的功能）由操作系统经 configfs 配置，
@@ -69,18 +72,24 @@ castlink-box <配置文件>
 | `page` | 配置页监听的端口，1 至 65535 | 不提供配置页 |
 | `browser` | 浏览器接收端监听的端口，1 至 65535，不能与 `page` 相同 | 不提供浏览器接收端 |
 | `identity` | 配件身份所在的目录，其中是证书链 `certificate.p7b` 与私钥 `private.x963` | 没有配件身份：手机要求配件认证时答复无法认证 |
-| `bluetooth` | 设备是否具备蓝牙：`yes` 或 `no` | `no` |
+| `bluetooth` | 设备是否具备蓝牙：`yes` 或 `no`。具备时可以开启配对窗口，投屏期间蓝牙按 `bluetooth-while-casting` 处置；同时给出了 `identity` 时，手机经蓝牙上的配件通道被邀请 | `no` |
 | `bus` | 系统总线的套接字 | `/run/dbus/system_bus_socket` |
-| `hotspot-name` | 转接盒所在热点的名称，至多 32 字节 | `bluetooth` 为 `yes` 时必须给出 |
-| `hotspot-password` | 该热点的密码，8 至 63 字节 | `bluetooth` 为 `yes` 时必须给出 |
-| `hotspot-channel` | 该热点所在的信道 | `bluetooth` 为 `yes` 时必须给出 |
+| `hotspot-name` | 转接盒所在热点的名称，至多 32 字节 | `bluetooth` 为 `yes` 且给出了 `identity` 时必须给出 |
+| `hotspot-password` | 该热点的密码，8 至 63 字节 | 同 `hotspot-name` |
+| `hotspot-channel` | 该热点所在的信道 | 同 `hotspot-name` |
 | `bluetooth-while-casting` | 投屏期间蓝牙的策略：`quiet` 或 `keep`。`quiet`：画面在送达期间停止进行中的查找，放慢寻呼扫描，使各条经典蓝牙连接处于 sniff，并要求低功耗连接的间隔不小于 100 毫秒，投屏结束时恢复；`keep`：不改变蓝牙 | `quiet` |
 | `bluetooth-sniff-interval` | sniff 的间隔，单位为毫秒，100 至 1280 的整数 | 500 |
+| `pairing-window` | 配对窗口开启的时长，单位为秒，60 至 180 的整数：窗口开启之后经过该时长即关闭 | 180 |
+| `pairing-button` | 面板上按键所在的输入设备，例如 `/dev/input/event1`：按一次即开启配对窗口，窗口已开启时重新计时 | 没有按键 |
+| `pairing-button-key` | 该按键的键码，1 至 767 的整数 | 408（`KEY_RESTART`） |
+| `pairing-light` | 面板上指示灯的目录，例如 `/sys/class/leds/` 之下的一个：配对窗口开启期间闪烁，完成配对之后常亮 5 秒，其余时间熄灭 | 没有指示灯 |
 
 使用者在配置页上更改过名称或配对口令之后，以更改的为准，配置文件中的 `name` 与 `pin` 不再采用。
 
-`bluetooth` 为 `yes` 时须同时给出 `identity`、`announce` 与热点的三项；`bus`、热点的三项与
-`bluetooth-while-casting` 只在此时使用，否则不得给出；`bluetooth-sniff-interval` 只在 `bluetooth-while-casting` 为 `quiet` 时使用。
+`bluetooth` 为 `yes` 并给出了 `identity` 时须同时给出 `announce` 与热点的三项；没有 `identity` 时热点的三项可以不给出，
+给出其中一项时三项与 `announce` 须一并给出。`bus`、热点的三项、以 `pairing-` 开头的各项与
+`bluetooth-while-casting` 只在 `bluetooth` 为 `yes` 时使用，否则不得给出；`bluetooth-sniff-interval` 只在 `bluetooth-while-casting` 为 `quiet` 时使用；
+`pairing-button-key` 只与 `pairing-button` 一并给出。
 `package` 只在 `car-protocol` 为 `easyconn` 时使用，否则不得给出；`car-protocol` 为 `carlife` 时须给出 `car` 与
 `neighbours` 之一。`car-usb` 只在 `car-protocol` 为 `easyconn` 时使用，给出时不得给出 `car` 与 `neighbours`；
 `car-usb-attachment` 与 `car-usb-controller` 只与 `car-usb` 一并给出。
@@ -111,11 +120,19 @@ browser = 8080
 car-protocol = carlife
 ```
 
-设备具备蓝牙时另有以下各行：
+设备具备蓝牙时另有以下各行；后两行是面板上的按键与指示灯，设备没有时不写：
+
+```
+bluetooth = yes
+pairing-window = 180
+pairing-button = /dev/input/event1
+pairing-light = /sys/class/leds/blue:wan
+```
+
+另有配件身份时再加以下各行，手机由此经蓝牙被邀请：
 
 ```
 identity = /etc/castlink-box/identity
-bluetooth = yes
 hotspot-name = CastLink
 hotspot-password = <热点的密码>
 hotspot-channel = 36
@@ -225,11 +242,16 @@ page = 80
 填写时页面即核对，不符时说明原因，提交的按钮不可用。忘记全部已配对的手机须点两次：
 第一次展开说明，第二次确认。
 
-蓝牙配对：手机首次使用之前须与转接盒以蓝牙配对。在状态页上点「开始配对」，配对窗口随即开启 3 分钟，
+蓝牙配对：手机首次使用之前须与转接盒以蓝牙配对。在状态页上点「开始配对」，或按一次面板上的按键
+（配置给出了 `pairing-button` 时），配对窗口随即开启，时长由 `pairing-window` 给出，默认 3 分钟，
 页面显示剩余的时长，
 其间转接盒可以被附近的设备发现；在手机的「设置」→「蓝牙」中选择转接盒的名称，并在手机上确认。
 完成一次配对、到达时限或点「结束配对」之后窗口关闭，此后转接盒不被发现，也不接受新的配对；
-已配对的手机不受影响。手机没有自行接入时由转接盒连接已配对的手机，最近一次接入的一部最先。设备不具备蓝牙，或蓝牙此刻不可用（`bluetoothd` 没有运行、适配器不存在或没有上电）时，
+已配对的手机不受影响。窗口开启期间再按一次按键，时长自此刻起重新计算。
+给出了配件身份而没有任何设备与转接盒的蓝牙保持配对时，窗口在转接盒启动、蓝牙可用之后自行开启一次；
+没有配件身份时窗口只由使用者开启，配对一栏另有一段说明：附近的设备可以配对，iPhone 不会经蓝牙被邀请接入。
+面板上的指示灯（配置给出了 `pairing-light` 时）在窗口开启期间闪烁，亮与灭各约半秒；完成配对之后常亮 5 秒，其余时间熄灭。
+手机没有自行接入时由转接盒连接已配对的手机，最近一次接入的一部最先。设备不具备蓝牙，或蓝牙此刻不可用（`bluetoothd` 没有运行、适配器不存在或没有上电）时，
 该栏说明无法配对。
 
 更改名称、更改配对口令或忘记已配对的手机之后，转接盒保存更改的内容并重新启动：页面说明即将重新启动，
@@ -319,10 +341,15 @@ page = 80
   也不要提交到任何仓库。证书、私钥与真实的设备标识不属于本仓库的内容。`identity` 给出的目录同样如此。
 - **配置文件中有热点的密码。** 设备具备蓝牙时，配置文件只应允许运行 `castlink-box` 的用户读取。
   热点的密码不写入运行日志。
-- **配对窗口开启期间，附近的任何设备都可以与转接盒配对。** 转接盒没有屏幕与按键，无从核对对方显示的数字，
-  对方提出的配对一律确认；窗口只在使用者在配置页上要求时开启，至多 3 分钟。蓝牙上只接受配件通道的连接，
-  免提、音频一类的服务一律拒绝。
-- **设备具备蓝牙时，只接纳应邀而来的手机。** 手机经蓝牙被邀请之后建立的连接方被接纳；不待邀请自行前来的
+- **配对窗口开启期间，附近的任何设备都可以与转接盒配对。** 转接盒没有屏幕，无从核对对方显示的数字，
+  对方提出的配对一律确认。窗口在使用者在配置页上要求、或按面板上的按键时开启；给出了配件身份而没有任何设备
+  保持配对时，另在启动之后自行开启一次。窗口至多开启 `pairing-window` 给出的时长（不超过 3 分钟），完成一次配对即关闭，
+  关闭之后转接盒不可被发现、不可配对。蓝牙上只接受配件通道的连接，免提、音频一类的服务一律拒绝。
+- **面板上的按键任何人都可以按。** 能够接触设备的人即可开启配对窗口；窗口的时限与「完成一次配对即关闭」同样适用。
+  按键无法打开、指示灯无法设置时，运行日志中各说明一行，转接盒继续运行，配置页上的操作不受影响。
+- **没有配件身份时手机不被邀请。** 设备具备蓝牙而配置没有给出 `identity` 时，蓝牙只用于配对与投屏期间的安静：
+  转接盒不登记配件通道，手机经网络自行接入。运行日志与配置页的配对一栏均说明此事。
+- **设备具备蓝牙并给出了配件身份时，只接纳应邀而来的手机。** 手机经蓝牙被邀请之后建立的连接方被接纳；不待邀请自行前来的
   留待下一次邀请。没有车机、也没有浏览器观看期间，手机约每分钟重新接入一次。
 - **蓝牙由系统的 `bluetoothd` 提供。** 它没有运行、适配器不存在或没有上电时，手机不会被邀请，
   配置页上无法配对；恢复之后转接盒自行继续，无须重新启动。转接盒把适配器在蓝牙上显示的名称设为自身的名称。

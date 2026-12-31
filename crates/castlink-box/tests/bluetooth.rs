@@ -35,6 +35,7 @@ use castlink_box::config::{
 };
 use castlink_box::{
     serve, Config, BUTTON, FORGETTING, HUSHING, IDENTIFIED, INVITING, LIGHT, UNHUSHED, UNINVITED,
+    UNINVITED_CAUTION,
 };
 use support::{bus, target, Bus, GUID};
 use zbus::message::Message;
@@ -559,6 +560,8 @@ fn the_identity_is_read_from_its_directory_and_bluetooth_is_used_through_bluetoo
     assert_eq!(said[2..4], [UNINVITED, UNHUSHED], "{said:?}");
     let home = visitor.join().expect("线程正常结束");
     assert!(home.contains("无法以蓝牙配对"), "{home}");
+    // 给出了配件身份时页面上没有缺少身份的提醒。
+    assert!(!home.contains("没有配件身份"), "{home}");
 
     // `bluetoothd` 在总线上：转接盒登记配件通道的两项服务与配对代理，给适配器取名，并把它设为不可被发现、不可配对；
     // 没有任何设备与适配器保持配对：配对窗口自行开启，使用者无须在配置页上要求，适配器随之可被发现、可以配对。
@@ -658,6 +661,14 @@ fn the_identity_is_read_from_its_directory_and_bluetooth_is_used_through_bluetoo
     assert!((50..=60).contains(&left(&pressed)), "{pressed}");
     assert_eq!(lit(), ("timer".to_string(), "0".to_string()));
     assert!(!before.contains("无法以蓝牙配对"), "{before}");
+    // 配对一栏说明没有配件身份，窗口开启之后仍然说明。
+    for html in [&before, &after, &pressed] {
+        assert_eq!(html.matches(UNINVITED_CAUTION).count(), 1, "{html}");
+    }
+    assert_eq!(
+        UNINVITED_CAUTION,
+        "没有配件身份：附近的设备可以与转接盒配对，iPhone 不会经蓝牙被邀请接入。"
+    );
     assert!(after.contains("结束配对"), "{after}");
     // 窗口开启的时长取自配置：一分钟。
     assert!((50..=60).contains(&left(&after)), "{after}");

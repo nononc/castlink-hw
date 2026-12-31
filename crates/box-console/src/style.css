@@ -100,6 +100,7 @@ letter-spacing:.18em}
 .callout{display:flex;gap:8px;padding:12px 16px;border-radius:14px;font-size:14px;color:var(--t);
 background:var(--tb)}
 .callout .i{margin-top:.1em}
+.card .callout{margin-top:12px}
 .bar{display:flex;align-items:center;gap:12px}
 .bar h2{flex:1}
 .bar button{width:auto;min-height:36px;margin:0;padding:6px 12px;font-size:14px}

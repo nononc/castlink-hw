@@ -243,6 +243,13 @@ fn pairing(view: &View, now: Instant) -> String {
             section.push_str(&button(UNPAIR, "quiet", "结束配对"));
         }
     }
+    if let Some(caution) = &view.caution {
+        section.push_str(&format!(
+            "<p class=\"callout t-warn\">{}<span>{}</span></p>",
+            icon(ALERT),
+            escape(caution)
+        ));
+    }
     if let Some(peer) = &view.bonded {
         section.push_str(&format!(
             "<p class=\"row\"><span>最近一次配对</span><b>{}</b></p>",

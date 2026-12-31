@@ -83,6 +83,7 @@ fn asking_a_machine_that_has_nothing_to_do_allocates_nothing() {
         pairing: Pairing::Closed,
         bonded: Some("某人的手机".to_string()),
         pin: Some("3939".to_string()),
+        caution: None,
         applying: false,
     };
     let mut page = Strict::new(Page::new(view));

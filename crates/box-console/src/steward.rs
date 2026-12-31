@@ -118,6 +118,7 @@ impl<C, E> Steward<C, E> {
             status: Summary::default(),
             pairing: Pairing::Unavailable,
             bonded: None,
+            caution: None,
             pin: pin.map(String::from),
             applying: false,
         };
@@ -142,6 +143,13 @@ impl<C, E> Steward<C, E> {
     pub fn windowed(mut self, window: Window) -> Self {
         self.lasts = window.lasts.clamp(SHORTEST_WINDOW, WINDOW);
         self.unprompted = window.unprompted;
+        self
+    }
+
+    /// 页面的配对一栏另行显示一句提醒 `caution`。
+    pub fn cautioned(mut self, caution: &str) -> Self {
+        self.view.caution = Some(String::from(caution));
+        self.shown = self.view.clone();
         self
     }
 

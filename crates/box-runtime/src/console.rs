@@ -50,6 +50,8 @@ pub struct Shown<'a> {
     pub name: &'a str,
     /// 配对口令。手机不经口令配对时没有。
     pub pin: Option<&'a str>,
+    /// 配对一栏中另行显示的一句提醒。没有须提醒的事项时没有。
+    pub caution: Option<&'a str>,
 }
 
 /// 状态一栏中的一方。
@@ -122,6 +124,10 @@ where
     L: Machine<Up = Panel>,
 {
     let steward = Steward::new(shown.name, shown.pin, depict).windowed(window);
+    let steward = match shown.caution {
+        Some(caution) => steward.cautioned(caution),
+        None => steward,
+    };
     let paged = Stack::new(Server::new(port), Page::new(steward.view().clone()));
     let fitted = Beside::new(paged, Beside::new(bonding, panel));
     Stack::new(Beside::new(machine, fitted), steward)
