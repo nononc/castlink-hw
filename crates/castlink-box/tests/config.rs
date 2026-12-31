@@ -197,7 +197,7 @@ fn a_device_with_bluetooth_is_given_its_identity_its_address_and_its_hotspot() {
         config.bluetooth,
         Some(Bluetooth {
             bus: PathBuf::from(BUS),
-            hotspot,
+            hotspot: Some(hotspot),
             casting: Casting::Quiet(Interval::default()),
         })
     );
@@ -216,8 +216,8 @@ fn a_device_with_bluetooth_is_given_its_identity_its_address_and_its_hotspot() {
 
 #[test]
 fn a_device_with_bluetooth_that_lacks_one_of_these_items_is_told_which() {
+    // 给出了配件身份：手机经配件通道被邀请，邀请中的地址与热点须齐全。
     for name in [
-        "identity",
         "announce",
         "hotspot-name",
         "hotspot-password",
@@ -225,9 +225,15 @@ fn a_device_with_bluetooth_that_lacks_one_of_these_items_is_told_which() {
     ] {
         assert_eq!(
             with(&wireless_without(name)).expect_err("应当无法采用"),
-            format!("bluetooth 为 yes 时须给出 {name}"),
+            format!("bluetooth 为 yes 且给出了 identity 时须给出 {name}"),
         );
     }
+    // 热点的三项一概没有给出时同样如此。
+    let bare = "bluetooth = yes\nidentity = /etc/castlink/identity\nannounce = 192.168.50.1\n";
+    assert_eq!(
+        with(bare).expect_err("应当无法采用"),
+        "bluetooth 为 yes 且给出了 identity 时须给出 hotspot-name"
+    );
     let said = |line: &str, name: &str| {
         let text = format!("{}{line}\n", wireless_without(name));
         with(&text).expect_err("应当无法采用")
@@ -257,6 +263,73 @@ fn a_device_with_bluetooth_that_lacks_one_of_these_items_is_told_which() {
         with("bluetooth = maybe").expect_err("应当无法采用"),
         "bluetooth 应当是 yes 或 no"
     );
+}
+
+#[test]
+fn a_device_with_bluetooth_and_no_identity_needs_no_hotspot_and_a_hotspot_given_is_complete() {
+    // 没有配件身份：手机不被邀请，热点的三项与地址均可不给出。
+    let bare = carplay(with("bluetooth = yes\n").expect("可以采用"));
+    assert_eq!(
+        bare.bluetooth,
+        Some(Bluetooth {
+            bus: PathBuf::from(BUS),
+            hotspot: None,
+            casting: Casting::Quiet(Interval::default()),
+        })
+    );
+    assert_eq!((bare.identity, bare.announce), (None, None));
+    // 其余各项仍然可以给出。
+    let kept = with("bluetooth = yes\nbus = /tmp/bus\nbluetooth-while-casting = keep\n");
+    let kept = carplay(kept.expect("可以采用"))
+        .bluetooth
+        .expect("具备蓝牙");
+    assert_eq!(
+        (kept.bus, kept.casting),
+        (PathBuf::from("/tmp/bus"), Casting::Keep)
+    );
+
+    // 热点齐全时予以采用：此后给出配件身份即可邀请手机。
+    let complete = wireless_without("identity");
+    let address = Ipv4Addr::new(192, 168, 50, 1);
+    let hotspot = Hotspot::new("CastLink 前排", "box-secret-1", 36, address).expect("热点可用");
+    let given = carplay(with(&complete).expect("可以采用"));
+    assert_eq!(given.identity, None);
+    assert_eq!(given.bluetooth.and_then(|it| it.hotspot), Some(hotspot));
+
+    // 给出了热点的任何一项时，三项与地址须齐全，并按同样的规则核对。
+    let lines: Vec<&str> = complete.lines().skip(1).collect();
+    for (missing, line) in lines.iter().enumerate() {
+        let name = line.split(' ').next().expect("有名称");
+        for kept in (0..lines.len()).filter(|kept| *kept != missing) {
+            // 只给出地址时没有热点，地址另有用处。
+            if lines[kept].starts_with("announce") {
+                continue;
+            }
+            let text = format!("bluetooth = yes\n{}\n", lines[kept]);
+            let said = with(&text).expect_err("应当无法采用");
+            assert!(
+                said.starts_with("热点的三项与 announce 须一并给出：缺少 "),
+                "{said}"
+            );
+        }
+        let rest: String = (0..lines.len())
+            .filter(|kept| *kept != missing)
+            .map(|kept| format!("{}\n", lines[kept]))
+            .collect();
+        assert_eq!(
+            with(&format!("bluetooth = yes\n{rest}")).expect_err("应当无法采用"),
+            format!("热点的三项与 announce 须一并给出：缺少 {name}"),
+        );
+    }
+    let short = complete.replace("box-secret-1", "short");
+    assert_eq!(
+        with(&short).expect_err("应当无法采用"),
+        "热点无法使用：热点的密码须为空，或为 8 到 63 个字节且不含零"
+    );
+    // 只给出地址：在网络上公布服务，没有热点。
+    let announced = carplay(with("bluetooth = yes\nannounce = 192.168.50.1\n").expect("可以采用"));
+    assert_eq!(announced.announce, Some(address));
+    assert_eq!(announced.bluetooth.and_then(|it| it.hotspot), None);
 }
 
 #[test]

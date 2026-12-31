@@ -1,6 +1,7 @@
 //! 配置给出了配件身份、说明设备具备蓝牙时的运行：配件身份自给出的目录读取，无法读取时不运行，
 //! 手机要求配件认证时以其中的证书应答；设备具备蓝牙时，转接盒向 `bluetoothd` 登记配件通道的服务与配对代理，
-//! 使用者在配置页上开启配对窗口时，本机的适配器随之可被发现、可以配对。最近一次经配件通道接入的手机保存下来，
+//! 使用者在配置页上开启配对窗口时，本机的适配器随之可被发现、可以配对。设备具备蓝牙而没有配件身份时，
+//! 只登记配对代理，手机不被邀请。最近一次经配件通道接入的手机保存下来，
 //! 下一次运行中由本机连接手机时首先连接它；使用者要求忘记手机时，系统中已配对的各台设备一并移除。
 //!
 //! 系统总线与 `bluetoothd` 由用例扮演：在配置给出的套接字上接受转接盒的连接，应答它的各条调用并逐条记下。
@@ -30,7 +31,7 @@ use castlink_box::bluetooth::{forgotten, recalled, Remembered, LAST_PHONE, MOST_
 use castlink_box::config::{
     Bluetooth, CarPlay, CarProtocol, Casting, Common, Phone, HOST, PACKAGE,
 };
-use castlink_box::{serve, Config, FORGETTING, HUSHING, IDENTIFIED, INVITING, UNHUSHED};
+use castlink_box::{serve, Config, FORGETTING, HUSHING, IDENTIFIED, INVITING, UNHUSHED, UNINVITED};
 use support::{bus, target, Bus, GUID};
 use zbus::message::Message;
 use zbus::{Fd, OwnedObjectPath, OwnedVariant, Variant};
@@ -397,7 +398,7 @@ fn the_identity_is_read_from_its_directory_and_bluetooth_is_used_through_bluetoo
     let socket = scratch.join("bluetooth-bus");
     let bluetooth = Some(Bluetooth {
         bus: socket.clone(),
-        hotspot,
+        hotspot: Some(hotspot),
         casting: Casting::Quiet(Interval::default()),
     });
     let paged = Common {
@@ -419,8 +420,6 @@ fn the_identity_is_read_from_its_directory_and_bluetooth_is_used_through_bluetoo
         }),
         common: paged,
     };
-    let error = told_for(&unidentified, Duration::from_millis(300)).expect_err("应当无法运行");
-    assert_eq!(error.to_string(), "设备具备蓝牙时须给出配件身份所在的目录");
 
     // 总线的套接字处无人监听：转接盒正常运行，配置页上无法配对。
     let _ = std::fs::remove_file(&socket);
@@ -510,6 +509,48 @@ fn the_identity_is_read_from_its_directory_and_bluetooth_is_used_through_bluetoo
         ]
     );
     assert_eq!(heard.removed, [] as [&str; 0]);
+    drop(heard);
+
+    // 设备具备蓝牙而没有配件身份：说明手机不被邀请；不登记配件通道的服务，配对代理仍然登记，
+    // 使用者仍可在配置页上开启配对窗口；手机经网络要求配件认证时无法认证。
+    let heard = bluetoothd(&socket, &[], None);
+    let (user, phone) = (open_the_window(), attested());
+    let said = told_for(&unidentified, Duration::from_secs(3)).expect("可以运行");
+    assert_eq!(said[..2], restored[..2]);
+    assert_eq!(
+        said[2..5],
+        [
+            UNINVITED.to_string(),
+            format!("{HUSHING}500 毫秒"),
+            "配置页：端口 18475".to_string(),
+        ]
+    );
+    assert_eq!(
+        UNINVITED,
+        "蓝牙：没有配件身份，附近的设备可以配对，iPhone 不被邀请"
+    );
+    let answer = phone.join().expect("线程正常结束").expect("应当得到应答");
+    assert_eq!(answered(&answer, "RTSP/1.0 501 "), (true, false));
+    let [before, after] = user.join().expect("线程正常结束");
+    assert!(!before.contains("无法以蓝牙配对"), "{before}");
+    assert!(after.contains("结束配对"), "{after}");
+    let heard = heard.lock().expect("没有线程在持有时崩溃");
+    assert_eq!(heard.profiles, []);
+    assert_eq!(
+        heard.agents,
+        [registered("/org/castlink/box/agent", "DisplayYesNo")]
+    );
+    assert_eq!(heard.named, ["前排的屏"]);
+    assert_eq!(
+        heard.set,
+        [
+            set("Discoverable", false),
+            set("Pairable", false),
+            set("Pairable", true),
+            set("Discoverable", true),
+        ]
+    );
+    assert_eq!(heard.dialed, [] as [&str; 0]);
     drop(heard);
 
     // 两台已配对的手机之中，对象路径在后的一台经配件通道接入：它被保存下来。

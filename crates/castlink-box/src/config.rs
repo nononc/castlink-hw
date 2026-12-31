@@ -28,15 +28,16 @@
 //! | `page` | 配置页监听的端口；给出时可以用浏览器打开转接盒的地址，查看它的状态并更改设定 | 不提供配置页 |
 //! | `browser` | 浏览器接收端监听的端口；给出时可以用浏览器打开转接盒的地址加该端口，观看投屏并以触摸或鼠标操作 | 不提供浏览器接收端 |
 //! | `identity` | 配件身份所在的目录，其中是证书链 `certificate.p7b` 与私钥 `private.x963` | 没有配件身份：手机要求配件认证时答复无法认证 |
-//! | `bluetooth` | 设备是否具备蓝牙：`yes` 或 `no`。具备时手机经蓝牙上的配件通道被邀请，配置页上可以开启配对窗口；须同时给出 `identity`、`announce` 与热点的三项 | `no` |
+//! | `bluetooth` | 设备是否具备蓝牙：`yes` 或 `no`。具备时配置页上可以开启配对窗口，投屏期间蓝牙按 `bluetooth-while-casting` 行事；同时给出了 `identity` 时，手机经蓝牙上的配件通道被邀请，此时须给出 `announce` 与热点的三项。没有 `identity` 时手机不被邀请，经网络自行接入 | `no` |
 //! | `bus` | 系统总线的套接字：蓝牙经系统的 `bluetoothd` 使用，与它的往来经该总线进行 | [`BUS`] |
-//! | `hotspot-name` | 转接盒自设的热点的名称：经配件通道告知手机。热点由操作系统提供 | `bluetooth` 为 `yes` 时必须给出 |
-//! | `hotspot-password` | 该热点的密码 | `bluetooth` 为 `yes` 时必须给出 |
-//! | `hotspot-channel` | 该热点所在的信道 | `bluetooth` 为 `yes` 时必须给出 |
+//! | `hotspot-name` | 转接盒自设的热点的名称：经配件通道告知手机。热点由操作系统提供 | `bluetooth` 为 `yes` 且给出了 `identity` 时必须给出 |
+//! | `hotspot-password` | 该热点的密码 | 同 `hotspot-name` |
+//! | `hotspot-channel` | 该热点所在的信道 | 同 `hotspot-name` |
 //! | `bluetooth-while-casting` | 投屏期间蓝牙的策略：`quiet` 或 `keep`。`quiet`：画面在送达期间停止进行中的查找，放慢寻呼扫描，使各条经典蓝牙连接处于 sniff，并要求低功耗连接的间隔不小于 100 毫秒，投屏结束时恢复；`keep`：不改变蓝牙 | `quiet` |
 //! | `bluetooth-sniff-interval` | sniff 的间隔，单位为毫秒，100 至 1280 的整数 | 500 |
 //!
 //! `bus`、热点的三项与 `bluetooth-while-casting` 只在 `bluetooth` 为 `yes` 时使用，否则不得给出；
+//! 没有 `identity` 而给出了热点三项之一时，三项与 `announce` 须一并给出。
 //! `bluetooth-sniff-interval` 只在 `bluetooth-while-casting` 为 `quiet` 时使用。`package` 只在车机一侧的协议是亿连时使用，
 //! 否则不得给出；协议是 CarLife 时须给出 `car` 与 `neighbours` 之一。`car-usb` 只在车机一侧的协议是亿连时使用，
 //! 给出时不得给出 `car` 与 `neighbours`；`car-usb-attachment` 与 `car-usb-controller` 只与 `car-usb` 一并给出。
@@ -78,8 +79,9 @@ pub enum Casting {
 pub struct Bluetooth {
     /// 系统总线的套接字。
     pub bus: PathBuf,
-    /// 转接盒自设的热点，其中的地址即 `announce`：经配件通道告知手机。
-    pub hotspot: Hotspot,
+    /// 转接盒自设的热点，其中的地址即 `announce`：经配件通道告知手机。给出了配件身份时必有；
+    /// 没有配件身份时手机不被邀请，热点可以没有。
+    pub hotspot: Option<Hotspot>,
     /// 投屏期间蓝牙的策略。
     pub casting: Casting,
 }
@@ -104,6 +106,7 @@ pub struct CarPlay {
     /// 配件身份所在的目录。没有给出时没有配件身份。
     pub identity: Option<PathBuf>,
     /// 设备具备蓝牙时的各项设定。没有给出时手机经网络自行接入，配置页上无法配对。
+    /// 给出而没有配件身份时，附近的设备可以配对，手机不被邀请，仍经网络自行接入。
     pub bluetooth: Option<Bluetooth>,
 }
 
@@ -538,27 +541,35 @@ impl Config {
 }
 
 impl Bluetooth {
-    /// 设备具备蓝牙时须一并给出的各项：配件身份（`identified` 指出是否已给出）、转接盒在手机所处网络上的地址
-    /// `address`，以及热点的名称、密码与信道。
+    /// 设备具备蓝牙时的各项。给出了配件身份时（`identified`）手机经配件通道被邀请：须给出转接盒在手机所处网络上的地址
+    /// `address`，以及热点的名称、密码与信道。没有配件身份时热点可以不给出；给出了其中一项时同样须齐全。
     fn parse(
         given: &mut Given,
         identified: bool,
         address: Option<Ipv4Addr>,
     ) -> Result<Bluetooth, String> {
-        if !identified {
-            return Err("bluetooth 为 yes 时须给出 identity".to_string());
-        }
-        let address = address.ok_or("bluetooth 为 yes 时须给出 announce")?;
-        let mut needed = |name: &str| {
-            let missing = format!("bluetooth 为 yes 时须给出 {name}");
-            given.take(name).ok_or(missing)
+        let items = ["hotspot-name", "hotspot-password", "hotspot-channel"];
+        let [name, password, channel] = items.map(|name| given.take(name));
+        let any = name.is_some() || password.is_some() || channel.is_some();
+        let missing = |name: &str| match identified {
+            true => format!("bluetooth 为 yes 且给出了 identity 时须给出 {name}"),
+            false => format!("热点的三项与 announce 须一并给出：缺少 {name}"),
         };
-        let (name, password) = (needed("hotspot-name")?, needed("hotspot-password")?);
-        let channel = needed("hotspot-channel")?
-            .parse()
-            .map_err(|_| "hotspot-channel 应当是 0 至 255 的整数")?;
-        let hotspot = Hotspot::new(&name, &password, channel, address)
-            .map_err(|unusable| format!("热点无法使用：{unusable}"))?;
+        let hotspot = match identified || any {
+            true => {
+                let address = address.ok_or_else(|| missing("announce"))?;
+                let name = name.ok_or_else(|| missing(items[0]))?;
+                let password = password.ok_or_else(|| missing(items[1]))?;
+                let channel = channel
+                    .ok_or_else(|| missing(items[2]))?
+                    .parse()
+                    .map_err(|_| "hotspot-channel 应当是 0 至 255 的整数")?;
+                let hotspot = Hotspot::new(&name, &password, channel, address)
+                    .map_err(|unusable| format!("热点无法使用：{unusable}"))?;
+                Some(hotspot)
+            }
+            false => None,
+        };
         let bus = given.take("bus").unwrap_or(BUS.to_string());
         if bus.is_empty() {
             return Err("bus 应当是一个套接字的路径".to_string());

@@ -20,9 +20,10 @@
 //! 六个端口。内容加密所用的私钥每次组装时现生成，不落盘。此时同样没有配件的身份与已配对的手机，
 //! 也不公布服务；配置页上只能更改名称。
 //!
-//! 配置说明设备具备蓝牙时（蓝牙经系统的 `bluetoothd` 使用，见 `ble_bluez`），手机经蓝牙上的配件通道被邀请：
+//! 配置说明设备具备蓝牙时（蓝牙经系统的 `bluetoothd` 使用，见 `ble_bluez`），配置页上可以开启配对窗口，
+//! 窗口开启期间附近的设备可以与转接盒配对。同时给出了配件身份时，手机经蓝牙上的配件通道被邀请：
 //! 邀请中有转接盒自设的热点与转接盒在其上的地址，手机连接该热点之后接入；只接纳应邀而来的手机。
-//! 配置页上可以开启配对窗口，窗口开启期间附近的设备可以与转接盒配对。
+//! 没有配件身份时不登记配件通道，手机不被邀请，仍经网络自行接入。
 //! 蓝牙与投屏所用的无线网络共用射频：画面在送达期间，转接盒按配置使蓝牙安静（停止进行中的查找，
 //! 放慢寻呼扫描，各条经典连接处于 sniff，低功耗连接采用较长的间隔），投屏结束时恢复；每次进入安静与恢复的结果各说明一行。无法执行时
 //! （例如没有所需的权限）说明原因，投屏不受影响。
@@ -97,7 +98,9 @@ pub const UNREACHABLE_CAR: &str = "车机一侧的协议是 CarLife 时须给出
 pub const CABLED: &str = "车机经 USB 线缆接入：复用通道的接口由该目录提供 ";
 /// 配置给出了配件身份时说明的一行的开头，其后是配件身份所在的目录。
 pub const IDENTIFIED: &str = "配件身份：取自 ";
-/// 配置说明设备具备蓝牙时说明的一行的开头，其后是热点的名称与转接盒在其上的地址。
+/// 配置说明设备具备蓝牙而没有给出配件身份时说明的一行。
+pub const UNINVITED: &str = "蓝牙：没有配件身份，附近的设备可以配对，iPhone 不被邀请";
+/// 配置说明设备具备蓝牙并给出了配件身份时说明的一行的开头，其后是热点的名称与转接盒在其上的地址。
 pub const INVITING: &str = "蓝牙：手机经配件通道邀请，连接热点 ";
 /// 投屏期间使蓝牙安静时说明的一行的开头，其后是 sniff 的间隔。
 pub const HUSHING: &str = "投屏期间蓝牙安静：停止查找，放慢寻呼扫描，经典连接处于 sniff，间隔 ";
@@ -149,6 +152,8 @@ pub fn settings(
 type Network<I> = ((Tcp, Udp), (Keeper<Records, Folder>, I));
 /// 设备具备蓝牙时朝手机的各个端口：经网络接入所用的各个端口之后，是配件通道的字节流与配件通道所用的配件身份。
 type Wireless = (Network<Attestor>, (Channel<SystemBus>, Attestor));
+/// 使蓝牙安静的端口：直接与蓝牙控制器往来。
+type Quieter = Sniffer<Controllers>;
 /// 配置页的各个端口：配置页所用的字节流，以及提供配对的一层的端口 `G`；设备不具备相应的硬件时该处没有边界。
 type Console<G> = (Tcp, G);
 /// 转接盒的全部端口：朝手机的各个端口 `P`、朝车机的各个端口 `Q` 与浏览器接收端的字节流、
@@ -251,6 +256,36 @@ impl<S, P> Equipment<S, P, Missing<Bonding>, Absent, Missing<Radio>, Absent> {
             pairing: Absent,
             radio: Missing::new(),
             airwaves: Absent,
+        }
+    }
+}
+
+impl<S, P> Equipment<S, P, Passthrough<Bonding>, Agent<SystemBus>, Missing<Radio>, Absent> {
+    /// 设备具备蓝牙、投屏期间不改变它时的部分：朝手机的一侧是 `source`，它下方的各个端口是 `toward_phone`，
+    /// 配对经端口 `pairing` 进行；管理其他无线电的一层缺席。
+    fn pairing(source: S, toward_phone: P, pairing: Agent<SystemBus>) -> Self {
+        Equipment {
+            source,
+            toward_phone,
+            bonding: Passthrough::new(),
+            pairing,
+            radio: Missing::new(),
+            airwaves: Absent,
+        }
+    }
+
+    /// 投屏期间另经端口 `airwaves` 使蓝牙安静。
+    fn hushed(
+        self,
+        airwaves: Quieter,
+    ) -> Equipment<S, P, Passthrough<Bonding>, Agent<SystemBus>, Passthrough<Radio>, Quieter> {
+        Equipment {
+            source: self.source,
+            toward_phone: self.toward_phone,
+            bonding: self.bonding,
+            pairing: self.pairing,
+            radio: Passthrough::new(),
+            airwaves,
         }
     }
 }
@@ -453,6 +488,38 @@ impl Assembly<'_> {
     fn say(&mut self, lines: &[String]) {
         self.preface.extend_from_slice(lines);
         (self.report)(Seen::Told(lines));
+    }
+
+    /// 设备具备蓝牙时与配件身份无关的两个端口：蓝牙配对的端口，以及配置要求投屏期间使蓝牙安静时的射频端口。
+    /// 经 `bluetooth` 给出的系统总线使用 `bluetoothd`；`forget` 为真时一并移除系统中已配对的各台设备。
+    fn bluetooth(
+        &mut self,
+        bluetooth: &config::Bluetooth,
+        forget: bool,
+    ) -> io::Result<(Agent<SystemBus>, Option<Quieter>)> {
+        let bus = SystemBus::new(self.reactor.outlet()?, &bluetooth.bus);
+        // 使用者在手机上按转接盒的名称找到它：适配器在蓝牙上显示的名称取同一个名称。
+        let pairing = Agent::new(bus).named(&self.common.name);
+        // 忘记手机时连同系统中的蓝牙配对：否则手机仍可经蓝牙接入，而转接盒已不接纳它。
+        let pairing = match forget {
+            true => {
+                self.say(&[FORGETTING.to_string()]);
+                pairing.forgetting()
+            }
+            false => pairing,
+        };
+        let quiet = match bluetooth.casting {
+            Casting::Quiet(interval) => {
+                self.say(&[format!("{HUSHING}{} 毫秒", interval.millis())]);
+                let controllers = Controllers::new(self.reactor.outlet()?);
+                Some(Sniffer::new(controllers, interval))
+            }
+            Casting::Keep => {
+                self.say(&[UNHUSHED.to_string()]);
+                None
+            }
+        };
+        Ok((pairing, quiet))
     }
 
     /// 以 `equipment` 组装并运行，至 `limit` 为止；使用者在配置页上提出更改时不再运行，返回该项更改。
@@ -749,15 +816,24 @@ fn assemble(
             }
         };
     };
-    // 设备具备蓝牙：手机经配件通道邀请，配件通道与朝手机的一侧各用一份配件身份。
-    let directory = carplay
-        .identity
-        .as_deref()
-        .ok_or(io::Error::other("设备具备蓝牙时须给出配件身份所在的目录"))?;
+    let Some(directory) = carplay.identity.as_deref() else {
+        // 设备具备蓝牙而没有配件身份：附近的设备可以配对，手机不被邀请，经网络自行接入。
+        // 只接纳应邀手机的一层与配件通道均不组装。
+        assembly.say(&[UNINVITED.to_string()]);
+        let toward_phone = (network, (records, Unidentified::default()));
+        let (pairing, quiet) = assembly.bluetooth(bluetooth, forget)?;
+        let equipment = Equipment::pairing(direct(settings, phones), toward_phone, pairing);
+        return match quiet {
+            Some(airwaves) => assembly.run(equipment.hushed(airwaves)),
+            None => assembly.run(equipment),
+        };
+    };
+    // 设备具备蓝牙并有配件身份：手机经配件通道邀请，配件通道与朝手机的一侧各用一份配件身份。
     let identity = || attestor(directory, &assembly.reactor);
     let (for_phone, for_channel) = (identity()?, identity()?);
     assembly.say(&[format!("{IDENTIFIED}{}", directory.display())]);
-    let hotspot = &bluetooth.hotspot;
+    let hotspot = bluetooth.hotspot.as_ref();
+    let hotspot = hotspot.ok_or(io::Error::other("经配件通道邀请手机时须给出热点"))?;
     let wireless = hotspot.for_phone(CHANNEL);
     let source = invited(settings, phones, wireless)
         .ok_or(io::Error::other("设备标识不是硬件地址的形式"))?;
@@ -767,46 +843,15 @@ fn assemble(
         hotspot.address()
     );
     assembly.say(&[told]);
-    let bus =
-        |reactor: &Reactor| Ok::<_, io::Error>(SystemBus::new(reactor.outlet()?, &bluetooth.bus));
     // 由本机连接手机时，首先连接上一次运行中最近接入的一台。
-    let channel = Channel::new(bus(&assembly.reactor)?, true).preferring(last);
-    // 使用者在手机上按转接盒的名称找到它：适配器在蓝牙上显示的名称取同一个名称。
-    let pairing = Agent::new(bus(&assembly.reactor)?).named(&common.name);
-    // 忘记手机时连同系统中的蓝牙配对：否则手机仍可经蓝牙接入，而转接盒已不接纳它。
-    let pairing = match forget {
-        true => {
-            assembly.say(&[FORGETTING.to_string()]);
-            pairing.forgetting()
-        }
-        false => pairing,
-    };
+    let bus = SystemBus::new(assembly.reactor.outlet()?, &bluetooth.bus);
+    let channel = Channel::new(bus, true).preferring(last);
     let toward_phone = ((network, (records, for_phone)), (channel, for_channel));
-    let bonding = Passthrough::<Bonding>::new();
-    match bluetooth.casting {
-        Casting::Quiet(interval) => {
-            assembly.say(&[format!("{HUSHING}{} 毫秒", interval.millis())]);
-            let airwaves = Sniffer::new(Controllers::new(assembly.reactor.outlet()?), interval);
-            assembly.run(Equipment {
-                source,
-                toward_phone,
-                bonding,
-                pairing,
-                radio: Passthrough::<Radio>::new(),
-                airwaves,
-            })
-        }
-        Casting::Keep => {
-            assembly.say(&[UNHUSHED.to_string()]);
-            assembly.run(Equipment {
-                source,
-                toward_phone,
-                bonding,
-                pairing,
-                radio: Missing::<Radio>::new(),
-                airwaves: Absent,
-            })
-        }
+    let (pairing, quiet) = assembly.bluetooth(bluetooth, forget)?;
+    let equipment = Equipment::pairing(source, toward_phone, pairing);
+    match quiet {
+        Some(airwaves) => assembly.run(equipment.hushed(airwaves)),
+        None => assembly.run(equipment),
     }
 }
 
