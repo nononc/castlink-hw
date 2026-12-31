@@ -589,7 +589,7 @@ mod tests {
     use box_model::video::Size;
     use box_types::Missing;
 
-    use crate::console::{consoled, Shown};
+    use crate::console::{consoled, Shown, Window};
     use crate::discovery::discoverable;
     use crate::easyconn::Invited;
     use crate::replay::{Clip, Replay};
@@ -882,7 +882,13 @@ mod tests {
             name: "样机",
             pin: Some("3939"),
         };
-        let with_page: WithPage = consoled(playing(), shown, Some(80), Missing::new());
+        let with_page: WithPage = consoled(
+            playing(),
+            shown,
+            Some(80),
+            Window::default(),
+            Missing::new(),
+        );
         assert!(std::ptr::eq(
             with_page.supervised(),
             with_page.lower().left()

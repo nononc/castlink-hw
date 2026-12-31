@@ -5,7 +5,8 @@
 //! 显示的内容（由构造时给出的函数办理）；朝运行环境的边界（[`Environment`]），运行环境经它给出运行日志新增的各行，
 //! 本层经它报告使用者提出的更改。
 //!
-//! 配对窗口：使用者在页面上要求开始配对时开启，在下列情形之一关闭——经过 [`WINDOW`]；完成了一次配对；
+//! 配对窗口：使用者在页面上要求开始配对时开启，在下列情形之一关闭——经过构造时给出的时长（[`Window`]，
+//! 至多 [`WINDOW`]）；完成了一次配对；
 //! 使用者要求结束；提供配对的一层不再可用。窗口何时关闭由本层决定，提供配对的一层只执行开启与关闭。
 //!
 //! 提供配对的一层是否可用以它自身的报告为准：得知可用之前按不可用处理，页面相应地显示无法配对，
@@ -26,13 +27,28 @@ use box_types::{Both, Control, Either, Input, InputOf, Instant, Machine, Output,
 
 use crate::page::{self, Change, Pairing, Summary, View};
 
-/// 配对窗口开启的时长。
+/// 配对窗口开启的时长的上限，也是没有另行给出时的时长。
 pub const WINDOW: Duration = Duration::from_secs(180);
+/// 配对窗口开启的时长的下限。
+pub const SHORTEST_WINDOW: Duration = Duration::from_secs(60);
 /// 对端的名称至多显示的字符数。
 pub const MOST_NAME: usize = 64;
 /// 使用者提出一项更改之后，经过该时长才向上报告：提交的应答与浏览器随后打开的首页先行送达，
 /// 使用者因此看到转接盒即将重新启动的说明。
 pub const SETTLE: Duration = Duration::from_secs(1);
+
+/// 配对窗口的设定。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Window {
+    /// 窗口开启的时长。在 [`SHORTEST_WINDOW`] 与 [`WINDOW`] 之外时取其中较近的一端。
+    pub lasts: Duration,
+}
+
+impl Default for Window {
+    fn default() -> Self {
+        Window { lasts: WINDOW }
+    }
+}
 
 /// 朝运行环境的边界：运行环境给出运行日志新增的各行，本层原样交给配置页；本层报告使用者提出的更改，
 /// 由运行环境办理。
@@ -54,6 +70,8 @@ pub struct Steward<C, E> {
     view: View,
     /// 提供配对的一层是否可用。
     usable: bool,
+    /// 配对窗口开启的时长。
+    lasts: Duration,
     /// 配对窗口开启期间，它关闭的时刻。
     until: Option<Instant>,
     /// 使用者提出、尚未向上报告的更改，以及向上报告它的时刻。
@@ -82,10 +100,17 @@ impl<C, E> Steward<C, E> {
             shown: view.clone(),
             view,
             usable: false,
+            lasts: WINDOW,
             until: None,
             settling: None,
             reported: false,
         }
+    }
+
+    /// 采用配对窗口的设定 `window`。
+    pub fn windowed(mut self, window: Window) -> Self {
+        self.lasts = window.lasts.clamp(SHORTEST_WINDOW, WINDOW);
+        self
     }
 
     /// 是否有更改在办理：使用者已提出，运行环境尚未重新组装转接盒。
@@ -126,7 +151,7 @@ impl<C, E> Steward<C, E> {
         }
         match event {
             page::Event::Pair if self.usable && self.until.is_none() => {
-                self.until = Some(now + WINDOW);
+                self.until = Some(now + self.lasts);
                 self.ask(bonding::Request::Open);
             }
             page::Event::Pair => {}

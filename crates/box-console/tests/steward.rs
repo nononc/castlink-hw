@@ -4,7 +4,7 @@
 use std::time::Duration;
 
 use box_console::page::{self, Change, Pairing, Summary, View};
-use box_console::steward::{Steward, MOST_NAME, SETTLE, WINDOW};
+use box_console::steward::{Steward, Window, MOST_NAME, SETTLE, SHORTEST_WINDOW, WINDOW};
 use box_types::bonding;
 use box_types::{Either, Input, InputOf, Instant, Machine, Output, Strict};
 
@@ -226,6 +226,44 @@ fn the_window_opens_when_the_user_asks_and_closes_after_its_time() {
     let acted = feed(&mut steward, at(500), from_page(page::Event::Pair));
     assert_eq!(acted.asked, [bonding::Request::Open]);
     assert_eq!(steward.next_wake(), Some(at(500) + WINDOW));
+}
+
+#[test]
+fn the_window_lasts_as_long_as_it_is_set_to_within_its_bounds() {
+    assert_eq!(WINDOW, Duration::from_secs(180));
+    assert_eq!(SHORTEST_WINDOW, Duration::from_secs(60));
+    assert_eq!(Window::default().lasts, WINDOW);
+    // 给出的时长、实际开启的时长。界限之外的取较近的一端：窗口开启的时长从不超过上限。
+    for (given, lasts) in [
+        (60, 60),
+        (90, 90),
+        (180, 180),
+        (59, 60),
+        (0, 60),
+        (181, 180),
+        (86_400, 180),
+    ] {
+        let window = Window {
+            lasts: Duration::from_secs(given),
+        };
+        let steward = Steward::new("样机", Some("3939"), depict).windowed(window);
+        let mut steward: Watching = Strict::new(steward);
+        assert_eq!(drain(&mut steward, at(0)), Acted::default());
+        feed(
+            &mut steward,
+            at(0),
+            from_radio(bonding::Notice::Usable(true)),
+        );
+        let until = at(10 + lasts);
+
+        let acted = feed(&mut steward, at(10), from_page(page::Event::Pair));
+        assert_eq!(acted.shown[0].pairing, Pairing::Open { until }, "{given}");
+        assert_eq!(steward.next_wake(), Some(until), "{given}");
+        let before = at(10) + (Duration::from_secs(lasts) - Duration::from_millis(1));
+        assert_eq!(feed(&mut steward, before, Input::Tick), Acted::default());
+        let acted = feed(&mut steward, until, Input::Tick);
+        assert_eq!(acted.asked, [bonding::Request::Close], "{given}");
+    }
 }
 
 #[test]

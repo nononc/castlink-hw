@@ -199,6 +199,7 @@ fn a_device_with_bluetooth_is_given_its_identity_its_address_and_its_hotspot() {
             bus: PathBuf::from(BUS),
             hotspot: Some(hotspot),
             casting: Casting::Quiet(Interval::default()),
+            window: Duration::from_secs(180),
         })
     );
     assert_eq!(
@@ -275,6 +276,7 @@ fn a_device_with_bluetooth_and_no_identity_needs_no_hotspot_and_a_hotspot_given_
             bus: PathBuf::from(BUS),
             hotspot: None,
             casting: Casting::Quiet(Interval::default()),
+            window: Duration::from_secs(180),
         })
     );
     assert_eq!((bare.identity, bare.announce), (None, None));
@@ -368,6 +370,41 @@ fn bluetooth_is_quiet_while_casting_unless_the_configuration_keeps_it() {
 }
 
 #[test]
+fn the_pairing_window_lasts_one_to_three_minutes_and_three_unless_given() {
+    let window = |lines: &str| {
+        let config = with(&format!("bluetooth = yes\n{lines}")).map(carplay);
+        config.map(|config| config.bluetooth.expect("设备具备蓝牙").window)
+    };
+    let seconds = |seconds: u64| Ok(Duration::from_secs(seconds));
+    assert_eq!(window(""), seconds(180));
+    for given in [60, 61, 120, 179, 180] {
+        let line = format!("pairing-window = {given}\n");
+        assert_eq!(window(&line), seconds(given));
+    }
+    let range = "pairing-window 应当是 60 至 180 的整数";
+    for value in [
+        "59",
+        "181",
+        "0",
+        "-60",
+        "3m",
+        "",
+        "120.5",
+        "99999999999999999999",
+    ] {
+        let line = format!("pairing-window = {value}\n");
+        assert_eq!(window(&line), Err(range.to_string()), "{value}");
+    }
+    // 有配件身份时同样采用。
+    let identified = with(&format!("{WIRELESS}pairing-window = 90\n")).map(carplay);
+    let identified = identified
+        .expect("可以采用")
+        .bluetooth
+        .expect("设备具备蓝牙");
+    assert_eq!(identified.window, Duration::from_secs(90));
+}
+
+#[test]
 fn the_items_used_only_with_bluetooth_are_refused_without_it() {
     for line in [
         "bus = /tmp/bus",
@@ -376,6 +413,7 @@ fn the_items_used_only_with_bluetooth_are_refused_without_it() {
         "hotspot-channel = 36",
         "bluetooth-while-casting = keep",
         "bluetooth-sniff-interval = 500",
+        "pairing-window = 120",
     ] {
         let name = line.split(' ').next().expect("有名称");
         let said = format!("{name} 只在 bluetooth 为 yes 时使用");

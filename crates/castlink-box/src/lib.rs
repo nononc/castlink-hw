@@ -66,7 +66,7 @@ use box_runtime::carplay::{
     self, amend, changed, direct, epoch, invited, preferred, restore, service, Identity, Records,
     PHONES,
 };
-use box_runtime::console::{consoled, Change, Consoled, Managed, Shown};
+use box_runtime::console::{consoled, Change, Consoled, Managed, Shown, Window};
 use box_runtime::discovery::{discoverable, Command, Discoverable, Event, Host, Service};
 use box_runtime::driver::Driver;
 use box_runtime::easyconn::{self, Invited, Sought, Wired};
@@ -235,6 +235,8 @@ struct Equipment<S, P, B, G, R, A> {
     source: S,
     /// 它下方的各个端口。
     toward_phone: P,
+    /// 配对窗口的设定。
+    window: Window,
     /// 提供配对的一层。设备不具备相应的硬件时是缺席的一层。
     bonding: B,
     /// 该层下方的端口。
@@ -252,6 +254,7 @@ impl<S, P> Equipment<S, P, Missing<Bonding>, Absent, Missing<Radio>, Absent> {
         Equipment {
             source,
             toward_phone,
+            window: Window::default(),
             bonding: Missing::new(),
             pairing: Absent,
             radio: Missing::new(),
@@ -262,11 +265,12 @@ impl<S, P> Equipment<S, P, Missing<Bonding>, Absent, Missing<Radio>, Absent> {
 
 impl<S, P> Equipment<S, P, Passthrough<Bonding>, Agent<SystemBus>, Missing<Radio>, Absent> {
     /// 设备具备蓝牙、投屏期间不改变它时的部分：朝手机的一侧是 `source`，它下方的各个端口是 `toward_phone`，
-    /// 配对经端口 `pairing` 进行；管理其他无线电的一层缺席。
-    fn pairing(source: S, toward_phone: P, pairing: Agent<SystemBus>) -> Self {
+    /// 配对经端口 `pairing` 进行，配对窗口的设定是 `window`；管理其他无线电的一层缺席。
+    fn pairing(source: S, toward_phone: P, pairing: Agent<SystemBus>, window: Window) -> Self {
         Equipment {
             source,
             toward_phone,
+            window,
             bonding: Passthrough::new(),
             pairing,
             radio: Missing::new(),
@@ -282,6 +286,7 @@ impl<S, P> Equipment<S, P, Passthrough<Bonding>, Agent<SystemBus>, Missing<Radio
         Equipment {
             source: self.source,
             toward_phone: self.toward_phone,
+            window: self.window,
             bonding: self.bonding,
             pairing: self.pairing,
             radio: Passthrough::new(),
@@ -663,7 +668,13 @@ impl Assembly<'_> {
         // 类型参数须写明：留待推断时，约束中转接盒整体的形式被取作此处的参数。
         let supervised = supervise::<S, Shared<K>>(converting, Policy::default());
         let supervised = hushed(supervised, equipment.radio);
-        let managed = consoled(supervised, prepared.shown, config.page, equipment.bonding);
+        let managed = consoled(
+            supervised,
+            prepared.shown,
+            config.page,
+            equipment.window,
+            equipment.bonding,
+        );
         let machine = discoverable(managed, prepared.seed);
         let toward = (
             (equipment.toward_phone, (car, prepared.viewers)),
@@ -816,13 +827,17 @@ fn assemble(
             }
         };
     };
+    let window = Window {
+        lasts: bluetooth.window,
+    };
     let Some(directory) = carplay.identity.as_deref() else {
         // 设备具备蓝牙而没有配件身份：附近的设备可以配对，手机不被邀请，经网络自行接入。
         // 只接纳应邀手机的一层与配件通道均不组装。
         assembly.say(&[UNINVITED.to_string()]);
         let toward_phone = (network, (records, Unidentified::default()));
         let (pairing, quiet) = assembly.bluetooth(bluetooth, forget)?;
-        let equipment = Equipment::pairing(direct(settings, phones), toward_phone, pairing);
+        let source = direct(settings, phones);
+        let equipment = Equipment::pairing(source, toward_phone, pairing, window);
         return match quiet {
             Some(airwaves) => assembly.run(equipment.hushed(airwaves)),
             None => assembly.run(equipment),
@@ -848,7 +863,7 @@ fn assemble(
     let channel = Channel::new(bus, true).preferring(last);
     let toward_phone = ((network, (records, for_phone)), (channel, for_channel));
     let (pairing, quiet) = assembly.bluetooth(bluetooth, forget)?;
-    let equipment = Equipment::pairing(source, toward_phone, pairing);
+    let equipment = Equipment::pairing(source, toward_phone, pairing, window);
     match quiet {
         Some(airwaves) => assembly.run(equipment.hushed(airwaves)),
         None => assembly.run(equipment),

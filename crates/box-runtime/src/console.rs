@@ -29,6 +29,8 @@ use crate::supervisor::{Command, Event, Phase};
 pub use box_console::page::Change;
 /// 名称与配对口令可用与否的判断，以及其中的上限：配置文件给出的取值按同样的规则核对。
 pub use box_console::page::{name, pin, MOST_NAME_BYTES, PIN_DIGITS};
+/// 配对窗口的设定，以及窗口开启的时长的两端：配置文件给出的取值按同样的界限核对。
+pub use box_console::steward::{Window, SHORTEST_WINDOW, WINDOW};
 
 /// 配置页：服务一侧的状态机之上是配置页的状态机。
 pub type Paged = Stack<Server, Page>;
@@ -102,13 +104,20 @@ fn depict(event: &Event, shown: &mut Summary) {
 }
 
 /// 为受监督的转接盒 `machine` 加上配置页。`shown` 是页面上显示的名称与配对口令（手机不经口令配对时没有）；`port` 是配置页监听的端口，
-/// 没有给出时不提供配置页；`bonding` 是提供配对的一层，设备不具备相应的硬件时给出 `box_types::Missing`。
-pub fn consoled<M, B>(machine: M, shown: Shown, port: Option<u16>, bonding: B) -> Consoled<M, B>
+/// 没有给出时不提供配置页；`window` 是配对窗口的设定；`bonding` 是提供配对的一层，
+/// 设备不具备相应的硬件时给出 `box_types::Missing`。
+pub fn consoled<M, B>(
+    machine: M,
+    shown: Shown,
+    port: Option<u16>,
+    window: Window,
+    bonding: B,
+) -> Consoled<M, B>
 where
     M: Machine<Up = Control<Command, Event>>,
     B: Machine<Up = Bonding>,
 {
-    let steward = Steward::new(shown.name, shown.pin, depict);
+    let steward = Steward::new(shown.name, shown.pin, depict).windowed(window);
     let paged = Stack::new(Server::new(port), Page::new(steward.view().clone()));
     Stack::new(Beside::new(machine, Beside::new(paged, bonding)), steward)
 }

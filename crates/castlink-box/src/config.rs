@@ -35,8 +35,9 @@
 //! | `hotspot-channel` | 该热点所在的信道 | 同 `hotspot-name` |
 //! | `bluetooth-while-casting` | 投屏期间蓝牙的策略：`quiet` 或 `keep`。`quiet`：画面在送达期间停止进行中的查找，放慢寻呼扫描，使各条经典蓝牙连接处于 sniff，并要求低功耗连接的间隔不小于 100 毫秒，投屏结束时恢复；`keep`：不改变蓝牙 | `quiet` |
 //! | `bluetooth-sniff-interval` | sniff 的间隔，单位为毫秒，100 至 1280 的整数 | 500 |
+//! | `pairing-window` | 配对窗口开启的时长，单位为秒，60 至 180 的整数：窗口开启之后经过该时长即关闭 | 180 |
 //!
-//! `bus`、热点的三项与 `bluetooth-while-casting` 只在 `bluetooth` 为 `yes` 时使用，否则不得给出；
+//! `bus`、热点的三项、`pairing-window` 与 `bluetooth-while-casting` 只在 `bluetooth` 为 `yes` 时使用，否则不得给出；
 //! 没有 `identity` 而给出了热点三项之一时，三项与 `announce` 须一并给出。
 //! `bluetooth-sniff-interval` 只在 `bluetooth-while-casting` 为 `quiet` 时使用。`package` 只在车机一侧的协议是亿连时使用，
 //! 否则不得给出；协议是 CarLife 时须给出 `car` 与 `neighbours` 之一。`car-usb` 只在车机一侧的协议是亿连时使用，
@@ -51,10 +52,11 @@
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
+use std::time::Duration;
 
 use ble_bluez::radio::Interval;
 use box_runtime::carplay::{hardware, Preferences};
-use box_runtime::console::{name, pin, MOST_NAME_BYTES, PIN_DIGITS};
+use box_runtime::console::{name, pin, MOST_NAME_BYTES, PIN_DIGITS, SHORTEST_WINDOW, WINDOW};
 use box_runtime::hotspot::Hotspot;
 
 /// 未给出时邀请车机所报告的应用包名。
@@ -84,6 +86,8 @@ pub struct Bluetooth {
     pub hotspot: Option<Hotspot>,
     /// 投屏期间蓝牙的策略。
     pub casting: Casting,
+    /// 配对窗口开启的时长。
+    pub window: Duration,
 }
 
 /// 手机一侧的协议，连同只为该协议所用的各项设定。
@@ -213,7 +217,7 @@ impl CarPlay {
 }
 
 /// 各项的名称，按说明中的次序。
-const NAMES: [&str; 31] = [
+const NAMES: [&str; 32] = [
     "name",
     "phone-protocol",
     "device-id",
@@ -245,16 +249,18 @@ const NAMES: [&str; 31] = [
     "hotspot-channel",
     "bluetooth-while-casting",
     "bluetooth-sniff-interval",
+    "pairing-window",
 ];
 
 /// 只在设备具备蓝牙时使用的各项。
-const WITH_BLUETOOTH: [&str; 6] = [
+const WITH_BLUETOOTH: [&str; 7] = [
     "bus",
     "hotspot-name",
     "hotspot-password",
     "hotspot-channel",
     "bluetooth-while-casting",
     "bluetooth-sniff-interval",
+    "pairing-window",
 ];
 /// 只在手机一侧的协议是 CarPlay 时使用的各项。
 const WITH_CARPLAY: [&str; 5] = ["device-id", "pin", "announce", "identity", "bluetooth"];
@@ -593,10 +599,23 @@ impl Bluetooth {
             }
             (Some(_), _) => return Err("bluetooth-while-casting 应当是 quiet 或 keep".to_string()),
         };
+        let (shortest, longest) = (SHORTEST_WINDOW.as_secs(), WINDOW.as_secs());
+        let window = match given.take("pairing-window") {
+            Some(seconds) => {
+                let seconds = seconds.parse().ok();
+                seconds
+                    .filter(|seconds| (shortest..=longest).contains(seconds))
+                    .ok_or(format!(
+                        "pairing-window 应当是 {shortest} 至 {longest} 的整数"
+                    ))?
+            }
+            None => longest,
+        };
         Ok(Bluetooth {
             bus: bus.into(),
             hotspot,
             casting,
+            window: Duration::from_secs(window),
         })
     }
 }

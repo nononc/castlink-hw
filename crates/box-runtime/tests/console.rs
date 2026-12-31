@@ -5,9 +5,9 @@
 use std::net::SocketAddr;
 use std::time::Duration;
 
-use box_console::steward::{self, WINDOW};
+use box_console::steward::{self, SHORTEST_WINDOW, WINDOW};
 use box_model::video::Size;
-use box_runtime::console::{consoled, Change, Consoled, Managed, Shown};
+use box_runtime::console::{consoled, Change, Consoled, Managed, Shown, Window};
 use box_runtime::easyconn::Invited;
 use box_runtime::replay::{Clip, Replay};
 use box_runtime::replay_easyconn::player;
@@ -56,11 +56,16 @@ const SHOWN: Shown = Shown {
 
 /// 组装一台带有配置页的转接盒：车机是第 1 个节点。
 fn assemble<B: Machine<Up = Bonding>>(shown: Shown, bonding: B) -> Boxed<B> {
+    windowed(shown, Window::default(), bonding)
+}
+
+/// 同上，配对窗口的设定是 `window`。
+fn windowed<B: Machine<Up = Bonding>>(shown: Shown, window: Window, bonding: B) -> Boxed<B> {
     let supervised = supervise(
         player(clip(), Sim::nth_address(1), "org.example.box"),
         Policy::default(),
     );
-    consoled(supervised, shown, Some(PAGE), bonding)
+    consoled(supervised, shown, Some(PAGE), window, bonding)
 }
 
 /// 仿真中的各个节点。转接盒是第 0 个节点，车机是第 1 个。
@@ -80,8 +85,13 @@ where
     Boxed<B>: Hostable + Machine<Up = Managed>,
 {
     /// 转接盒、车机与浏览器。`bonding` 是提供配对的一层。
-    fn new(mut sim: Sim, bonding: B) -> Self {
-        let boxed = sim.add_node("box", assemble(SHOWN, bonding));
+    fn new(sim: Sim, bonding: B) -> Self {
+        Scene::windowed(sim, Window::default(), bonding)
+    }
+
+    /// 同上，配对窗口的设定是 `window`。
+    fn windowed(mut sim: Sim, window: Window, bonding: B) -> Self {
+        let boxed = sim.add_node("box", windowed(SHOWN, window, bonding));
         let manner = Manner::default();
         let car = Car::new(Sim::nth_address(0), manner.clone());
         sim.add_node("car", Stack::new(car, Interpreter::new(&manner)));
@@ -232,7 +242,13 @@ fn before_the_car_comes_the_page_says_the_box_is_waiting_for_it() {
     );
     let boxed = sim.add_node(
         "box",
-        consoled(supervised, SHOWN, Some(PAGE), Missing::new()),
+        consoled(
+            supervised,
+            SHOWN,
+            Some(PAGE),
+            Window::default(),
+            Missing::new(),
+        ),
     );
     let browser = sim.add_node("browser", Visitor::new());
     let to = SocketAddr::new(sim.address(boxed.id()), PAGE);
@@ -314,6 +330,21 @@ fn the_window_closes_by_itself_after_its_time_or_when_the_user_ends_it() {
     // 再次开启之后可以配对。
     scene.submit("/pair");
     assert_eq!(scene.propose("最后的手机"), Outcome::Paired);
+}
+
+#[test]
+fn the_window_lasts_as_long_as_the_assembly_sets_it_to() {
+    let window = Window {
+        lasts: SHORTEST_WINDOW,
+    };
+    let mut scene = Scene::windowed(Sim::new(13), window, Pairable::new(RADIO));
+
+    scene.submit("/pair");
+    scene.sim.run_for(SHORTEST_WINDOW - 4 * SETTLE);
+    assert!(scene.home().contains(">结束配对</button>"));
+    scene.sim.run_for(4 * SETTLE);
+    assert!(scene.home().contains(">开始配对</button>"));
+    assert_eq!(scene.propose("迟到的手机"), Outcome::Refused);
 }
 
 #[test]

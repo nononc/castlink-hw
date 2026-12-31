@@ -347,6 +347,13 @@ fn open_the_window() -> thread::JoinHandle<[String; 2]> {
     })
 }
 
+/// 首页上配对窗口剩余的秒数。
+fn left(html: &str) -> u64 {
+    let (_, rest) = html.split_once("data-left=\"").expect("窗口已开启");
+    let (seconds, _) = rest.split_once('"').expect("属性完整");
+    seconds.parse().expect("是整数")
+}
+
 #[test]
 fn the_identity_is_read_from_its_directory_and_bluetooth_is_used_through_bluetoothd() {
     let scratch = PathBuf::from(env!("CARGO_TARGET_TMPDIR"));
@@ -400,6 +407,7 @@ fn the_identity_is_read_from_its_directory_and_bluetooth_is_used_through_bluetoo
         bus: socket.clone(),
         hotspot: Some(hotspot),
         casting: Casting::Quiet(Interval::default()),
+        window: Duration::from_secs(180),
     });
     let paged = Common {
         page: Some(PAGE),
@@ -413,9 +421,14 @@ fn the_identity_is_read_from_its_directory_and_bluetooth_is_used_through_bluetoo
         }),
         common: paged.clone(),
     };
+    // 没有配件身份的一份配置另把配对窗口设为一分钟。
+    let brief = bluetooth.map(|bluetooth| Bluetooth {
+        window: Duration::from_secs(60),
+        ..bluetooth
+    });
     let unidentified = Config {
         phone: Phone::CarPlay(CarPlay {
-            bluetooth,
+            bluetooth: brief,
             ..carplay()
         }),
         common: paged,
@@ -475,6 +488,8 @@ fn the_identity_is_read_from_its_directory_and_bluetooth_is_used_through_bluetoo
     let [before, after] = user.join().expect("线程正常结束");
     assert!(!before.contains("无法以蓝牙配对"), "{before}");
     assert!(after.contains("结束配对"), "{after}");
+    // 窗口开启的时长取自配置：三分钟。
+    assert!((170..=180).contains(&left(&after)), "{after}");
     let heard = heard.lock().expect("没有线程在持有时崩溃");
     let mut profiles = heard.profiles.clone();
     profiles.sort();
@@ -534,6 +549,8 @@ fn the_identity_is_read_from_its_directory_and_bluetooth_is_used_through_bluetoo
     let [before, after] = user.join().expect("线程正常结束");
     assert!(!before.contains("无法以蓝牙配对"), "{before}");
     assert!(after.contains("结束配对"), "{after}");
+    // 窗口开启的时长取自配置：一分钟。
+    assert!((50..=60).contains(&left(&after)), "{after}");
     let heard = heard.lock().expect("没有线程在持有时崩溃");
     assert_eq!(heard.profiles, []);
     assert_eq!(
