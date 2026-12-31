@@ -336,6 +336,7 @@ fn the_window_closes_by_itself_after_its_time_or_when_the_user_ends_it() {
 fn the_window_lasts_as_long_as_the_assembly_sets_it_to() {
     let window = Window {
         lasts: SHORTEST_WINDOW,
+        ..Window::default()
     };
     let mut scene = Scene::windowed(Sim::new(13), window, Pairable::new(RADIO));
 
@@ -345,6 +346,37 @@ fn the_window_lasts_as_long_as_the_assembly_sets_it_to() {
     scene.sim.run_for(4 * SETTLE);
     assert!(scene.home().contains(">开始配对</button>"));
     assert_eq!(scene.propose("迟到的手机"), Outcome::Refused);
+}
+
+#[test]
+fn set_to_the_window_opens_by_itself_when_no_device_is_bonded_at_the_start() {
+    let window = Window {
+        unprompted: true,
+        ..Window::default()
+    };
+
+    // 没有任何设备与转接盒保持配对：使用者无须在页面上要求，附近的设备即可配对；配成之后窗口关闭。
+    let mut scene = Scene::windowed(Sim::new(14), window, Pairable::keeping(RADIO, 0));
+    assert!(scene.home().contains(">结束配对</button>"));
+    assert_eq!(scene.propose("第一部手机"), Outcome::Paired);
+    assert!(scene.home().contains(">开始配对</button>"));
+    assert_eq!(scene.propose("随后的手机"), Outcome::Refused);
+
+    // 无人配对时到时关闭。
+    let mut scene = Scene::windowed(Sim::new(15), window, Pairable::keeping(RADIO, 0));
+    scene.sim.run_for(WINDOW);
+    assert!(scene.home().contains(">开始配对</button>"));
+    assert_eq!(scene.propose("迟到的手机"), Outcome::Refused);
+
+    // 已有设备保持配对、台数不明、或设定没有要求时，窗口不自行开启。
+    let mut scene = Scene::windowed(Sim::new(16), window, Pairable::keeping(RADIO, 1));
+    assert!(scene.home().contains(">开始配对</button>"));
+    assert_eq!(scene.propose("不速之客"), Outcome::Refused);
+    let mut scene = Scene::windowed(Sim::new(17), window, Pairable::new(RADIO));
+    assert!(scene.home().contains(">开始配对</button>"));
+    let mut scene = Scene::new(Sim::new(18), Pairable::keeping(RADIO, 0));
+    assert!(scene.home().contains(">开始配对</button>"));
+    assert_eq!(scene.propose("不速之客"), Outcome::Refused);
 }
 
 #[test]

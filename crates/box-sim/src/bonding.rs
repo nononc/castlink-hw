@@ -16,7 +16,7 @@ const DONE: u8 = 1;
 
 /// 把仿真中的连接作为配对所用的无线电，转接盒一端：上方是配对的边界。
 ///
-/// 加入仿真时即报告可用。配对窗口开启期间在一个端口上等待 [`Suitor`] 接入：对方交出名称，
+/// 加入仿真时即报告可用；给出了与本机保持配对的设备的台数时（[`Pairable::keeping`]），在此之前报告该台数。配对窗口开启期间在一个端口上等待 [`Suitor`] 接入：对方交出名称，
 /// 它即报告与对方完成了配对，并答复对方。窗口关闭期间不监听，尚未交出名称的连接随窗口关闭而关闭。
 /// 这两个适配器之间的格式只在二者之间使用。
 pub struct Pairable {
@@ -30,6 +30,14 @@ pub struct Pairable {
 }
 
 impl Pairable {
+    /// 同 [`Pairable::new`]，另在报告可用之前报告有 `bonds` 台设备与本机保持配对。
+    pub fn keeping(port: u16, bonds: usize) -> Self {
+        let mut pairable = Pairable::new(port);
+        let kept = Output::Above(bonding::Notice::Bonds(bonds));
+        pairable.outputs.push_front(kept);
+        pairable
+    }
+
     /// `port` 是窗口开启期间等待对方接入的端口。
     pub fn new(port: u16) -> Self {
         let usable = Output::Above(bonding::Notice::Usable(true));

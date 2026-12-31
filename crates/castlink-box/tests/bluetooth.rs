@@ -347,6 +347,11 @@ fn open_the_window() -> thread::JoinHandle<[String; 2]> {
     })
 }
 
+/// 取首页的请求。
+fn home_request() -> String {
+    format!("GET / HTTP/1.1\r\nHost: 127.0.0.1:{PAGE}\r\n\r\n")
+}
+
 /// 首页上配对窗口剩余的秒数。
 fn left(html: &str) -> u64 {
     let (_, rest) = html.split_once("data-left=\"").expect("窗口已开启");
@@ -478,15 +483,16 @@ fn the_identity_is_read_from_its_directory_and_bluetooth_is_used_through_bluetoo
     assert!(home.contains("无法以蓝牙配对"), "{home}");
 
     // `bluetoothd` 在总线上：转接盒登记配件通道的两项服务与配对代理，给适配器取名，并把它设为不可被发现、不可配对；
-    // 使用者在配置页上开启配对窗口之后，适配器可被发现、可以配对。
+    // 没有任何设备与适配器保持配对：配对窗口自行开启，使用者无须在配置页上要求，适配器随之可被发现、可以配对。
     // 手机经网络要求配件认证时同样以该目录中的证书应答。
     let heard = bluetoothd(&socket, &[], None);
-    let (user, phone) = (open_the_window(), attested());
+    let opened = |html: &str| html.contains("配对窗口已开启");
+    let visitor = thread::spawn(move || until(&home_request(), opened));
+    let phone = attested();
     told_for(&wireless, Duration::from_secs(3)).expect("可以运行");
     let answer = phone.join().expect("线程正常结束").expect("应当得到应答");
     assert_eq!(answered(&answer, "RTSP/1.0 200 "), (true, true));
-    let [before, after] = user.join().expect("线程正常结束");
-    assert!(!before.contains("无法以蓝牙配对"), "{before}");
+    let after = visitor.join().expect("线程正常结束");
     assert!(after.contains("结束配对"), "{after}");
     // 窗口开启的时长取自配置：三分钟。
     assert!((170..=180).contains(&left(&after)), "{after}");
@@ -546,6 +552,7 @@ fn the_identity_is_read_from_its_directory_and_bluetooth_is_used_through_bluetoo
     );
     let answer = phone.join().expect("线程正常结束").expect("应当得到应答");
     assert_eq!(answered(&answer, "RTSP/1.0 501 "), (true, false));
+    // 没有配件身份时窗口不自行开启：使用者看到的是可以开始配对。
     let [before, after] = user.join().expect("线程正常结束");
     assert!(!before.contains("无法以蓝牙配对"), "{before}");
     assert!(after.contains("结束配对"), "{after}");
@@ -576,8 +583,14 @@ fn the_identity_is_read_from_its_directory_and_bluetooth_is_used_through_bluetoo
     let said = told_for(&wireless, Duration::from_millis(1500)).expect("可以运行");
     assert!(!said.iter().any(|line| line == FORGETTING), "{said:?}");
     assert_eq!(recalled(&mut Folder::new(&data)).as_deref(), Some(LATER));
-    let removed = heard.lock().expect("没有线程在持有时崩溃").removed.clone();
-    assert_eq!(removed, [] as [&str; 0]);
+    let heard = heard.lock().expect("没有线程在持有时崩溃");
+    assert_eq!(heard.removed, [] as [&str; 0]);
+    // 已有设备与适配器保持配对：配对窗口不自行开启。
+    assert_eq!(
+        heard.set,
+        [set("Discoverable", false), set("Pairable", false)]
+    );
+    drop(heard);
 
     // 下一次运行中手机没有接入：由本机连接时首先连接保存的一台。此后使用者要求忘记手机：
     // 系统中已配对的两台设备一并移除，保存的一台同时清除。
@@ -617,6 +630,18 @@ fn the_identity_is_read_from_its_directory_and_bluetooth_is_used_through_bluetoo
     let heard = heard.lock().expect("没有线程在持有时崩溃");
     assert_eq!(heard.dialed.first().map(String::as_str), Some(LATER));
     assert_eq!(heard.removed, [EARLIER, LATER]);
+    // 忘记之后没有设备保持配对：重新组装的转接盒自行开启配对窗口。
+    assert_eq!(
+        heard.set,
+        [
+            set("Discoverable", false),
+            set("Pairable", false),
+            set("Discoverable", false),
+            set("Pairable", false),
+            set("Pairable", true),
+            set("Discoverable", true),
+        ]
+    );
     assert_eq!(recalled(&mut Folder::new(&data)), None);
     let kept = load(&mut Folder::new(&data), &LAST_PHONE).expect("可以读回");
     assert_eq!(kept, Some(None));

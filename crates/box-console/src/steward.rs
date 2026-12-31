@@ -9,6 +9,9 @@
 //! 至多 [`WINDOW`]）；完成了一次配对；
 //! 使用者要求结束；提供配对的一层不再可用。窗口何时关闭由本层决定，提供配对的一层只执行开启与关闭。
 //!
+//! 设定要求时（[`Window::unprompted`]），窗口另在一种情形下自行开启：提供配对的一层第一次报告可用，
+//! 而它此前报告没有任何设备与本机保持配对。此后再次变为可用时不再自行开启；它没有报告过台数时同样不开启。
+//!
 //! 提供配对的一层是否可用以它自身的报告为准：得知可用之前按不可用处理，页面相应地显示无法配对，
 //! 使用者的要求不予办理。设备不具备相应的硬件时，该层从不报告，无须另行告知本层。
 //!
@@ -42,11 +45,16 @@ pub const SETTLE: Duration = Duration::from_secs(1);
 pub struct Window {
     /// 窗口开启的时长。在 [`SHORTEST_WINDOW`] 与 [`WINDOW`] 之外时取其中较近的一端。
     pub lasts: Duration,
+    /// 提供配对的一层第一次可用而没有任何设备与本机保持配对时，窗口自行开启。
+    pub unprompted: bool,
 }
 
 impl Default for Window {
     fn default() -> Self {
-        Window { lasts: WINDOW }
+        Window {
+            lasts: WINDOW,
+            unprompted: false,
+        }
     }
 }
 
@@ -72,6 +80,10 @@ pub struct Steward<C, E> {
     usable: bool,
     /// 配对窗口开启的时长。
     lasts: Duration,
+    /// 配对窗口是否可以自行开启：设定要求，且提供配对的一层尚未报告过可用。
+    unprompted: bool,
+    /// 提供配对的一层最近一次报告的、与本机保持配对的设备的台数。
+    bonds: Option<usize>,
     /// 配对窗口开启期间，它关闭的时刻。
     until: Option<Instant>,
     /// 使用者提出、尚未向上报告的更改，以及向上报告它的时刻。
@@ -101,6 +113,8 @@ impl<C, E> Steward<C, E> {
             view,
             usable: false,
             lasts: WINDOW,
+            unprompted: false,
+            bonds: None,
             until: None,
             settling: None,
             reported: false,
@@ -110,6 +124,7 @@ impl<C, E> Steward<C, E> {
     /// 采用配对窗口的设定 `window`。
     pub fn windowed(mut self, window: Window) -> Self {
         self.lasts = window.lasts.clamp(SHORTEST_WINDOW, WINDOW);
+        self.unprompted = window.unprompted;
         self
     }
 
@@ -137,6 +152,12 @@ impl<C, E> Steward<C, E> {
         self.outputs.push_back(Output::Below(request));
     }
 
+    /// 开启配对窗口。
+    fn open(&mut self, now: Instant) {
+        self.until = Some(now + self.lasts);
+        self.ask(bonding::Request::Open);
+    }
+
     /// 配对窗口开启时关闭它。
     fn close(&mut self) {
         if self.until.take().is_some() {
@@ -150,10 +171,7 @@ impl<C, E> Steward<C, E> {
             return;
         }
         match event {
-            page::Event::Pair if self.usable && self.until.is_none() => {
-                self.until = Some(now + self.lasts);
-                self.ask(bonding::Request::Open);
-            }
+            page::Event::Pair if self.usable && self.until.is_none() => self.open(now),
             page::Event::Pair => {}
             page::Event::Unpair => self.close(),
             page::Event::Change(change) => {
@@ -172,15 +190,21 @@ impl<C, E> Steward<C, E> {
         }
     }
 
-    fn told(&mut self, notice: bonding::Notice) {
+    fn told(&mut self, now: Instant, notice: bonding::Notice) {
         match notice {
             bonding::Notice::Usable(usable) => {
                 self.usable = usable;
                 if !usable {
                     // 提供配对的一层不再可用时，窗口已随之关闭，无须再要求。
                     self.until = None;
+                } else if core::mem::take(&mut self.unprompted)
+                    && self.bonds == Some(0)
+                    && !self.applying()
+                {
+                    self.open(now);
                 }
             }
+            bonding::Notice::Bonds(count) => self.bonds = Some(count),
             bonding::Notice::Bonded { name } => {
                 self.view.bonded = Some(name.chars().take(MOST_NAME).collect());
                 self.close();
@@ -213,7 +237,7 @@ impl<C, E> Machine for Steward<C, E> {
                 self.outputs.push_back(Output::Above(Either::Left(event)));
             }
             Input::Below(Either::Right(Either::Left(event))) => self.asked(now, event),
-            Input::Below(Either::Right(Either::Right(notice))) => self.told(notice),
+            Input::Below(Either::Right(Either::Right(notice))) => self.told(now, notice),
             Input::Above(Either::Left(command)) => {
                 self.outputs.push_back(Output::Below(Either::Left(command)));
             }

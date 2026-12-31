@@ -32,6 +32,9 @@ const HCI0: &str = "/org/bluez/hci0";
 /// 一部手机。
 const IPHONE: &str = "/org/bluez/hci0/dev_AA_BB_CC_DD_EE_FF";
 
+/// 没有已配对的设备的适配器成为可用时的两项报告。
+const USABLE: [Notice; 2] = [Notice::Bonds(0), Notice::Usable(true)];
+
 type Properties = HashMap<String, OwnedVariant>;
 type Interfaces = HashMap<String, Properties>;
 type Objects = HashMap<OwnedObjectPath, Interfaces>;
@@ -300,7 +303,7 @@ impl Scene {
         let listed = scene.registers();
         scene.returns(&listed, &adapters(&[(HCI0, true)]));
         scene.sets(2);
-        assert_eq!(scene.reports(), [Notice::Usable(true)]);
+        assert_eq!(scene.reports(), USABLE);
         scene
     }
 
@@ -408,7 +411,7 @@ fn with_a_powered_adapter_it_becomes_usable_and_first_closes_a_window_left_open(
     );
 
     assert_eq!(scene.sets(2), [off("Discoverable"), off("Pairable")]);
-    assert_eq!(scene.reports(), [Notice::Usable(true)]);
+    assert_eq!(scene.reports(), USABLE);
     scene.silent();
     assert_eq!(scene.recalled_in(), None, "没有待办的事");
 }
@@ -423,7 +426,7 @@ fn a_port_given_a_name_gives_it_to_the_adapter_each_time_it_becomes_usable() {
     let named = ("Alias".to_string(), Variant::from("前排的屏"));
     let closed = [named, off("Discoverable"), off("Pairable")];
     assert_eq!(scene.sets(3), closed);
-    assert_eq!(scene.reports(), [Notice::Usable(true)]);
+    assert_eq!(scene.reports(), USABLE);
 
     // 开启与关闭配对窗口时不再设置名称。
     scene.request(Request::Open);
@@ -448,7 +451,7 @@ fn a_name_the_adapter_does_not_take_leaves_the_port_usable() {
     let named = scene.receives();
     scene.refuses(&named);
     assert_eq!(scene.sets(2), [off("Discoverable"), off("Pairable")]);
-    assert_eq!(scene.reports(), [Notice::Usable(true)]);
+    assert_eq!(scene.reports(), USABLE);
     assert_eq!(scene.world.borrow().connects, 1);
 
     // 配对窗口同样可以开启。
@@ -688,7 +691,7 @@ fn an_adapter_that_loses_power_makes_it_unusable_and_closes_the_window() {
     // 重新上电：可用，窗口仍是关闭的，适配器按此设置。
     scene.changes(HCI0, ADAPTER, &[("Powered", Variant::from(true))]);
     assert_eq!(scene.sets(2), [off("Discoverable"), off("Pairable")]);
-    assert_eq!(scene.reports(), [Notice::Usable(true)]);
+    assert_eq!(scene.reports(), USABLE);
     assert_eq!(
         outcome(&scene.agent("RequestConfirmation", &confirm)),
         rejected()
@@ -712,7 +715,7 @@ fn an_adapter_that_is_absent_or_unpowered_at_first_is_waited_for() {
     assert_eq!(target(&listed).2, "GetManagedObjects");
     scene.returns(&listed, &adapters(&[(HCI0, true)]));
     scene.sets(2);
-    assert_eq!(scene.reports(), [Notice::Usable(true)]);
+    assert_eq!(scene.reports(), USABLE);
 
     // 有适配器而没有上电：要求它上电，上电之后可用。要求被拒绝时等待它上电，并不重新开始。
     for granted in [true, false] {
@@ -732,7 +735,7 @@ fn an_adapter_that_is_absent_or_unpowered_at_first_is_waited_for() {
 
         scene.changes(HCI0, ADAPTER, &[("Powered", Variant::from(true))]);
         assert_eq!(scene.sets(2), [off("Discoverable"), off("Pairable")]);
-        assert_eq!(scene.reports(), [Notice::Usable(true)]);
+        assert_eq!(scene.reports(), USABLE);
     }
 }
 
@@ -778,7 +781,7 @@ fn an_adapter_in_use_is_kept_when_another_with_a_smaller_path_appears() {
     scene.answers(&first);
     let second = scene.receives();
     scene.answers(&second);
-    assert_eq!(scene.reports(), [Notice::Usable(true)]);
+    assert_eq!(scene.reports(), USABLE);
 
     let adapter = properties(&[("Powered", Variant::from(true))]);
     let added = (path(HCI0), HashMap::from([(ADAPTER.to_string(), adapter)]));
@@ -960,7 +963,7 @@ fn a_bus_that_cannot_be_reached_is_tried_again_after_a_rest() {
     let listed = scene.registers();
     scene.returns(&listed, &adapters(&[(HCI0, true)]));
     scene.sets(2);
-    assert_eq!(scene.reports(), [Notice::Usable(true)]);
+    assert_eq!(scene.reports(), USABLE);
 }
 
 #[test]
@@ -974,7 +977,7 @@ fn after_a_fresh_start_the_window_is_closed_until_it_is_opened_again() {
     let listed = scene.registers();
     scene.returns(&listed, &adapters(&[(HCI0, true)]));
     assert_eq!(scene.sets(2), [off("Discoverable"), off("Pairable")]);
-    assert_eq!(scene.reports(), [Notice::Usable(true)]);
+    assert_eq!(scene.reports(), USABLE);
     let confirm = (device, 123_456u32);
     assert_eq!(
         outcome(&scene.agent("RequestConfirmation", &confirm)),
@@ -1082,7 +1085,8 @@ fn asked_to_forget_it_removes_the_paired_devices_of_its_adapter_once() {
     assert_eq!(removed(&first), (HCI0.to_string(), OTHER.to_string()));
     assert_eq!(removed(&second), (HCI0.to_string(), IPHONE.to_string()));
     assert_eq!(scene.sets(2), [off("Discoverable"), off("Pairable")]);
-    assert_eq!(scene.reports(), [Notice::Usable(true)]);
+    // 已配对的设备正被移除：报告的台数是零。
+    assert_eq!(scene.reports(), USABLE);
 
     // 移除不成：配对照常可用，不再重试。
     scene.refuses(&first);
@@ -1124,4 +1128,58 @@ fn not_asked_to_forget_it_leaves_the_paired_devices() {
     scene.returns(&listed, &paired(&[(IPHONE, true)]));
     assert_eq!(scene.sets(2), [off("Discoverable"), off("Pairable")]);
     scene.silent();
+}
+
+#[test]
+fn becoming_usable_it_first_reports_how_many_devices_are_paired_on_its_adapter() {
+    const OTHER: &str = "/org/bluez/hci0/dev_11_22_33_44_55_66";
+    const UNPAIRED: &str = "/org/bluez/hci0/dev_77_88_99_AA_BB_CC";
+    const ELSEWHERE: &str = "/org/bluez/hci01/dev_AA_BB_CC_DD_EE_FF";
+    let usable = |kept: usize| [Notice::Bonds(kept), Notice::Usable(true)];
+
+    // 只计所用的适配器上已配对的设备：没有配对的与其他适配器上的不计。
+    let mut scene = Scene::new();
+    let listed = scene.registers();
+    let devices = [
+        (IPHONE, true),
+        (UNPAIRED, false),
+        (OTHER, true),
+        (ELSEWHERE, true),
+    ];
+    scene.returns(&listed, &paired(&devices));
+    scene.sets(2);
+    assert_eq!(scene.reports(), usable(2));
+
+    // 重新开始之后按新列出的对象报告。
+    let vanished = ("org.bluez", DAEMON, "");
+    let bus = "org.freedesktop.DBus";
+    scene.signals(
+        bus,
+        "/org/freedesktop/DBus",
+        bus,
+        "NameOwnerChanged",
+        &vanished,
+    );
+    assert_eq!(scene.reports(), [Notice::Usable(false)]);
+    scene.pass(REST);
+    let listed = scene.registers();
+    scene.returns(&listed, &paired(&[(UNPAIRED, false), (ELSEWHERE, true)]));
+    scene.sets(2);
+    assert_eq!(scene.reports(), usable(0));
+
+    // 列出对象时适配器尚未上电：上电之后报告的是当时列出的台数。
+    let mut scene = Scene::new();
+    let listed = scene.registers();
+    let mut objects = paired(&[(IPHONE, true)]);
+    let unpowered = properties(&[("Powered", Variant::from(false))]);
+    objects.insert(
+        path(HCI0),
+        HashMap::from([(ADAPTER.to_string(), unpowered)]),
+    );
+    scene.returns(&listed, &objects);
+    assert_eq!(scene.sets(1), [on("Powered")]);
+    assert_eq!(scene.reports(), []);
+    scene.changes(HCI0, ADAPTER, &[("Powered", Variant::from(true))]);
+    scene.sets(2);
+    assert_eq!(scene.reports(), usable(1));
 }

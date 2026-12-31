@@ -245,6 +245,7 @@ fn the_window_lasts_as_long_as_it_is_set_to_within_its_bounds() {
     ] {
         let window = Window {
             lasts: Duration::from_secs(given),
+            ..Window::default()
         };
         let steward = Steward::new("样机", Some("3939"), depict).windowed(window);
         let mut steward: Watching = Strict::new(steward);
@@ -264,6 +265,113 @@ fn the_window_lasts_as_long_as_it_is_set_to_within_its_bounds() {
         let acted = feed(&mut steward, until, Input::Tick);
         assert_eq!(acted.asked, [bonding::Request::Close], "{given}");
     }
+}
+
+/// 设定要求配对窗口自行开启的一层。
+fn unprompted() -> Watching {
+    let window = Window {
+        unprompted: true,
+        ..Window::default()
+    };
+    let steward = Steward::new("样机", Some("3939"), depict).windowed(window);
+    let mut steward = Strict::new(steward);
+    assert_eq!(drain(&mut steward, at(0)), Acted::default());
+    steward
+}
+
+fn bonds(count: usize) -> InputOf<Watching> {
+    from_radio(bonding::Notice::Bonds(count))
+}
+
+fn becomes(usable: bool) -> InputOf<Watching> {
+    from_radio(bonding::Notice::Usable(usable))
+}
+
+#[test]
+fn set_to_the_window_opens_by_itself_when_first_usable_with_no_device_bonded() {
+    let mut steward = unprompted();
+
+    // 得知台数本身不引出任何动作。
+    assert_eq!(feed(&mut steward, at(1), bonds(0)), Acted::default());
+    let acted = feed(&mut steward, at(2), becomes(true));
+    let until = at(2) + WINDOW;
+    assert_eq!(acted.asked, [bonding::Request::Open]);
+    assert_eq!(acted.shown.len(), 1);
+    assert_eq!(acted.shown[0].pairing, Pairing::Open { until });
+    assert_eq!(steward.next_wake(), Some(until));
+
+    // 自行开启的窗口与使用者开启的同样关闭：到时。
+    let acted = feed(&mut steward, until, Input::Tick);
+    assert_eq!(acted.asked, [bonding::Request::Close]);
+    assert_eq!(pairing(&steward), Pairing::Closed);
+
+    // 此后再次变为可用时不再自行开启。
+    feed(&mut steward, at(300), becomes(false));
+    assert_eq!(feed(&mut steward, at(301), bonds(0)), Acted::default());
+    let acted = feed(&mut steward, at(302), becomes(true));
+    assert_eq!(acted.asked, []);
+    assert_eq!(pairing(&steward), Pairing::Closed);
+
+    // 自行开启的窗口在完成一次配对时关闭，使用者也可以结束它。
+    for closing in [bonded("手机"), from_page(page::Event::Unpair)] {
+        let mut steward = unprompted();
+        feed(&mut steward, at(1), bonds(0));
+        feed(&mut steward, at(2), becomes(true));
+        let acted = feed(&mut steward, at(30), closing);
+        assert_eq!(acted.asked, [bonding::Request::Close]);
+        assert_eq!(pairing(&steward), Pairing::Closed);
+    }
+}
+
+#[test]
+fn the_window_does_not_open_by_itself_with_a_device_bonded_or_the_count_unknown() {
+    // 已有设备与本机保持配对。
+    for count in [1, 2, 9] {
+        let mut steward = unprompted();
+        feed(&mut steward, at(1), bonds(count));
+        let acted = feed(&mut steward, at(2), becomes(true));
+        assert_eq!(acted.asked, [], "{count}");
+        assert_eq!(pairing(&steward), Pairing::Closed);
+        // 第一次可用已经过去：此后台数变为零、再次可用时同样不开启。
+        feed(&mut steward, at(3), becomes(false));
+        feed(&mut steward, at(4), bonds(0));
+        assert_eq!(feed(&mut steward, at(5), becomes(true)).asked, []);
+    }
+
+    // 提供配对的一层没有报告过台数。
+    let mut steward = unprompted();
+    assert_eq!(feed(&mut steward, at(2), becomes(true)).asked, []);
+    assert_eq!(pairing(&steward), Pairing::Closed);
+    feed(&mut steward, at(3), bonds(0));
+    assert_eq!(pairing(&steward), Pairing::Closed);
+
+    // 第一次报告的是不可用：此后变为可用时仍是第一次可用。
+    let mut steward = unprompted();
+    feed(&mut steward, at(1), bonds(0));
+    assert_eq!(feed(&mut steward, at(2), becomes(false)).asked, []);
+    let acted = feed(&mut steward, at(3), becomes(true));
+    assert_eq!(acted.asked, [bonding::Request::Open]);
+}
+
+#[test]
+fn the_window_does_not_open_by_itself_unless_set_to_or_while_a_change_is_applied() {
+    // 设定没有要求。
+    let plain = Steward::new("样机", Some("3939"), depict).windowed(Window::default());
+    let mut steward: Watching = Strict::new(plain);
+    assert_eq!(drain(&mut steward, at(0)), Acted::default());
+    feed(&mut steward, at(1), bonds(0));
+    let acted = feed(&mut steward, at(2), becomes(true));
+    assert_eq!(acted.asked, []);
+    assert_eq!(pairing(&steward), Pairing::Closed);
+
+    // 使用者已提出更改：转接盒即将重新组装，窗口不开启。
+    let mut steward = unprompted();
+    let change = Change::Name("新的名称".to_string());
+    feed(&mut steward, at(1), from_page(page::Event::Change(change)));
+    feed(&mut steward, at(1), bonds(0));
+    let acted = feed(&mut steward, at(1), becomes(true));
+    assert_eq!(acted.asked, []);
+    assert_eq!(steward.inner().view().pairing, Pairing::Closed);
 }
 
 #[test]

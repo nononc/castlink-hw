@@ -68,6 +68,28 @@ fn bonded(name: &str) -> Notice {
 }
 
 #[test]
+fn a_radio_that_knows_how_many_devices_are_bonded_reports_it_before_it_is_usable() {
+    let mut sim = Sim::new(7);
+    let kept = Stack::new(
+        Strict::new(Pairable::keeping(PORT, 2)),
+        Bare(VecDeque::new()),
+    );
+    let radio: Node<Radio> = sim.add_node("box", kept);
+
+    assert_eq!(
+        sim.take_events(radio),
+        [Notice::Bonds(2), Notice::Usable(true)]
+    );
+    // 此外与不报告台数的无线电相同：窗口开启期间可以配对。
+    let at = SocketAddr::new(sim.address(radio.id()), PORT);
+    let phone = suitor(&mut sim, "phone");
+    sim.command(radio, Request::Open);
+    sim.command(phone, propose(at, "某人的手机"));
+    assert!(sim.run_until_quiet(Duration::from_secs(5)));
+    assert_eq!(sim.take_events(radio), [bonded("某人的手机")]);
+}
+
+#[test]
 fn a_device_that_proposes_while_the_window_is_open_is_bonded() {
     let mut sim = Sim::new(1);
     let (radio, at) = radio(&mut sim);

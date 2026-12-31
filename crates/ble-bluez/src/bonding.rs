@@ -10,6 +10,8 @@
 //!   确认由使用者在对方的设备上作出。窗口关闭期间一律拒绝。须输入口令的配对不办理。
 //! - 设备连接本机的服务、`bluetoothd` 要求准许时，只准许配件通道的服务（[`channel::ACCESSORY`]）：
 //!   转接盒不提供其他服务，手机把通话或媒体的声音经蓝牙交给本机时，声音便不再经投屏送出。
+//! - 每次成为可用时，先报告所用的适配器上已配对的设备的台数，取自最近一次列出的对象；
+//!   被要求忘记已配对的设备时报告的是零。
 //! - 一台设备由未配对变为已配对时，向上报告与它完成了配对，及它的名称；名称无法取得时以它的地址代替。
 //! - 要求忘记已配对的设备时（[`Agent::forgetting`]），第一次取得适配器之后要求 `bluetoothd` 移除该适配器上
 //!   已配对的各台设备：此后它们须重新配对方能连接。
@@ -132,6 +134,8 @@ pub struct Agent<H> {
     adapter: Option<String>,
     /// 适配器已上电。
     powered: bool,
+    /// 最近一次列出对象时，所用的适配器上已配对的设备的台数；当时须移除它们时为零。
+    kept: usize,
     /// 最近一次向上报告的是可用。
     usable: bool,
     /// 配对窗口开启。
@@ -155,6 +159,7 @@ impl<H: Host> Agent<H> {
             calls: Calls::new(),
             adapter: None,
             powered: false,
+            kept: 0,
             usable: false,
             open: false,
             name: None,
@@ -240,6 +245,9 @@ impl<H: Host> Agent<H> {
             return;
         }
         self.usable = usable;
+        if usable {
+            self.notices.push_back(Notice::Bonds(self.kept));
+        }
         self.notices.push_back(Notice::Usable(usable));
         if usable {
             if let Some(name) = self.name.clone() {
@@ -349,6 +357,10 @@ impl<H: Host> Agent<H> {
         self.powered = chosen.as_ref().is_some_and(|(_, powered)| *powered);
         self.adapter = chosen.map(|(path, _)| path);
         self.step = Step::Ready;
+        self.kept = match (&self.adapter, self.forgets) {
+            (Some(adapter), false) => paired(objects, adapter).len(),
+            (Some(_), true) | (None, _) => 0,
+        };
         self.forget(objects);
         if let Some(adapter) = self.adapter.clone().filter(|_| !self.powered) {
             let body = (ADAPTER, "Powered", Variant::from(true));
@@ -364,15 +376,7 @@ impl<H: Host> Agent<H> {
             return;
         };
         self.forgets = false;
-        let under = format!("{adapter}/");
-        let paired = |(path, interfaces): (&OwnedObjectPath, &Interfaces)| {
-            let device = interfaces.get(DEVICE)?;
-            let ours = path.as_str().starts_with(&under);
-            (ours && truth(device, "Paired") == Some(true)).then(|| path.clone())
-        };
-        let mut devices: Vec<OwnedObjectPath> = objects.iter().filter_map(paired).collect();
-        devices.sort_by(|one, other| one.as_str().cmp(other.as_str()));
-        for device in devices {
+        for device in paired(objects, &adapter) {
             self.call(
                 BLUEZ,
                 &adapter,
@@ -592,6 +596,19 @@ impl<H: Host> Port<Bonding> for Agent<H> {
     fn pull(&mut self, _supply: &mut dyn Supply<core::convert::Infallible>) -> bool {
         false
     }
+}
+
+/// 列出的对象中适配器 `adapter` 上已配对的各台设备，按对象路径的次序。
+fn paired(objects: &Objects, adapter: &str) -> Vec<OwnedObjectPath> {
+    let under = format!("{adapter}/");
+    let paired = |(path, interfaces): (&OwnedObjectPath, &Interfaces)| {
+        let device = interfaces.get(DEVICE)?;
+        let ours = path.as_str().starts_with(&under);
+        (ours && truth(device, "Paired") == Some(true)).then(|| path.clone())
+    };
+    let mut devices: Vec<OwnedObjectPath> = objects.iter().filter_map(paired).collect();
+    devices.sort_by(|one, other| one.as_str().cmp(other.as_str()));
+    devices
 }
 
 /// 一组属性中名为 `name` 的一项，须是真假值。
