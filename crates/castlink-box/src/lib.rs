@@ -25,6 +25,8 @@
 //! 窗口在蓝牙第一次可用时自行开启。同时给出了配件身份时，手机经蓝牙上的配件通道被邀请：
 //! 邀请中有转接盒自设的热点与转接盒在其上的地址，手机连接该热点之后接入；只接纳应邀而来的手机。
 //! 没有配件身份时不登记配件通道，手机不被邀请，仍经网络自行接入。
+//! 配置给出了面板上的按键时，使用者按一次按键同样开启配对窗口，窗口已开启时重新计时；给出了指示灯时，
+//! 它在窗口开启期间闪烁，完成配对之后常亮片刻。按键无法打开、指示灯无法设置时说明原因，转接盒继续运行。
 //! 蓝牙与投屏所用的无线网络共用射频：画面在送达期间，转接盒按配置使蓝牙安静（停止进行中的查找，
 //! 放慢寻呼扫描，各条经典连接处于 sniff，低功耗连接采用较长的间隔），投屏结束时恢复；每次进入安静与恢复的结果各说明一行。无法执行时
 //! （例如没有所需的权限）说明原因，投屏不受影响。
@@ -51,6 +53,7 @@ use std::path::Path;
 use std::time::{Duration, SystemTime};
 
 use adapters_linux::gadget::Gadget;
+use adapters_linux::panel;
 use adapters_linux::storage::Folder;
 use adapters_linux::{entropy, Arp, Reactor, Tcp, Udp};
 use ble_bluez::bonding::Agent;
@@ -75,6 +78,7 @@ use box_runtime::journal::{lines, watch_with, Seen, Watched};
 use box_runtime::radio::{hushed, Hushed};
 use box_runtime::supervisor::{supervise, Policy, Supervised};
 use box_types::bonding::Bonding;
+use box_types::panel::Panel;
 use box_types::radio::Radio;
 use box_types::{Both, Control, Either, Machine, Missing, Passthrough};
 use mfi_identity::{Attestor, Signer};
@@ -103,6 +107,10 @@ pub const IDENTIFIED: &str = "配件身份：取自 ";
 pub const UNINVITED: &str = "蓝牙：没有配件身份，附近的设备可以配对，iPhone 不被邀请";
 /// 配置说明设备具备蓝牙并给出了配件身份时说明的一行的开头，其后是热点的名称与转接盒在其上的地址。
 pub const INVITING: &str = "蓝牙：手机经配件通道邀请，连接热点 ";
+/// 配置给出了面板上的按键时说明的一行的开头，其后是按键所在的输入设备与键码。
+pub const BUTTON: &str = "面板的按键：按一次即开启配对窗口，输入设备 ";
+/// 配置给出了面板上的指示灯时说明的一行的开头，其后是指示灯的目录。
+pub const LIGHT: &str = "面板的指示灯：配对窗口开启期间闪烁，目录 ";
 /// 投屏期间使蓝牙安静时说明的一行的开头，其后是 sniff 的间隔。
 pub const HUSHING: &str = "投屏期间蓝牙安静：停止查找，放慢寻呼扫描，经典连接处于 sniff，间隔 ";
 /// 投屏期间不改变蓝牙时说明的一行。
@@ -155,7 +163,10 @@ type Network<I> = ((Tcp, Udp), (Keeper<Records, Folder>, I));
 type Wireless = (Network<Attestor>, (Channel<SystemBus>, Attestor));
 /// 使蓝牙安静的端口：直接与蓝牙控制器往来。
 type Quieter = Sniffer<Controllers>;
-/// 配置页的各个端口：配置页所用的字节流，以及提供配对的一层的端口 `G`；设备不具备相应的硬件时该处没有边界。
+/// 设备具备蓝牙时提供配对的一层与管理面板的一层的端口。
+type Fitted = (Agent<SystemBus>, panel::Panel);
+/// 配置页的各个端口：配置页所用的字节流，以及提供配对的一层与管理面板的一层的端口 `G`；
+/// 设备不具备相应的硬件时这两处没有边界。
 type Console<G> = (Tcp, G);
 /// 转接盒的全部端口：朝手机的各个端口 `P`、朝车机的各个端口 `Q` 与浏览器接收端的字节流、
 /// 管理其他无线电的一层的端口 `A`（设备不具备这样的无线电、或配置要求不改变它时该处没有边界）、
@@ -167,8 +178,8 @@ type Seeking = (Tcp, (Absent, (Absent, (Tcp, (Udp, (Tcp, Arp))))));
 /// 车机一侧的协议是 CarLife 时朝车机的各个端口：朝车机的字节流，寻找车机所用的数据报与邻居表。
 type Calling = (Tcp, (Udp, Arp));
 /// 受监督、带有配置页并在网络上公布服务的转接盒：内容源是 `S`，朝车机的一侧是 `K`，
-/// 管理其他无线电的一层是 `R`，提供配对的一层是 `B`。
-type Boxed<S, K, R, B> = Discoverable<Consoled<Hushed<Supervised<S, Shared<K>>, R>, B>>;
+/// 管理其他无线电的一层是 `R`，提供配对的一层是 `B`，管理面板的一层是 `L`。
+type Boxed<S, K, R, B, L> = Discoverable<Consoled<Hushed<Supervised<S, Shared<K>>, R>, B, L>>;
 
 /// 管理其他无线电的一层的端口：其中可以有进入安静与恢复的结果。
 trait Airwaves {
@@ -186,6 +197,25 @@ impl Airwaves for Absent {
 impl<H: radio::Host> Airwaves for Sniffer<H> {
     fn aired(&self, troubles: &mut Troubles) -> Vec<String> {
         troubles.aired(self)
+    }
+}
+
+/// 提供配对的一层与管理面板的一层的端口：其中可以有面板的故障。
+trait Fittings {
+    /// 面板至此记下的各行故障。
+    fn faults(&self) -> &[String];
+}
+
+/// 这两处没有边界时没有故障。
+impl Fittings for (Absent, Absent) {
+    fn faults(&self) -> &[String] {
+        &[]
+    }
+}
+
+impl Fittings for Fitted {
+    fn faults(&self) -> &[String] {
+        self.1.faults()
     }
 }
 
@@ -230,8 +260,8 @@ impl TowardPhone for (Tcp, Udp) {
     }
 }
 
-/// 随设备所具备的硬件而不同的部分：朝手机的一侧、提供配对的一层，以及管理其他无线电的一层。
-struct Equipment<S, P, B, G, R, A> {
+/// 随设备所具备的硬件而不同的部分：朝手机的一侧、提供配对的一层、管理面板的一层，以及管理其他无线电的一层。
+struct Equipment<S, P, B, L, G, R, A> {
     /// 朝手机的一侧。
     source: S,
     /// 它下方的各个端口。
@@ -240,56 +270,64 @@ struct Equipment<S, P, B, G, R, A> {
     window: Window,
     /// 提供配对的一层。设备不具备相应的硬件时是缺席的一层。
     bonding: B,
-    /// 该层下方的端口。
-    pairing: G,
+    /// 管理面板的一层。设备不具备蓝牙时是缺席的一层：面板只用于配对。
+    panel: L,
+    /// 这两层下方的端口。
+    fittings: G,
     /// 管理其他无线电的一层。设备不具备这样的无线电、或配置要求不改变它时是缺席的一层。
     radio: R,
     /// 该层下方的端口。
     airwaves: A,
 }
 
-impl<S, P> Equipment<S, P, Missing<Bonding>, Absent, Missing<Radio>, Absent> {
+/// 设备不具备蓝牙时的部分。
+type Plain<S, P> =
+    Equipment<S, P, Missing<Bonding>, Missing<Panel>, (Absent, Absent), Missing<Radio>, Absent>;
+/// 设备具备蓝牙时的部分：管理其他无线电的一层是 `R`，它下方的端口是 `A`。
+type Paired<S, P, R, A> = Equipment<S, P, Passthrough<Bonding>, Passthrough<Panel>, Fitted, R, A>;
+
+impl<S, P> Plain<S, P> {
     /// 设备不具备蓝牙时的部分：朝手机的一侧是 `source`，它下方的各个端口是 `toward_phone`；
-    /// 提供配对的一层与管理其他无线电的一层缺席。
+    /// 提供配对的一层、管理面板的一层与管理其他无线电的一层缺席。
     fn plain(source: S, toward_phone: P) -> Self {
         Equipment {
             source,
             toward_phone,
             window: Window::default(),
             bonding: Missing::new(),
-            pairing: Absent,
+            panel: Missing::new(),
+            fittings: (Absent, Absent),
             radio: Missing::new(),
             airwaves: Absent,
         }
     }
 }
 
-impl<S, P> Equipment<S, P, Passthrough<Bonding>, Agent<SystemBus>, Missing<Radio>, Absent> {
+impl<S, P> Paired<S, P, Missing<Radio>, Absent> {
     /// 设备具备蓝牙、投屏期间不改变它时的部分：朝手机的一侧是 `source`，它下方的各个端口是 `toward_phone`，
-    /// 配对经端口 `pairing` 进行，配对窗口的设定是 `window`；管理其他无线电的一层缺席。
-    fn pairing(source: S, toward_phone: P, pairing: Agent<SystemBus>, window: Window) -> Self {
+    /// 配对与面板经端口 `fittings` 使用，配对窗口的设定是 `window`；管理其他无线电的一层缺席。
+    fn pairing(source: S, toward_phone: P, fittings: Fitted, window: Window) -> Self {
         Equipment {
             source,
             toward_phone,
             window,
             bonding: Passthrough::new(),
-            pairing,
+            panel: Passthrough::new(),
+            fittings,
             radio: Missing::new(),
             airwaves: Absent,
         }
     }
 
     /// 投屏期间另经端口 `airwaves` 使蓝牙安静。
-    fn hushed(
-        self,
-        airwaves: Quieter,
-    ) -> Equipment<S, P, Passthrough<Bonding>, Agent<SystemBus>, Passthrough<Radio>, Quieter> {
+    fn hushed(self, airwaves: Quieter) -> Paired<S, P, Passthrough<Radio>, Quieter> {
         Equipment {
             source: self.source,
             toward_phone: self.toward_phone,
             window: self.window,
             bonding: self.bonding,
-            pairing: self.pairing,
+            panel: self.panel,
+            fittings: self.fittings,
             radio: Passthrough::new(),
             airwaves,
         }
@@ -297,9 +335,9 @@ impl<S, P> Equipment<S, P, Passthrough<Bonding>, Agent<SystemBus>, Missing<Radio
 }
 
 /// 一次组装中在朝车机的一侧之外已经备好的各部分。
-struct Prepared<'a, S, P, B, G, R, A> {
+struct Prepared<'a, S, P, B, L, G, R, A> {
     /// 随设备所具备的硬件而不同的部分。
-    equipment: Equipment<S, P, B, G, R, A>,
+    equipment: Equipment<S, P, B, L, G, R, A>,
     /// 配置页上显示的内容中由组装处给出的各项。
     shown: Shown<'a>,
     /// 配置页所用的字节流。
@@ -327,6 +365,8 @@ pub struct Troubles {
     unwatched: usize,
     /// 管理其他无线电的一层已经说明过的结果的项数。
     aired: u64,
+    /// 面板已经说明过的故障的行数。
+    faulted: usize,
 }
 
 impl Troubles {
@@ -361,6 +401,14 @@ impl Troubles {
         });
         let news = news.collect();
         self.unwatched = refused.len();
+        news
+    }
+
+    /// 面板至此记下的各行故障 `faults` 之中，上一次调用以来新出现的各行。转接盒继续运行，
+    /// 只是出了故障的按键或指示灯不再使用。没有新的故障时不占用堆。
+    pub fn faulted(&mut self, faults: &[String]) -> Vec<String> {
+        let news = faults.iter().skip(self.faulted).cloned().collect();
+        self.faulted = faults.len();
         news
     }
 
@@ -399,6 +447,7 @@ where
     M: Watched<Up = Both<Managed, Control<Command, Event>>>,
     P: TowardPhone,
     A: Airwaves,
+    G: Fittings,
     Ports<P, Q, A, G>: Port<M::Down>,
 {
     let ((((toward_phone, _), _), _), _) = &ports;
@@ -413,8 +462,9 @@ where
     let until = terms.limit.map(|limit| driver.now() + limit);
     let mut troubles = Troubles::default();
     let inspect = |ports: &Ports<P, Q, A, G>| {
-        let ((((toward_phone, (_, viewers)), airwaves), (page, _)), _) = ports;
+        let ((((toward_phone, (_, viewers)), airwaves), (page, fittings)), _) = ports;
         let mut news = troubles.news(toward_phone.records(), page);
+        news.append(&mut troubles.faulted(fittings.faults()));
         news.append(&mut troubles.unwatched(viewers));
         news.append(&mut airwaves.aired(&mut troubles));
         news.append(&mut remembered.news(toward_phone.dialed()));
@@ -496,13 +546,13 @@ impl Assembly<'_> {
         (self.report)(Seen::Told(lines));
     }
 
-    /// 设备具备蓝牙时与配件身份无关的两个端口：蓝牙配对的端口，以及配置要求投屏期间使蓝牙安静时的射频端口。
+    /// 设备具备蓝牙时与配件身份无关的各个端口：蓝牙配对的端口与面板的端口，以及配置要求投屏期间使蓝牙安静时的射频端口。
     /// 经 `bluetooth` 给出的系统总线使用 `bluetoothd`；`forget` 为真时一并移除系统中已配对的各台设备。
     fn bluetooth(
         &mut self,
         bluetooth: &config::Bluetooth,
         forget: bool,
-    ) -> io::Result<(Agent<SystemBus>, Option<Quieter>)> {
+    ) -> io::Result<(Fitted, Option<Quieter>)> {
         let bus = SystemBus::new(self.reactor.outlet()?, &bluetooth.bus);
         // 使用者在手机上按转接盒的名称找到它：适配器在蓝牙上显示的名称取同一个名称。
         let pairing = Agent::new(bus).named(&self.common.name);
@@ -525,28 +575,40 @@ impl Assembly<'_> {
                 None
             }
         };
-        Ok((pairing, quiet))
+        let mut panel = self.reactor.panel();
+        if let Some(button) = &bluetooth.panel.button {
+            let device = button.device.display();
+            self.say(&[format!("{BUTTON}{device}，键码 {}", button.key)]);
+            panel = panel.with_button(&button.device, button.key);
+        }
+        if let Some(light) = &bluetooth.panel.light {
+            self.say(&[format!("{LIGHT}{}", light.display())]);
+            panel = panel.with_light(light);
+        }
+        Ok(((pairing, panel), quiet))
     }
 
     /// 以 `equipment` 组装并运行，至 `limit` 为止；使用者在配置页上提出更改时不再运行，返回该项更改。
-    fn run<S, P, B, G, R, A>(
+    fn run<S, P, B, L, G, R, A>(
         mut self,
-        equipment: Equipment<S, P, B, G, R, A>,
+        equipment: Equipment<S, P, B, L, G, R, A>,
     ) -> io::Result<Option<Change>>
     where
         S: Machine<Up = SourceEnd>,
         P: TowardPhone,
         B: Machine<Up = Bonding>,
+        L: Machine<Up = Panel>,
+        G: Fittings,
         R: Machine<Up = Radio>,
         A: Airwaves,
-        Boxed<S, Invited, R, B>: Watched<Up = Both<Managed, Control<Command, Event>>>,
-        Ports<P, (Tcp, Tcp), A, G>: Port<<Boxed<S, Invited, R, B> as Machine>::Down>,
-        Boxed<S, Sought, R, B>: Watched<Up = Both<Managed, Control<Command, Event>>>,
-        Ports<P, Seeking, A, G>: Port<<Boxed<S, Sought, R, B> as Machine>::Down>,
-        Boxed<S, Wired, R, B>: Watched<Up = Both<Managed, Control<Command, Event>>>,
-        Ports<P, Gadget, A, G>: Port<<Boxed<S, Wired, R, B> as Machine>::Down>,
-        Boxed<S, carlife::Wireless, R, B>: Watched<Up = Both<Managed, Control<Command, Event>>>,
-        Ports<P, Calling, A, G>: Port<<Boxed<S, carlife::Wireless, R, B> as Machine>::Down>,
+        Boxed<S, Invited, R, B, L>: Watched<Up = Both<Managed, Control<Command, Event>>>,
+        Ports<P, (Tcp, Tcp), A, G>: Port<<Boxed<S, Invited, R, B, L> as Machine>::Down>,
+        Boxed<S, Sought, R, B, L>: Watched<Up = Both<Managed, Control<Command, Event>>>,
+        Ports<P, Seeking, A, G>: Port<<Boxed<S, Sought, R, B, L> as Machine>::Down>,
+        Boxed<S, Wired, R, B, L>: Watched<Up = Both<Managed, Control<Command, Event>>>,
+        Ports<P, Gadget, A, G>: Port<<Boxed<S, Wired, R, B, L> as Machine>::Down>,
+        Boxed<S, carlife::Wireless, R, B, L>: Watched<Up = Both<Managed, Control<Command, Event>>>,
+        Ports<P, Calling, A, G>: Port<<Boxed<S, carlife::Wireless, R, B, L> as Machine>::Down>,
     {
         let config = self.common;
         if let Some(address) = config.multicast {
@@ -647,9 +709,9 @@ impl Assembly<'_> {
 
     /// 把 `prepared` 与朝车机的一侧 `toward_car`、它下方的各个端口 `car` 组装成转接盒并运行，至 `limit` 为止；
     /// 使用者在配置页上提出更改时不再运行，返回该项更改。
-    fn drive<S, P, B, G, R, A, K, Q>(
+    fn drive<S, P, B, L, G, R, A, K, Q>(
         self,
-        prepared: Prepared<S, P, B, G, R, A>,
+        prepared: Prepared<S, P, B, L, G, R, A>,
         toward_car: K,
         car: Q,
     ) -> Option<Change>
@@ -657,11 +719,13 @@ impl Assembly<'_> {
         S: Machine<Up = SourceEnd>,
         P: TowardPhone,
         B: Machine<Up = Bonding>,
+        L: Machine<Up = Panel>,
+        G: Fittings,
         R: Machine<Up = Radio>,
         A: Airwaves,
         K: Machine<Up = SinkEnd>,
-        Boxed<S, K, R, B>: Watched<Up = Both<Managed, Control<Command, Event>>>,
-        Ports<P, Q, A, G>: Port<<Boxed<S, K, R, B> as Machine>::Down>,
+        Boxed<S, K, R, B, L>: Watched<Up = Both<Managed, Control<Command, Event>>>,
+        Ports<P, Q, A, G>: Port<<Boxed<S, K, R, B, L> as Machine>::Down>,
     {
         let config = self.common;
         let equipment = prepared.equipment;
@@ -675,13 +739,14 @@ impl Assembly<'_> {
             config.page,
             equipment.window,
             equipment.bonding,
+            equipment.panel,
         );
         let machine = discoverable(managed, prepared.seed);
         let toward = (
             (equipment.toward_phone, (car, prepared.viewers)),
             equipment.airwaves,
         );
-        let console = (prepared.page, equipment.pairing);
+        let console = (prepared.page, equipment.fittings);
         let ports = ((toward, console), prepared.found);
         let terms = Terms {
             limit: self.limit,
@@ -839,9 +904,9 @@ fn assemble(
         // 只接纳应邀手机的一层与配件通道均不组装。
         assembly.say(&[UNINVITED.to_string()]);
         let toward_phone = (network, (records, Unidentified::default()));
-        let (pairing, quiet) = assembly.bluetooth(bluetooth, forget)?;
+        let (fittings, quiet) = assembly.bluetooth(bluetooth, forget)?;
         let source = direct(settings, phones);
-        let equipment = Equipment::pairing(source, toward_phone, pairing, window);
+        let equipment = Equipment::pairing(source, toward_phone, fittings, window);
         return match quiet {
             Some(airwaves) => assembly.run(equipment.hushed(airwaves)),
             None => assembly.run(equipment),
@@ -866,8 +931,8 @@ fn assemble(
     let bus = SystemBus::new(assembly.reactor.outlet()?, &bluetooth.bus);
     let channel = Channel::new(bus, true).preferring(last);
     let toward_phone = ((network, (records, for_phone)), (channel, for_channel));
-    let (pairing, quiet) = assembly.bluetooth(bluetooth, forget)?;
-    let equipment = Equipment::pairing(source, toward_phone, pairing, window);
+    let (fittings, quiet) = assembly.bluetooth(bluetooth, forget)?;
+    let equipment = Equipment::pairing(source, toward_phone, fittings, window);
     match quiet {
         Some(airwaves) => assembly.run(equipment.hushed(airwaves)),
         None => assembly.run(equipment),

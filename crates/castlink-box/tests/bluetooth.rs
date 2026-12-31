@@ -1,7 +1,8 @@
 //! 配置给出了配件身份、说明设备具备蓝牙时的运行：配件身份自给出的目录读取，无法读取时不运行，
 //! 手机要求配件认证时以其中的证书应答；设备具备蓝牙时，转接盒向 `bluetoothd` 登记配件通道的服务与配对代理，
 //! 使用者在配置页上开启配对窗口时，本机的适配器随之可被发现、可以配对。设备具备蓝牙而没有配件身份时，
-//! 只登记配对代理，手机不被邀请。最近一次经配件通道接入的手机保存下来，
+//! 只登记配对代理，手机不被邀请。配置给出了面板时，按一次按键即开启配对窗口，指示灯随窗口而变；
+//! 按键无法打开、指示灯无法设置时各说明一行，转接盒继续运行。最近一次经配件通道接入的手机保存下来，
 //! 下一次运行中由本机连接手机时首先连接它；使用者要求忘记手机时，系统中已配对的各台设备一并移除。
 //!
 //! 系统总线与 `bluetoothd` 由用例扮演：在配置给出的套接字上接受转接盒的连接，应答它的各条调用并逐条记下。
@@ -13,9 +14,9 @@
 mod support;
 
 use std::collections::HashMap;
-use std::io::{Read, Write};
+use std::io::{pipe, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, TcpStream};
-use std::os::fd::AsFd;
+use std::os::fd::{AsFd, AsRawFd};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -29,9 +30,12 @@ use box_runtime::hotspot::Hotspot;
 use box_runtime::journal::{lines, Seen};
 use castlink_box::bluetooth::{forgotten, recalled, Remembered, LAST_PHONE, MOST_DEVICE_BYTES};
 use castlink_box::config::{
-    Bluetooth, CarPlay, CarProtocol, Casting, Common, Phone, HOST, PACKAGE,
+    Bluetooth, Button, CarPlay, CarProtocol, Casting, Common, Panel, Phone, BUTTON_KEY, HOST,
+    PACKAGE,
 };
-use castlink_box::{serve, Config, FORGETTING, HUSHING, IDENTIFIED, INVITING, UNHUSHED, UNINVITED};
+use castlink_box::{
+    serve, Config, BUTTON, FORGETTING, HUSHING, IDENTIFIED, INVITING, LIGHT, UNHUSHED, UNINVITED,
+};
 use support::{bus, target, Bus, GUID};
 use zbus::message::Message;
 use zbus::{Fd, OwnedObjectPath, OwnedVariant, Variant};
@@ -87,7 +91,7 @@ fn config(data: &Path) -> Config {
         browser: None,
     };
     Config {
-        phone: Phone::CarPlay(carplay()),
+        phone: Phone::CarPlay(Box::new(carplay())),
         common,
     }
 }
@@ -347,6 +351,19 @@ fn open_the_window() -> thread::JoinHandle<[String; 2]> {
     })
 }
 
+/// 面板的按键（键码 408）按下（`value` 为 1）或抬起（为 0）的一个事件，按内核在本机上的写法：
+/// 时刻的两栏各占一个机器字，此处为零。
+fn pressing(value: i32) -> Vec<u8> {
+    #[cfg(target_pointer_width = "64")]
+    let mut event = vec![0; 16];
+    #[cfg(target_pointer_width = "32")]
+    let mut event = vec![0; 8];
+    event.extend(1u16.to_ne_bytes());
+    event.extend(BUTTON_KEY.to_ne_bytes());
+    event.extend(value.to_ne_bytes());
+    event
+}
+
 /// 取首页的请求。
 fn home_request() -> String {
     format!("GET / HTTP/1.1\r\nHost: 127.0.0.1:{PAGE}\r\n\r\n")
@@ -377,10 +394,10 @@ fn the_identity_is_read_from_its_directory_and_bluetooth_is_used_through_bluetoo
     let _ = std::fs::remove_dir_all(&identity);
     std::fs::create_dir(&identity).expect("可以建立目录");
     let identified = Config {
-        phone: Phone::CarPlay(CarPlay {
+        phone: Phone::CarPlay(Box::new(CarPlay {
             identity: Some(identity.clone()),
             ..carplay()
-        }),
+        })),
         ..config(&data)
     };
     let error = told_for(&identified, Duration::from_millis(300)).expect_err("应当无法运行");
@@ -413,29 +430,55 @@ fn the_identity_is_read_from_its_directory_and_bluetooth_is_used_through_bluetoo
         hotspot: Some(hotspot),
         casting: Casting::Quiet(Interval::default()),
         window: Duration::from_secs(180),
+        panel: Panel::default(),
     });
     let paged = Common {
         page: Some(PAGE),
         ..config(&data).common
     };
     let wireless = Config {
-        phone: Phone::CarPlay(CarPlay {
+        phone: Phone::CarPlay(Box::new(CarPlay {
             identity: Some(identity.clone()),
             bluetooth: bluetooth.clone(),
             ..carplay()
-        }),
+        })),
         common: paged.clone(),
     };
-    // 没有配件身份的一份配置另把配对窗口设为一分钟。
+    // 没有配件身份的一份配置另把配对窗口设为一分钟，并带有面板：按键的事件经一条管道送来，
+    // 指示灯是临时目录中的几个文件，起初是上一次运行留下的闪烁。
+    let (keys, mut finger) = pipe().expect("可以创建管道");
+    let device = PathBuf::from(format!("/proc/self/fd/{}", keys.as_raw_fd()));
+    let lamp = scratch.join("bluetooth-lamp");
+    let _ = std::fs::remove_dir_all(&lamp);
+    std::fs::create_dir(&lamp).expect("可以建立目录");
+    for (name, content) in [
+        ("trigger", "timer"),
+        ("brightness", "1"),
+        ("max_brightness", "1"),
+    ] {
+        std::fs::write(lamp.join(name), content).expect("可以写出");
+    }
+    let lit = || {
+        let read = |name: &str| std::fs::read_to_string(lamp.join(name)).expect("可以读取");
+        (read("trigger"), read("brightness"))
+    };
+    let panel = Panel {
+        button: Some(Button {
+            device: device.clone(),
+            key: BUTTON_KEY,
+        }),
+        light: Some(lamp.clone()),
+    };
     let brief = bluetooth.map(|bluetooth| Bluetooth {
         window: Duration::from_secs(60),
+        panel,
         ..bluetooth
     });
     let unidentified = Config {
-        phone: Phone::CarPlay(CarPlay {
+        phone: Phone::CarPlay(Box::new(CarPlay {
             bluetooth: brief,
             ..carplay()
-        }),
+        })),
         common: paged,
     };
 
@@ -460,25 +503,60 @@ fn the_identity_is_read_from_its_directory_and_bluetooth_is_used_through_bluetoo
     let Phone::CarPlay(kept) = wireless.phone.clone() else {
         unreachable!("手机一侧的协议是 CarPlay");
     };
+    let kept = *kept;
+    // 这份配置另给出了并不存在的按键与指示灯：各说明一行，转接盒继续运行。
+    let absent = Panel {
+        button: Some(Button {
+            device: scratch.join("no-such-keys"),
+            key: BUTTON_KEY,
+        }),
+        light: Some(scratch.join("no-such-lamp")),
+    };
     let keeping = kept.bluetooth.map(|bluetooth| Bluetooth {
         casting: Casting::Keep,
+        panel: absent,
         ..bluetooth
     });
     let untouched = Config {
-        phone: Phone::CarPlay(CarPlay {
+        phone: Phone::CarPlay(Box::new(CarPlay {
             bluetooth: keeping,
             ..kept
-        }),
+        })),
         common: wireless.common.clone(),
     };
     let said = told_for(&untouched, Duration::from_millis(600)).expect("可以运行");
     assert_eq!(said[4], UNHUSHED);
-    assert_eq!(said.len(), 7);
+    let (no_keys, no_lamp) = (scratch.join("no-such-keys"), scratch.join("no-such-lamp"));
+    let prefixes = [
+        format!("{BUTTON}{}，键码 408", no_keys.display()),
+        format!("{LIGHT}{}", no_lamp.display()),
+        "配置页：端口 18475".to_string(),
+        format!("面板的按键无法打开（{}）：", no_keys.display()),
+        format!("面板的指示灯无法设置（{}）：", no_lamp.display()),
+        "状态：等待车机与手机".to_string(),
+    ];
+    assert_eq!(said.len(), 5 + prefixes.len(), "{said:?}");
+    for (line, prefix) in said[5..].iter().zip(&prefixes) {
+        assert!(line.starts_with(prefix), "{said:?}");
+    }
     // 热点的密码不写入日志。
     assert!(
         said.iter().all(|line| !line.contains("box-secret-1")),
         "{said:?}"
     );
+    // 没有配件身份而配置要求投屏期间不改变蓝牙：两项各说明一行，转接盒同样运行。
+    let Phone::CarPlay(plain) = untouched.phone.clone() else {
+        unreachable!("手机一侧的协议是 CarPlay");
+    };
+    let uninvited = Config {
+        phone: Phone::CarPlay(Box::new(CarPlay {
+            identity: None,
+            ..*plain
+        })),
+        common: untouched.common.clone(),
+    };
+    let said = told_for(&uninvited, Duration::from_millis(600)).expect("可以运行");
+    assert_eq!(said[2..4], [UNINVITED, UNHUSHED], "{said:?}");
     let home = visitor.join().expect("线程正常结束");
     assert!(home.contains("无法以蓝牙配对"), "{home}");
 
@@ -534,17 +612,38 @@ fn the_identity_is_read_from_its_directory_and_bluetooth_is_used_through_bluetoo
 
     // 设备具备蓝牙而没有配件身份：说明手机不被邀请；不登记配件通道的服务，配对代理仍然登记，
     // 使用者仍可在配置页上开启配对窗口；手机经网络要求配件认证时无法认证。
+    // 使用者随后在页面上结束配对，再按一次面板的按键：窗口再次开启，指示灯闪烁。
     let heard = bluetoothd(&socket, &[], None);
     let (user, phone) = (open_the_window(), attested());
-    let said = told_for(&unidentified, Duration::from_secs(3)).expect("可以运行");
+    let presser = thread::spawn(move || {
+        let [before, after] = user.join().expect("线程正常结束");
+        let unpair = format!(
+            "POST /unpair HTTP/1.1\r\nHost: 127.0.0.1:{PAGE}\r\nOrigin: http://127.0.0.1:{PAGE}\r\n\
+             Content-Type: application/x-www-form-urlencoded\r\nContent-Length: 0\r\n\r\n"
+        );
+        until(&unpair, |answer| answer.starts_with("HTTP/1.1 303 "));
+        until(&home_request(), |html| html.contains("开始配对"));
+        let events = [pressing(1), pressing(0)].concat();
+        finger.write_all(&events).expect("可以写入");
+        let pressed = until(&home_request(), |html| html.contains("配对窗口已开启"));
+        // 写入端保留到运行结束：按键所在的设备不到结尾。
+        ([before, after, pressed], finger)
+    });
+    let said = told_for(&unidentified, Duration::from_secs(4)).expect("可以运行");
     assert_eq!(said[..2], restored[..2]);
     assert_eq!(
-        said[2..5],
+        said[2..7],
         [
             UNINVITED.to_string(),
             format!("{HUSHING}500 毫秒"),
+            format!("{BUTTON}{}，键码 408", device.display()),
+            format!("{LIGHT}{}", lamp.display()),
             "配置页：端口 18475".to_string(),
         ]
+    );
+    assert!(
+        !said.iter().any(|line| line.starts_with("面板的按键无法")),
+        "{said:?}"
     );
     assert_eq!(
         UNINVITED,
@@ -553,7 +652,11 @@ fn the_identity_is_read_from_its_directory_and_bluetooth_is_used_through_bluetoo
     let answer = phone.join().expect("线程正常结束").expect("应当得到应答");
     assert_eq!(answered(&answer, "RTSP/1.0 501 "), (true, false));
     // 没有配件身份时窗口不自行开启：使用者看到的是可以开始配对。
-    let [before, after] = user.join().expect("线程正常结束");
+    let ([before, after, pressed], finger) = presser.join().expect("线程正常结束");
+    drop(finger);
+    // 按键开启的窗口同样是一分钟；运行结束时窗口仍然开启，指示灯在闪烁。
+    assert!((50..=60).contains(&left(&pressed)), "{pressed}");
+    assert_eq!(lit(), ("timer".to_string(), "0".to_string()));
     assert!(!before.contains("无法以蓝牙配对"), "{before}");
     assert!(after.contains("结束配对"), "{after}");
     // 窗口开启的时长取自配置：一分钟。
@@ -568,6 +671,10 @@ fn the_identity_is_read_from_its_directory_and_bluetooth_is_used_through_bluetoo
     assert_eq!(
         heard.set,
         [
+            set("Discoverable", false),
+            set("Pairable", false),
+            set("Pairable", true),
+            set("Discoverable", true),
             set("Discoverable", false),
             set("Pairable", false),
             set("Pairable", true),

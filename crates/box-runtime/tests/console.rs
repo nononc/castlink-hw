@@ -12,8 +12,11 @@ use box_runtime::easyconn::Invited;
 use box_runtime::replay::{Clip, Replay};
 use box_runtime::replay_easyconn::player;
 use box_runtime::supervisor::{self, supervise, Phase, Policy, Supervised};
-use box_sim::{sweep, Hostable, Node, Outcome, Pairable, Proposal, Sim, Suitor};
+use box_sim::{
+    sweep, Faceplate, Finger, Hostable, Node, Outcome, Pairable, Proposal, Sim, Suitor, Touch,
+};
 use box_types::bonding::Bonding;
+use box_types::panel::{Light, Panel};
 use box_types::{Either, Machine, Missing, Stack};
 use link_http::form::encode;
 use link_http::visitor::{self, get, post, Visitor};
@@ -45,8 +48,8 @@ fn clip() -> Clip {
     Clip::new(SIZE, 25, &stream).expect("码流可用")
 }
 
-/// 带有配置页的转接盒：回放接入、亿连接出，其上是监督器；`B` 是提供配对的一层。
-type Boxed<B> = Consoled<Supervised<Replay, Invited>, B>;
+/// 带有配置页的转接盒：回放接入、亿连接出，其上是监督器；`B` 是提供配对的一层，`L` 是管理面板的一层。
+type Boxed<B, L = Missing<Panel>> = Consoled<Supervised<Replay, Invited>, B, L>;
 
 /// 起初显示在页面上的名称与配对口令。
 const SHOWN: Shown = Shown {
@@ -61,20 +64,29 @@ fn assemble<B: Machine<Up = Bonding>>(shown: Shown, bonding: B) -> Boxed<B> {
 
 /// 同上，配对窗口的设定是 `window`。
 fn windowed<B: Machine<Up = Bonding>>(shown: Shown, window: Window, bonding: B) -> Boxed<B> {
+    fitted(shown, window, bonding, Missing::new())
+}
+
+/// 同上，管理面板的一层是 `panel`。
+fn fitted<B, L>(shown: Shown, window: Window, bonding: B, panel: L) -> Boxed<B, L>
+where
+    B: Machine<Up = Bonding>,
+    L: Machine<Up = Panel>,
+{
     let supervised = supervise(
         player(clip(), Sim::nth_address(1), "org.example.box"),
         Policy::default(),
     );
-    consoled(supervised, shown, Some(PAGE), window, bonding)
+    consoled(supervised, shown, Some(PAGE), window, bonding, panel)
 }
 
 /// 仿真中的各个节点。转接盒是第 0 个节点，车机是第 1 个。
-struct Scene<B: Machine<Up = Bonding>>
+struct Scene<B: Machine<Up = Bonding>, L: Machine<Up = Panel> = Missing<Panel>>
 where
-    Boxed<B>: Hostable,
+    Boxed<B, L>: Hostable,
 {
     sim: Sim,
-    boxed: Node<Boxed<B>>,
+    boxed: Node<Boxed<B, L>>,
     browser: Node<Visitor>,
     /// 配置页的地址。
     page: SocketAddr,
@@ -90,8 +102,18 @@ where
     }
 
     /// 同上，配对窗口的设定是 `window`。
-    fn windowed(mut sim: Sim, window: Window, bonding: B) -> Self {
-        let boxed = sim.add_node("box", windowed(SHOWN, window, bonding));
+    fn windowed(sim: Sim, window: Window, bonding: B) -> Self {
+        Scene::fitted(sim, window, bonding, Missing::new())
+    }
+}
+
+impl<B: Machine<Up = Bonding>, L: Machine<Up = Panel>> Scene<B, L>
+where
+    Boxed<B, L>: Hostable + Machine<Up = Managed>,
+{
+    /// 转接盒、车机与浏览器。`bonding` 是提供配对的一层，`panel` 是管理面板的一层，配对窗口的设定是 `window`。
+    fn fitted(mut sim: Sim, window: Window, bonding: B, panel: L) -> Self {
+        let boxed = sim.add_node("box", fitted(SHOWN, window, bonding, panel));
         let manner = Manner::default();
         let car = Car::new(Sim::nth_address(0), manner.clone());
         sim.add_node("car", Stack::new(car, Interpreter::new(&manner)));
@@ -149,7 +171,10 @@ where
     }
 }
 
-impl Scene<Pairable> {
+impl<L: Machine<Up = Panel>> Scene<Pairable, L>
+where
+    Boxed<Pairable, L>: Hostable,
+{
     /// 一台设备以名称 `name` 前来配对，返回结果。
     fn propose(&mut self, name: &str) -> Outcome {
         let suitor = self.sim.add_node(name, Suitor::new());
@@ -247,6 +272,7 @@ fn before_the_car_comes_the_page_says_the_box_is_waiting_for_it() {
             SHOWN,
             Some(PAGE),
             Window::default(),
+            Missing::new(),
             Missing::new(),
         ),
     );
@@ -377,6 +403,59 @@ fn set_to_the_window_opens_by_itself_when_no_device_is_bonded_at_the_start() {
     let mut scene = Scene::new(Sim::new(18), Pairable::keeping(RADIO, 0));
     assert!(scene.home().contains(">开始配对</button>"));
     assert_eq!(scene.propose("不速之客"), Outcome::Refused);
+}
+
+/// 带有面板的场景：面板在该端口上等待使用者。
+const FASCIA: u16 = 23;
+
+/// 带有面板的转接盒，以及使用者：已接入面板，看到的指示灯起初的状态已取走。
+fn panelled(seed: u64, window: Window) -> (Scene<Pairable, Faceplate>, Node<Finger>) {
+    let (bonding, panel) = (Pairable::new(RADIO), Faceplate::new(FASCIA));
+    let mut scene = Scene::fitted(Sim::new(seed), window, bonding, panel);
+    let user = scene.sim.add_node("user", Finger::new());
+    let to = SocketAddr::new(scene.page.ip(), FASCIA);
+    scene.sim.command(user, Touch::Reach { to });
+    scene.sim.run_for(SETTLE);
+    assert_eq!(scene.sim.take_events(user), [Light::Dark]);
+    (scene, user)
+}
+
+#[test]
+fn a_press_of_the_button_opens_the_window_and_the_light_follows_it() {
+    let (mut scene, user) = panelled(19, Window::default());
+    assert_eq!(scene.propose("过早的手机"), Outcome::Refused);
+
+    // 按一次按键：配对窗口开启，指示灯闪烁，页面上同样显示窗口已开启。
+    scene.sim.command(user, Touch::Press);
+    scene.sim.run_for(SETTLE);
+    assert_eq!(scene.sim.take_events(user), [Light::Blinking]);
+    assert!(scene.home().contains(">结束配对</button>"));
+
+    // 一台设备完成配对：窗口关闭，指示灯常亮一段时间之后熄灭。
+    assert_eq!(scene.propose("某人的手机"), Outcome::Paired);
+    assert_eq!(scene.sim.take_events(user), [Light::Steady]);
+    assert!(scene.home().contains(">开始配对</button>"));
+    assert_eq!(scene.propose("随后的手机"), Outcome::Refused);
+    scene.sim.run_for(steward::GLOW);
+    assert_eq!(scene.sim.take_events(user), [Light::Dark]);
+
+    // 无人配对时窗口到时关闭，指示灯熄灭；其间再按一次则自该次起重新计时。
+    scene.sim.command(user, Touch::Press);
+    scene.sim.run_for(WINDOW - 8 * SETTLE);
+    assert_eq!(scene.sim.take_events(user), [Light::Blinking]);
+    scene.sim.command(user, Touch::Press);
+    scene.sim.run_for(WINDOW - 8 * SETTLE);
+    assert_eq!(scene.sim.take_events(user), []);
+    assert!(scene.home().contains(">结束配对</button>"));
+    scene.sim.run_for(8 * SETTLE);
+    assert_eq!(scene.sim.take_events(user), [Light::Dark]);
+    assert_eq!(scene.propose("迟到的手机"), Outcome::Refused);
+
+    // 页面上开启与结束窗口时指示灯同样随之改变。
+    scene.submit("/pair");
+    assert_eq!(scene.sim.take_events(user), [Light::Blinking]);
+    scene.submit("/unpair");
+    assert_eq!(scene.sim.take_events(user), [Light::Dark]);
 }
 
 #[test]

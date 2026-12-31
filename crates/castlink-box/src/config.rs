@@ -36,8 +36,12 @@
 //! | `bluetooth-while-casting` | 投屏期间蓝牙的策略：`quiet` 或 `keep`。`quiet`：画面在送达期间停止进行中的查找，放慢寻呼扫描，使各条经典蓝牙连接处于 sniff，并要求低功耗连接的间隔不小于 100 毫秒，投屏结束时恢复；`keep`：不改变蓝牙 | `quiet` |
 //! | `bluetooth-sniff-interval` | sniff 的间隔，单位为毫秒，100 至 1280 的整数 | 500 |
 //! | `pairing-window` | 配对窗口开启的时长，单位为秒，60 至 180 的整数：窗口开启之后经过该时长即关闭 | 180 |
+//! | `pairing-button` | 面板上按键所在的输入设备，例如 `/dev/input/event1`：按一次即开启配对窗口，窗口已开启时重新计时 | 没有按键 |
+//! | `pairing-button-key` | 该按键的键码，1 至 767 的整数 | [`BUTTON_KEY`] |
+//! | `pairing-light` | 面板上指示灯的目录，例如 `/sys/class/leds/` 之下的一个：配对窗口开启期间闪烁，完成配对之后常亮片刻，其余时间熄灭 | 没有指示灯 |
 //!
-//! `bus`、热点的三项、`pairing-window` 与 `bluetooth-while-casting` 只在 `bluetooth` 为 `yes` 时使用，否则不得给出；
+//! `pairing-button-key` 只与 `pairing-button` 一并给出。
+//! `bus`、热点的三项、以 `pairing-` 开头的各项与 `bluetooth-while-casting` 只在 `bluetooth` 为 `yes` 时使用，否则不得给出；
 //! 没有 `identity` 而给出了热点三项之一时，三项与 `announce` 须一并给出。
 //! `bluetooth-sniff-interval` 只在 `bluetooth-while-casting` 为 `quiet` 时使用。`package` 只在车机一侧的协议是亿连时使用，
 //! 否则不得给出；协议是 CarLife 时须给出 `car` 与 `neighbours` 之一。`car-usb` 只在车机一侧的协议是亿连时使用，
@@ -63,6 +67,10 @@ use box_runtime::hotspot::Hotspot;
 pub const PACKAGE: &str = "org.castlink.box";
 /// 未给出时转接盒在网络上的主机名。
 pub const HOST: &str = "castlink";
+/// 未给出时面板上按键的键码：内核输入子系统的 `KEY_RESTART`。
+pub const BUTTON_KEY: u16 = 408;
+/// 键码的上限：内核输入子系统的 `KEY_MAX`。
+pub const MOST_KEY: u16 = 767;
 /// 未给出时系统总线的套接字。
 pub const BUS: &str = "/run/dbus/system_bus_socket";
 
@@ -74,6 +82,24 @@ pub enum Casting {
     /// 画面在送达期间停止进行中的查找、放慢寻呼扫描，使各条经典连接处于 sniff，
     /// 并要求低功耗连接采用较长的间隔：其中是 sniff 的间隔。
     Quiet(Interval),
+}
+
+/// 面板上的按键。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Button {
+    /// 按键所在的输入设备。
+    pub device: PathBuf,
+    /// 按键的键码。
+    pub key: u16,
+}
+
+/// 面板：使用者据以开启配对窗口的按键，以及显示配对窗口的指示灯。二者各自可以没有。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Panel {
+    /// 按键。
+    pub button: Option<Button>,
+    /// 指示灯的目录。
+    pub light: Option<PathBuf>,
 }
 
 /// 设备具备蓝牙时的各项设定。
@@ -88,12 +114,14 @@ pub struct Bluetooth {
     pub casting: Casting,
     /// 配对窗口开启的时长。
     pub window: Duration,
+    /// 面板。
+    pub panel: Panel,
 }
 
 /// 手机一侧的协议，连同只为该协议所用的各项设定。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Phone {
-    CarPlay(CarPlay),
+    CarPlay(Box<CarPlay>),
     AndroidAuto(AndroidAuto),
     CarLife(CarLife),
 }
@@ -217,7 +245,7 @@ impl CarPlay {
 }
 
 /// 各项的名称，按说明中的次序。
-const NAMES: [&str; 32] = [
+const NAMES: [&str; 35] = [
     "name",
     "phone-protocol",
     "device-id",
@@ -250,10 +278,13 @@ const NAMES: [&str; 32] = [
     "bluetooth-while-casting",
     "bluetooth-sniff-interval",
     "pairing-window",
+    "pairing-button",
+    "pairing-button-key",
+    "pairing-light",
 ];
 
 /// 只在设备具备蓝牙时使用的各项。
-const WITH_BLUETOOTH: [&str; 7] = [
+const WITH_BLUETOOTH: [&str; 10] = [
     "bus",
     "hotspot-name",
     "hotspot-password",
@@ -261,6 +292,9 @@ const WITH_BLUETOOTH: [&str; 7] = [
     "bluetooth-while-casting",
     "bluetooth-sniff-interval",
     "pairing-window",
+    "pairing-button",
+    "pairing-button-key",
+    "pairing-light",
 ];
 /// 只在手机一侧的协议是 CarPlay 时使用的各项。
 const WITH_CARPLAY: [&str; 5] = ["device-id", "pin", "announce", "identity", "bluetooth"];
@@ -280,7 +314,7 @@ struct Given([Option<String>; NAMES.len()]);
 impl Given {
     /// 逐行读取。无法读取时返回原因，其中指明行号。
     fn read(text: &str) -> Result<Given, String> {
-        let mut given = Given(Default::default());
+        let mut given = Given([const { None }; NAMES.len()]);
         for (number, line) in (1..).zip(text.lines()) {
             let line = line.trim();
             if line.is_empty() || line.starts_with('#') {
@@ -381,13 +415,13 @@ impl Config {
                     let example = "device-id 应当是以冒号分隔的六个字节，例如 02:00:5E:10:00:01";
                     return Err(example.to_string());
                 }
-                Phone::CarPlay(CarPlay {
+                Phone::CarPlay(Box::new(CarPlay {
                     device_id,
                     pin,
                     announce: None,
                     identity: None,
                     bluetooth: None,
-                })
+                }))
             }
             Some("androidauto") => {
                 given.unused(&WITH_CARPLAY, "phone-protocol 为 carplay")?;
@@ -546,6 +580,29 @@ impl Config {
     }
 }
 
+impl Panel {
+    /// 面板的各项。
+    fn parse(given: &mut Given) -> Result<Panel, String> {
+        let mut path = |name: &str| match given.take(name) {
+            Some(path) if path.is_empty() => Err(format!("{name} 应当是一个路径")),
+            path => Ok(path.map(PathBuf::from)),
+        };
+        let (device, light) = (path("pairing-button")?, path("pairing-light")?);
+        let key = match given.take("pairing-button-key") {
+            Some(_) if device.is_none() => {
+                return Err("pairing-button-key 只与 pairing-button 一并给出".to_string());
+            }
+            Some(key) => {
+                let key = key.parse().ok().filter(|key| (1..=MOST_KEY).contains(key));
+                key.ok_or(format!("pairing-button-key 应当是 1 至 {MOST_KEY} 的整数"))?
+            }
+            None => BUTTON_KEY,
+        };
+        let button = device.map(|device| Button { device, key });
+        Ok(Panel { button, light })
+    }
+}
+
 impl Bluetooth {
     /// 设备具备蓝牙时的各项。给出了配件身份时（`identified`）手机经配件通道被邀请：须给出转接盒在手机所处网络上的地址
     /// `address`，以及热点的名称、密码与信道。没有配件身份时热点可以不给出；给出了其中一项时同样须齐全。
@@ -616,6 +673,7 @@ impl Bluetooth {
             hotspot,
             casting,
             window: Duration::from_secs(window),
+            panel: Panel::parse(given)?,
         })
     }
 }

@@ -1,11 +1,13 @@
 //! 配置页与转接盒其余部分之间的一层：状态交给配置页；配对窗口的开启与各种关闭；提供配对的一层不可用时；
+//! 面板的按键开启窗口或使它重新计时，面板的指示灯随窗口与配对的完成而变；
 //! 使用者提出的更改稍后向上报告，此后不再办理操作；运行环境给出的运行日志原样交给配置页。
 
 use std::time::Duration;
 
 use box_console::page::{self, Change, Pairing, Summary, View};
-use box_console::steward::{Steward, Window, MOST_NAME, SETTLE, SHORTEST_WINDOW, WINDOW};
+use box_console::steward::{Steward, Window, GLOW, MOST_NAME, SETTLE, SHORTEST_WINDOW, WINDOW};
 use box_types::bonding;
+use box_types::panel::{Light, Pressed};
 use box_types::{Either, Input, InputOf, Instant, Machine, Output, Strict};
 
 /// 转接盒的命令与事件：用例自定。
@@ -42,6 +44,8 @@ struct Acted {
     shown: Vec<View>,
     /// 向提供配对的一层提出的要求。
     asked: Vec<bonding::Request>,
+    /// 要求面板的指示灯处于的状态。
+    lit: Vec<Light>,
     /// 下达给转接盒的命令。
     ordered: Vec<Order>,
     /// 向上转报的事件。
@@ -63,7 +67,12 @@ fn drain(steward: &mut Watching, now: Instant) -> Acted {
             Output::Below(Either::Right(Either::Left(page::Command::Note(lines)))) => {
                 acted.noted.push(lines);
             }
-            Output::Below(Either::Right(Either::Right(request))) => acted.asked.push(request),
+            Output::Below(Either::Right(Either::Right(Either::Left(request)))) => {
+                acted.asked.push(request);
+            }
+            Output::Below(Either::Right(Either::Right(Either::Right(light)))) => {
+                acted.lit.push(light);
+            }
             Output::Above(Either::Left(report)) => acted.reported.push(report),
             Output::Above(Either::Right(change)) => acted.changes.push(change),
             Output::Job(never) => match never {},
@@ -92,7 +101,12 @@ fn from_page(event: page::Event) -> InputOf<Watching> {
 }
 
 fn from_radio(notice: bonding::Notice) -> InputOf<Watching> {
-    Input::Below(Either::Right(Either::Right(notice)))
+    Input::Below(Either::Right(Either::Right(Either::Left(notice))))
+}
+
+/// 使用者按了一次面板的按键。
+fn press() -> InputOf<Watching> {
+    Input::Below(Either::Right(Either::Right(Either::Right(Pressed))))
 }
 
 fn bonded(name: &str) -> InputOf<Watching> {
@@ -410,12 +424,47 @@ fn the_window_closes_once_a_device_has_bonded_and_its_name_is_shown() {
     assert_eq!(acted.shown.len(), 1);
     assert_eq!(acted.shown[0].pairing, Pairing::Closed);
     assert_eq!(acted.shown[0].bonded.as_deref(), Some("某人的手机"));
-    assert_eq!(steward.next_wake(), None);
+    // 此后仅余指示灯常亮结束的时刻。
+    assert_eq!(steward.next_wake(), Some(at(40) + GLOW));
 
     // 窗口关闭期间得知的配对同样显示，不再要求关闭。
     let acted = feed(&mut steward, at(50), bonded("另一部手机"));
     assert!(acted.asked.is_empty());
     assert_eq!(acted.shown[0].bonded.as_deref(), Some("另一部手机"));
+}
+
+#[test]
+fn a_bonding_closes_the_window_at_once_and_only_the_light_lingers() {
+    let mut steward = open(at(10));
+
+    // 得知配对完成的同一次处理之内：要求关闭在先，页面显示已关闭，窗口的时刻不再保留。
+    steward.handle(at(40), bonded("某人的手机"));
+    assert_eq!(pairing(&steward), Pairing::Closed);
+    let acted = drain(&mut steward, at(40));
+    assert_eq!(acted.asked, [bonding::Request::Close]);
+    assert_eq!(acted.lit, [Light::Steady]);
+    assert_eq!(acted.shown.len(), 1);
+    assert_eq!(acted.shown[0].pairing, Pairing::Closed);
+
+    // 指示灯常亮期间窗口保持关闭，没有任何要求；常亮结束时只有指示灯熄灭。
+    let during = at(40) + (GLOW - Duration::from_millis(1));
+    assert_eq!(feed(&mut steward, during, Input::Tick), Acted::default());
+    assert_eq!(pairing(&steward), Pairing::Closed);
+    let acted = feed(&mut steward, at(40) + GLOW, Input::Tick);
+    assert_eq!(
+        acted,
+        Acted {
+            lit: vec![Light::Dark],
+            ..Acted::default()
+        }
+    );
+
+    // 原定的关闭时刻到达时窗口早已关闭：没有动作。
+    assert_eq!(steward.next_wake(), None);
+    assert_eq!(
+        feed(&mut steward, at(10) + WINDOW, Input::Tick),
+        Acted::default()
+    );
 }
 
 #[test]
@@ -600,4 +649,188 @@ fn what_the_environment_notes_goes_to_the_page_unchanged_whatever_else_is_going_
         (acted.noted, acted.changes),
         (vec![second], vec![Change::Forget])
     );
+}
+
+#[test]
+fn a_press_of_the_button_opens_the_window_like_the_page_does() {
+    let mut steward = usable();
+    let until = at(10) + WINDOW;
+
+    let acted = feed(&mut steward, at(10), press());
+    assert_eq!(acted.asked, [bonding::Request::Open]);
+    assert_eq!(acted.shown.len(), 1);
+    assert_eq!(acted.shown[0].pairing, Pairing::Open { until });
+    assert_eq!(acted.lit, [Light::Blinking]);
+    assert_eq!(steward.next_wake(), Some(until));
+
+    // 按键开启的窗口同样到时关闭，指示灯随之熄灭。
+    let before = at(10) + (WINDOW - Duration::from_millis(1));
+    assert_eq!(feed(&mut steward, before, Input::Tick), Acted::default());
+    let acted = feed(&mut steward, until, Input::Tick);
+    assert_eq!(acted.asked, [bonding::Request::Close]);
+    assert_eq!(acted.lit, [Light::Dark]);
+    assert_eq!(pairing(&steward), Pairing::Closed);
+    assert_eq!(steward.next_wake(), None);
+
+    // 使用者在页面上结束按键开启的窗口。
+    feed(&mut steward, at(500), press());
+    let acted = feed(&mut steward, at(510), from_page(page::Event::Unpair));
+    assert_eq!(acted.asked, [bonding::Request::Close]);
+    assert_eq!(acted.lit, [Light::Dark]);
+}
+
+#[test]
+fn a_press_while_the_window_is_open_starts_its_time_again() {
+    let mut steward = open(at(10));
+
+    // 不向提供配对的一层重复要求，指示灯已在闪烁；页面上的时刻随之更新。
+    let acted = feed(&mut steward, at(100), press());
+    let until = at(100) + WINDOW;
+    assert_eq!(acted.asked, []);
+    assert_eq!(acted.lit, []);
+    assert_eq!(acted.shown.len(), 1);
+    assert_eq!(acted.shown[0].pairing, Pairing::Open { until });
+    assert_eq!(steward.next_wake(), Some(until));
+
+    // 原先的时刻到达时窗口不关闭；自最近一次按键起经过窗口的时长才关闭。
+    assert_eq!(
+        feed(&mut steward, at(10) + WINDOW, Input::Tick),
+        Acted::default()
+    );
+    let acted = feed(&mut steward, until, Input::Tick);
+    assert_eq!(acted.asked, [bonding::Request::Close]);
+    assert_eq!(acted.lit, [Light::Dark]);
+
+    // 重新计时所用的是设定的时长。
+    let window = Window {
+        lasts: SHORTEST_WINDOW,
+        ..Window::default()
+    };
+    let brief = Steward::new("样机", Some("3939"), depict).windowed(window);
+    let mut steward: Watching = Strict::new(brief);
+    assert_eq!(drain(&mut steward, at(0)), Acted::default());
+    feed(&mut steward, at(0), becomes(true));
+    feed(&mut steward, at(10), press());
+    feed(&mut steward, at(40), press());
+    assert_eq!(steward.next_wake(), Some(at(40) + SHORTEST_WINDOW));
+}
+
+#[test]
+fn a_press_does_nothing_while_pairing_is_unusable_or_a_change_is_applied() {
+    // 提供配对的一层从未报告可用。
+    let mut steward = steward();
+    assert_eq!(feed(&mut steward, at(1), press()), Acted::default());
+
+    // 变为不可用之后。
+    let mut steward = usable();
+    feed(&mut steward, at(1), becomes(false));
+    assert_eq!(feed(&mut steward, at(2), press()), Acted::default());
+    assert_eq!(pairing(&steward), Pairing::Unavailable);
+
+    // 使用者已提出更改：提出之后、向上报告之后均不开启。
+    let mut steward = usable();
+    let change = Change::Name("新的名称".to_string());
+    feed(&mut steward, at(1), from_page(page::Event::Change(change)));
+    assert_eq!(feed(&mut steward, at(1), press()), Acted::default());
+    let acted = feed(&mut steward, at(1) + SETTLE, press());
+    assert_eq!((acted.asked, acted.lit), (Vec::new(), Vec::new()));
+    assert_eq!(acted.changes.len(), 1);
+    assert_eq!(feed(&mut steward, at(5), press()), Acted::default());
+}
+
+#[test]
+fn the_light_blinks_while_the_window_is_open_whoever_opened_it() {
+    // 页面上开启。
+    let mut steward = usable();
+    let acted = feed(&mut steward, at(10), from_page(page::Event::Pair));
+    assert_eq!(acted.lit, [Light::Blinking]);
+
+    // 自行开启。
+    let mut steward = unprompted();
+    feed(&mut steward, at(1), bonds(0));
+    let acted = feed(&mut steward, at(2), becomes(true));
+    assert_eq!(acted.lit, [Light::Blinking]);
+
+    // 提供配对的一层不再可用：窗口随之关闭，指示灯熄灭。
+    let acted = feed(&mut steward, at(3), becomes(false));
+    assert_eq!(acted.lit, [Light::Dark]);
+    assert_eq!(acted.asked, []);
+
+    // 使用者提出更改：窗口关闭，指示灯熄灭。
+    let mut steward = open(at(10));
+    let change = Change::Forget;
+    let acted = feed(&mut steward, at(20), from_page(page::Event::Change(change)));
+    assert_eq!(acted.lit, [Light::Dark]);
+
+    // 窗口没有开启期间从不要求：起初即是熄灭。
+    let mut steward = usable();
+    assert_eq!(feed(&mut steward, at(1), Input::Tick).lit, []);
+    assert_eq!(
+        feed(&mut steward, at(2), from_box(Report::State(1))).lit,
+        []
+    );
+}
+
+#[test]
+fn after_a_bonding_the_light_is_steady_for_a_while_and_then_dark() {
+    assert_eq!(GLOW, Duration::from_secs(5));
+    let mut steward = open(at(10));
+
+    let acted = feed(&mut steward, at(30), bonded("某人的手机"));
+    assert_eq!(acted.asked, [bonding::Request::Close]);
+    assert_eq!(acted.lit, [Light::Steady]);
+    assert_eq!(steward.next_wake(), Some(at(30) + GLOW));
+
+    let before = at(30) + (GLOW - Duration::from_millis(1));
+    assert_eq!(feed(&mut steward, before, Input::Tick), Acted::default());
+    let acted = feed(&mut steward, at(30) + GLOW, Input::Tick);
+    assert_eq!(acted.lit, [Light::Dark]);
+    assert_eq!(acted.asked, []);
+    assert_eq!(steward.next_wake(), None);
+    assert_eq!(feed(&mut steward, at(100), Input::Tick), Acted::default());
+
+    // 常亮期间窗口再次开启：改为闪烁。窗口到时关闭之后熄灭，常亮的时刻早已过去。
+    let mut steward = open(at(10));
+    feed(&mut steward, at(30), bonded("某人的手机"));
+    let acted = feed(&mut steward, at(32), press());
+    assert_eq!(acted.asked, [bonding::Request::Open]);
+    assert_eq!(acted.lit, [Light::Blinking]);
+    // 两个时刻之中较早的一个先到：常亮的时刻到达时指示灯仍然闪烁。
+    assert_eq!(steward.next_wake(), Some(at(30) + GLOW));
+    assert_eq!(
+        feed(&mut steward, at(30) + GLOW, Input::Tick),
+        Acted::default()
+    );
+    assert_eq!(steward.next_wake(), Some(at(32) + WINDOW));
+    let acted = feed(&mut steward, at(32) + WINDOW, Input::Tick);
+    assert_eq!(acted.lit, [Light::Dark]);
+
+    // 常亮期间使用者结束再次开启的窗口：回到常亮，到时熄灭。
+    let mut steward = open(at(10));
+    feed(&mut steward, at(30), bonded("某人的手机"));
+    feed(&mut steward, at(31), press());
+    let acted = feed(&mut steward, at(32), from_page(page::Event::Unpair));
+    assert_eq!(acted.lit, [Light::Steady]);
+    let acted = feed(&mut steward, at(30) + GLOW, Input::Tick);
+    assert_eq!(acted.lit, [Light::Dark]);
+
+    // 再次完成配对时常亮的时长重新起算。
+    let mut steward = open(at(10));
+    feed(&mut steward, at(30), bonded("某人的手机"));
+    feed(&mut steward, at(31), press());
+    let acted = feed(&mut steward, at(33), bonded("另一部手机"));
+    assert_eq!(acted.lit, [Light::Steady]);
+    assert_eq!(steward.next_wake(), Some(at(33) + GLOW));
+
+    // 更改待报告期间的常亮到时熄灭，更改按原定的时刻向上报告。
+    let mut steward = open(at(10));
+    feed(&mut steward, at(30), bonded("某人的手机"));
+    let change = Change::Name("新的名称".to_string());
+    feed(&mut steward, at(31), from_page(page::Event::Change(change)));
+    assert_eq!(steward.next_wake(), Some(at(31) + SETTLE));
+    let acted = feed(&mut steward, at(31) + SETTLE, Input::Tick);
+    assert_eq!((acted.changes.len(), acted.lit), (1, Vec::new()));
+    assert_eq!(steward.next_wake(), Some(at(30) + GLOW));
+    let acted = feed(&mut steward, at(30) + GLOW, Input::Tick);
+    assert_eq!(acted.lit, [Light::Dark]);
 }

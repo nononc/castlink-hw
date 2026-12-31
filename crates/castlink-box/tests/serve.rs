@@ -55,7 +55,7 @@ fn config(data: &Path) -> Config {
         bluetooth: None,
     };
     Config {
-        phone: Phone::CarPlay(carplay),
+        phone: Phone::CarPlay(Box::new(carplay)),
         common: common(data),
     }
 }

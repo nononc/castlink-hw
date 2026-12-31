@@ -26,13 +26,13 @@ const WIDTH_MM: u16 = 300;
 /// 监听的端口无法绑定时 panic；反应器或端口无法创建、配件的身份无法读回或保存时返回错误。
 pub fn convert(options: Convert, report: impl FnMut(Seen)) -> io::Result<()> {
     let phone = match options.phone {
-        Toward::CarPlay { pin, announce } => Phone::CarPlay(CarPlay {
+        Toward::CarPlay { pin, announce } => Phone::CarPlay(Box::new(CarPlay {
             device_id: DEVICE_ID.to_string(),
             pin,
             announce,
             identity: None,
             bluetooth: None,
-        }),
+        })),
         Toward::AndroidAuto(android) => Phone::AndroidAuto(android),
         Toward::CarLife(carlife) => Phone::CarLife(carlife),
     };

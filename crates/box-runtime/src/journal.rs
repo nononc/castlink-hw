@@ -13,6 +13,7 @@ use box_model::status::{EndReason, Liveness, Progress};
 use box_model::video::Codec;
 use box_ports::{Port, Reactor};
 use box_types::bonding::Bonding;
+use box_types::panel::Panel;
 use box_types::{Both, Boundary, Control, Either, Instant, Machine, Never, NoticeOf, RequestOf};
 use link_lockdown::device::Preflight;
 use proto_carplay::audio::Codec as Coding;
@@ -356,11 +357,12 @@ where
     }
 }
 
-impl<M, B> Watched for Consoled<M, B>
+impl<M, B, L> Watched for Consoled<M, B, L>
 where
     M: Watched<Up = Control<supervisor::Command, supervisor::Event>>,
     B: Machine<Up = Bonding>,
-    Consoled<M, B>: Machine<Up = Managed>,
+    L: Machine<Up = Panel>,
+    Consoled<M, B, L>: Machine<Up = Managed>,
 {
     type Source = M::Source;
     type Car = M::Car;
@@ -603,7 +605,7 @@ mod tests {
     /// 回放接入、亿连接出的转接盒，其上是监督器。
     type Playing = Supervised<Replay, Invited>;
     /// 带有配置页的转接盒；设备不具备配对所用的硬件。
-    type WithPage = Consoled<Playing, Missing<Bonding>>;
+    type WithPage = Consoled<Playing, Missing<Bonding>, Missing<Panel>>;
 
     fn playing() -> Playing {
         let stream = [
@@ -887,6 +889,7 @@ mod tests {
             shown,
             Some(80),
             Window::default(),
+            Missing::new(),
             Missing::new(),
         );
         assert!(std::ptr::eq(

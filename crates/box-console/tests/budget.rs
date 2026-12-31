@@ -42,10 +42,14 @@ fn asking_a_machine_that_has_nothing_to_do_allocates_nothing() {
     while steward.poll_output(at(0)).is_some() {}
     let inputs = [
         Input::Below(Either::Left("正在投屏")),
-        Input::Below(Either::Right(Either::Right(bonding::Notice::Usable(true)))),
-        Input::Below(Either::Right(Either::Right(bonding::Notice::Bonded {
-            name: "某人的手机".to_string(),
-        }))),
+        Input::Below(Either::Right(Either::Right(Either::Left(
+            bonding::Notice::Usable(true),
+        )))),
+        Input::Below(Either::Right(Either::Right(Either::Left(
+            bonding::Notice::Bonded {
+                name: "某人的手机".to_string(),
+            },
+        )))),
         Input::Below(Either::Right(Either::Left(box_console::page::Event::Pair))),
     ];
     for input in inputs {

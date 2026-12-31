@@ -13,6 +13,7 @@ use mio::event::{Event, Source};
 use mio::unix::SourceFd;
 use mio::{Events, Interest, Poll, Registry, Token};
 
+use crate::panel::Panel;
 use crate::tcp::Tcp;
 use crate::udp::{Sockets, Udp};
 use crate::wireless::Wireless;
@@ -284,6 +285,11 @@ impl Reactor {
     /// 取自同一个反应器的各个数据报端口可以各自绑定同一个本地端口（见 [`Udp`]）。
     pub fn datagrams(&self) -> Udp {
         Udp::new(&self.sockets)
+    }
+
+    /// 一个提供面板的端口，起初既没有按键也没有指示灯（见 [`Panel`]）：它的按键有事件时唤醒该反应器的等待。
+    pub fn panel(&self) -> Panel {
+        Panel::new(Rc::clone(&self.hub))
     }
 
     /// 交给不由本 crate 提供的端口的能力（见 [`Outlet`]）。

@@ -9,8 +9,8 @@ use box_runtime::carplay::Preferences;
 use box_runtime::carplay::{epoch, Identity};
 use box_runtime::hotspot::Hotspot;
 use castlink_box::config::{
-    AndroidAuto, Bluetooth, CarLife, CarPlay, CarProtocol, Casting, Common, Phone, Usb, BUS, HOST,
-    PACKAGE,
+    AndroidAuto, Bluetooth, Button, CarLife, CarPlay, CarProtocol, Casting, Common, Panel, Phone,
+    Usb, BUS, BUTTON_KEY, HOST, MOST_KEY, PACKAGE,
 };
 use castlink_box::{settings, Config};
 
@@ -35,7 +35,7 @@ fn with(more: &str) -> Result<Config, String> {
 /// 配置中只为 CarPlay 所用的各项：手机一侧的协议须是 CarPlay。
 fn carplay(config: Config) -> CarPlay {
     match config.phone {
-        Phone::CarPlay(carplay) => carplay,
+        Phone::CarPlay(carplay) => *carplay,
         Phone::AndroidAuto(_) | Phone::CarLife(_) => panic!("手机一侧的协议应当是 CarPlay"),
     }
 }
@@ -61,13 +61,13 @@ fn the_items_that_must_be_given_are_enough_and_the_rest_have_defaults() {
     assert_eq!(
         config,
         Config {
-            phone: Phone::CarPlay(CarPlay {
+            phone: Phone::CarPlay(Box::new(CarPlay {
                 device_id: "02:00:5E:10:00:01".to_string(),
                 pin: "3939".to_string(),
                 announce: None,
                 identity: None,
                 bluetooth: None,
-            }),
+            })),
             common: Common {
                 name: "前排的屏".to_string(),
                 data: PathBuf::from("/var/lib/castlink"),
@@ -115,13 +115,13 @@ fn every_item_can_be_given_in_any_order_among_comments_and_blank_lines() {
     assert_eq!(
         config,
         Config {
-            phone: Phone::CarPlay(CarPlay {
+            phone: Phone::CarPlay(Box::new(CarPlay {
                 device_id: "02:00:5e:10:00:02".to_string(),
                 pin: "48260000".to_string(),
                 announce: Some(Ipv4Addr::new(192, 168, 50, 1)),
                 identity: Some(PathBuf::from("/etc/castlink/identity")),
                 bluetooth: None,
-            }),
+            })),
             common: Common {
                 // 取值中的等号与空格保留，两端的空白不计。
                 name: "Rear Screen = 2".to_string(),
@@ -200,6 +200,7 @@ fn a_device_with_bluetooth_is_given_its_identity_its_address_and_its_hotspot() {
             hotspot: Some(hotspot),
             casting: Casting::Quiet(Interval::default()),
             window: Duration::from_secs(180),
+            panel: Panel::default(),
         })
     );
     assert_eq!(
@@ -277,6 +278,7 @@ fn a_device_with_bluetooth_and_no_identity_needs_no_hotspot_and_a_hotspot_given_
             hotspot: None,
             casting: Casting::Quiet(Interval::default()),
             window: Duration::from_secs(180),
+            panel: Panel::default(),
         })
     );
     assert_eq!((bare.identity, bare.announce), (None, None));
@@ -405,6 +407,82 @@ fn the_pairing_window_lasts_one_to_three_minutes_and_three_unless_given() {
 }
 
 #[test]
+fn the_panel_is_a_button_on_an_input_device_and_a_light_each_of_which_may_be_absent() {
+    let panel = |lines: &str| {
+        let config = with(&format!("bluetooth = yes\n{lines}")).map(carplay);
+        config.map(|config| config.bluetooth.expect("设备具备蓝牙").panel)
+    };
+    let button = |device: &str, key: u16| {
+        Some(Button {
+            device: PathBuf::from(device),
+            key,
+        })
+    };
+    assert_eq!(panel(""), Ok(Panel::default()));
+    assert_eq!(
+        Panel::default(),
+        Panel {
+            button: None,
+            light: None
+        }
+    );
+
+    // 按键与指示灯各自给出；键码没有给出时是重启键的键码。
+    let (device, light) = ("/dev/input/event1", "/sys/class/leds/blue:wan");
+    assert_eq!(BUTTON_KEY, 408);
+    assert_eq!(
+        panel(&format!("pairing-button = {device}\n")),
+        Ok(Panel {
+            button: button(device, 408),
+            light: None,
+        })
+    );
+    assert_eq!(
+        panel(&format!("pairing-light = {light}\n")),
+        Ok(Panel {
+            button: None,
+            light: Some(PathBuf::from(light)),
+        })
+    );
+    for key in [1, 116, 767] {
+        let lines = format!(
+            "pairing-light = {light}\npairing-button-key = {key}\npairing-button = {device}\n"
+        );
+        assert_eq!(
+            panel(&lines),
+            Ok(Panel {
+                button: button(device, key),
+                light: Some(PathBuf::from(light)),
+            })
+        );
+    }
+
+    let range = "pairing-button-key 应当是 1 至 767 的整数";
+    assert_eq!(MOST_KEY, 767);
+    for value in ["0", "768", "-1", "KEY_RESTART", "", "0x198", "65536"] {
+        let lines = format!("pairing-button = {device}\npairing-button-key = {value}\n");
+        assert_eq!(panel(&lines), Err(range.to_string()), "{value}");
+    }
+    assert_eq!(
+        panel("pairing-button-key = 408\n"),
+        Err("pairing-button-key 只与 pairing-button 一并给出".to_string())
+    );
+    assert_eq!(
+        panel("pairing-button =\n"),
+        Err("pairing-button 应当是一个路径".to_string())
+    );
+    assert_eq!(
+        panel("pairing-light =\n"),
+        Err("pairing-light 应当是一个路径".to_string())
+    );
+    // 键码只在设备具备蓝牙时使用，与其余各项相同。
+    assert_eq!(
+        with("pairing-button-key = 408").expect_err("应当无法采用"),
+        "pairing-button-key 只在 bluetooth 为 yes 时使用"
+    );
+}
+
+#[test]
 fn the_items_used_only_with_bluetooth_are_refused_without_it() {
     for line in [
         "bus = /tmp/bus",
@@ -414,6 +492,8 @@ fn the_items_used_only_with_bluetooth_are_refused_without_it() {
         "bluetooth-while-casting = keep",
         "bluetooth-sniff-interval = 500",
         "pairing-window = 120",
+        "pairing-button = /dev/input/event1",
+        "pairing-light = /sys/class/leds/blue:wan",
     ] {
         let name = line.split(' ').next().expect("有名称");
         let said = format!("{name} 只在 bluetooth 为 yes 时使用");

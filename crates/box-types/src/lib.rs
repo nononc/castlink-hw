@@ -17,6 +17,7 @@ pub mod machine;
 pub mod merged;
 pub mod missing;
 pub mod neighbour;
+pub mod panel;
 pub mod pool;
 pub mod radio;
 pub mod record;
@@ -43,6 +44,7 @@ pub use machine::{
 pub use merged::Merged;
 pub use missing::Missing;
 pub use neighbour::Neighbours;
+pub use panel::Panel;
 pub use pool::Pool;
 pub use radio::Radio;
 pub use record::{replay, Recorded};

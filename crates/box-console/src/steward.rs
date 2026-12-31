@@ -1,16 +1,23 @@
 //! 配置页与转接盒其余部分之间的一层：把转接盒的状态交给配置页显示，把使用者在页面上提出的操作交给办理它的一层。
 //!
-//! 下方并排有三道边界：转接盒的命令与事件、配置页的命令与事件、配对的边界（`box_types::bonding`）。
+//! 下方并排有四道边界：转接盒的命令与事件、配置页的命令与事件、配对的边界（`box_types::bonding`）、
+//! 面板的边界（`box_types::panel`）。
 //! 上方并排有两道边界：转接盒的命令与事件，原样通过，[`Steward`] 按其中的事件修改状态一栏
 //! 显示的内容（由构造时给出的函数办理）；朝运行环境的边界（[`Environment`]），运行环境经它给出运行日志新增的各行，
 //! 本层经它报告使用者提出的更改。
 //!
-//! 配对窗口：使用者在页面上要求开始配对时开启，在下列情形之一关闭——经过构造时给出的时长（[`Window`]，
+//! 配对窗口：使用者在页面上要求开始配对、或按了一次面板的按键时开启，在下列情形之一关闭——经过构造时给出的时长（[`Window`]，
 //! 至多 [`WINDOW`]）；完成了一次配对；
 //! 使用者要求结束；提供配对的一层不再可用。窗口何时关闭由本层决定，提供配对的一层只执行开启与关闭。
 //!
 //! 设定要求时（[`Window::unprompted`]），窗口另在一种情形下自行开启：提供配对的一层第一次报告可用，
 //! 而它此前报告没有任何设备与本机保持配对。此后再次变为可用时不再自行开启；它没有报告过台数时同样不开启。
+//!
+//! 窗口开启期间使用者再按一次按键时，窗口自此刻起重新计时，不向提供配对的一层重复要求；
+//! 提供配对的一层不可用、或有更改在办理时，按键不作处理。
+//!
+//! 面板的指示灯：窗口开启期间闪烁；完成一次配对之后常亮 [`GLOW`]，其间窗口再次开启时改为闪烁；其余时间熄灭。
+//! 只在应当显示的状态有变化时向面板提出要求。
 //!
 //! 提供配对的一层是否可用以它自身的报告为准：得知可用之前按不可用处理，页面相应地显示无法配对，
 //! 使用者的要求不予办理。设备不具备相应的硬件时，该层从不报告，无须另行告知本层。
@@ -26,6 +33,7 @@ use core::convert::Infallible;
 use core::time::Duration;
 
 use box_types::bonding::{self, Bonding};
+use box_types::panel::{Light, Panel, Pressed};
 use box_types::{Both, Control, Either, Input, InputOf, Instant, Machine, Output, OutputOf};
 
 use crate::page::{self, Change, Pairing, Summary, View};
@@ -34,6 +42,8 @@ use crate::page::{self, Change, Pairing, Summary, View};
 pub const WINDOW: Duration = Duration::from_secs(180);
 /// 配对窗口开启的时长的下限。
 pub const SHORTEST_WINDOW: Duration = Duration::from_secs(60);
+/// 完成一次配对之后，面板的指示灯常亮的时长。
+pub const GLOW: Duration = Duration::from_secs(5);
 /// 对端的名称至多显示的字符数。
 pub const MOST_NAME: usize = 64;
 /// 使用者提出一项更改之后，经过该时长才向上报告：提交的应答与浏览器随后打开的首页先行送达，
@@ -62,8 +72,9 @@ impl Default for Window {
 /// 由运行环境办理。
 pub type Environment = Control<Vec<String>, Change>;
 
-/// 下方的边界：自左至右是转接盒的命令与事件、配置页的命令与事件、配对的边界。
-type Below<C, E> = Both<Control<C, E>, Both<Control<page::Command, page::Event>, Bonding>>;
+/// 下方的边界：自左至右是转接盒的命令与事件、配置页的命令与事件、配对的边界、面板的边界。
+type Below<C, E> =
+    Both<Control<C, E>, Both<Control<page::Command, page::Event>, Both<Bonding, Panel>>>;
 /// 上方的边界：自左至右是转接盒的命令与事件、朝运行环境的边界。
 type Above<C, E> = Both<Control<C, E>, Environment>;
 /// 一项动作。
@@ -86,6 +97,10 @@ pub struct Steward<C, E> {
     bonds: Option<usize>,
     /// 配对窗口开启期间，它关闭的时刻。
     until: Option<Instant>,
+    /// 完成一次配对之后，面板的指示灯常亮到该时刻。
+    glowing: Option<Instant>,
+    /// 最近一次要求面板的指示灯处于的状态。
+    lit: Light,
     /// 使用者提出、尚未向上报告的更改，以及向上报告它的时刻。
     settling: Option<(Change, Instant)>,
     /// 已有一项更改向上报告。
@@ -116,6 +131,8 @@ impl<C, E> Steward<C, E> {
             unprompted: false,
             bonds: None,
             until: None,
+            glowing: None,
+            lit: Light::Dark,
             settling: None,
             reported: false,
         }
@@ -147,8 +164,17 @@ impl<C, E> Steward<C, E> {
         }
     }
 
+    /// 面板的指示灯此刻应当处于的状态。
+    fn light(&self) -> Light {
+        match (self.until, self.glowing) {
+            (Some(_), _) => Light::Blinking,
+            (None, Some(_)) => Light::Steady,
+            (None, None) => Light::Dark,
+        }
+    }
+
     fn ask(&mut self, request: bonding::Request) {
-        let request = Either::Right(Either::Right(request));
+        let request = Either::Right(Either::Right(Either::Left(request)));
         self.outputs.push_back(Output::Below(request));
     }
 
@@ -182,6 +208,18 @@ impl<C, E> Steward<C, E> {
         }
     }
 
+    /// 使用者按了一次面板的按键：配对窗口尚未开启时开启，已开启时自此刻起重新计时。
+    /// 提供配对的一层不可用、或有更改在办理时不作处理。
+    fn pressed(&mut self, now: Instant) {
+        if !self.usable || self.applying() {
+            return;
+        }
+        match self.until.is_some() {
+            true => self.until = Some(now + self.lasts),
+            false => self.open(now),
+        }
+    }
+
     /// 提出的更改到时向上报告。
     fn settle(&mut self, now: Instant) {
         if let Some((change, _)) = self.settling.take_if(|(_, at)| *at <= now) {
@@ -208,12 +246,20 @@ impl<C, E> Steward<C, E> {
             bonding::Notice::Bonded { name } => {
                 self.view.bonded = Some(name.chars().take(MOST_NAME).collect());
                 self.close();
+                self.glowing = Some(now + GLOW);
             }
         }
     }
 
-    /// 应当显示的内容与最近一次交给配置页的不同时，交给配置页。
+    /// 应当显示的内容与最近一次交给配置页的不同时，交给配置页；面板的指示灯应当处于的状态
+    /// 与最近一次要求的不同时，向面板提出要求。
     fn show(&mut self) {
+        let light = self.light();
+        if light != self.lit {
+            self.lit = light;
+            let light = Either::Right(Either::Right(Either::Right(light)));
+            self.outputs.push_back(Output::Below(light));
+        }
         self.view.pairing = self.pairing();
         self.view.applying = self.applying();
         if self.view != self.shown {
@@ -237,7 +283,12 @@ impl<C, E> Machine for Steward<C, E> {
                 self.outputs.push_back(Output::Above(Either::Left(event)));
             }
             Input::Below(Either::Right(Either::Left(event))) => self.asked(now, event),
-            Input::Below(Either::Right(Either::Right(notice))) => self.told(now, notice),
+            Input::Below(Either::Right(Either::Right(Either::Left(notice)))) => {
+                self.told(now, notice);
+            }
+            Input::Below(Either::Right(Either::Right(Either::Right(Pressed)))) => {
+                self.pressed(now);
+            }
             Input::Above(Either::Left(command)) => {
                 self.outputs.push_back(Output::Below(Either::Left(command)));
             }
@@ -250,6 +301,9 @@ impl<C, E> Machine for Steward<C, E> {
         if self.until.is_some_and(|until| until <= now) {
             self.close();
         }
+        if self.glowing.is_some_and(|until| until <= now) {
+            self.glowing = None;
+        }
         self.settle(now);
         self.show();
     }
@@ -259,14 +313,14 @@ impl<C, E> Machine for Steward<C, E> {
     }
 
     fn next_wake(&self) -> Option<Instant> {
-        // 提出更改时配对窗口随之关闭：两个时刻至多有一个。
         let settling = self.settling.as_ref().map(|(_, at)| *at);
-        settling.or(self.until)
+        let wakes = [settling, self.until, self.glowing];
+        wakes.into_iter().flatten().min()
     }
 
     /// 配对窗口只在提供配对的一层可用期间开启，办理更改期间不开启；页面上的配对一栏与配对窗口相符，
     /// 页面是否说明即将重新启动与是否有更改在办理相符；
-    /// 交给配置页的内容与应当显示的一致。核对时不分配内存：驱动每次调用之后均核对一次。
+    /// 交给配置页的内容与应当显示的一致；要求面板的指示灯处于的状态与应当处于的一致。核对时不分配内存：驱动每次调用之后均核对一次。
     fn check(&self) -> Result<(), String> {
         if self.until.is_some() && !self.usable {
             return Err(String::from("提供配对的一层不可用，配对窗口却开启"));
@@ -282,6 +336,9 @@ impl<C, E> Machine for Steward<C, E> {
         }
         if self.view != self.shown {
             return Err(String::from("交给配置页的内容与应当显示的不一致"));
+        }
+        if self.lit != self.light() {
+            return Err(String::from("要求面板的指示灯处于的状态与应当处于的不一致"));
         }
         Ok(())
     }
